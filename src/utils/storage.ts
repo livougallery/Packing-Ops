@@ -1,0 +1,538 @@
+// ============================================================================
+// [AWAL BAGIAN YANG DIGANTI DI src/utils/storage.ts]
+// Penyimpanan Lokal & Cache Tab "Pola Nomor" (6 Kolom):
+// - Menambahkan loadPolaNomorRows() dan savePolaNomorRows() dengan nilai awal
+//   DEFAULT_POLA_NOMOR_ROWS agar deteksi pola nomor tetap berjalan meski offline.
+// ============================================================================
+
+import {
+  AppSettings,
+  DEFAULT_ORDER_ROWS,
+  DEFAULT_PACKER_NAMES,
+  DEFAULT_POLA_NOMOR_ROWS,
+  DEFAULT_DAFTAR_PERANGKAT_ROWS,
+  OrderRow,
+  PolaNomorRow,
+  DaftarPerangkatRow,
+  RecordingRecord,
+  PackerRole,
+  PackerSession,
+  LogKejadianEntry,
+  PickupRecord,
+  normalizePackerRole,
+  sanitizePolaNomorRows,
+} from './packingLogic';
+import type { ReturRecord } from './returLogic';
+import { isIOSDevice, isStandalonePwa } from './hardware';
+
+const STORAGE_KEY_ORDERS = 'packbukti_order_rows_v3';
+const STORAGE_KEY_POLA_NOMOR = 'packbukti_pola_nomor_rows_v3';
+const STORAGE_KEY_DEVICES = 'packbukti_daftar_perangkat_v1';
+const STORAGE_KEY_RECORDINGS = 'packbukti_recordings_v5';
+const STORAGE_KEY_SETTINGS = 'packbukti_settings_v5';
+const STORAGE_KEY_PACKER_LIST = 'packbukti_packer_names_v2';
+const STORAGE_KEY_LOG_KEJADIAN = 'packbukti_log_kejadian_v1';
+const STORAGE_KEY_PICKUPS = 'packbukti_pickup_records_v1';
+const STORAGE_KEY_RETURS = 'packbukti_retur_records_v1';
+const STORAGE_KEY_OFFLINE_PICKUP_QUEUE = 'packbukti_offline_pickup_queue_v1';
+const STORAGE_KEY_ONBOARDING_MAP = 'packbukti_onboarding_completed_v1';
+const SESSION_KEY_ACTIVE_PACKER = 'packbukti_active_packer_session_v2';
+
+// Maksimal durasi sesi login = 12 jam (sesuai aturan keamanan A4)
+export const MAX_SESSION_DURATION_MS = 12 * 60 * 60 * 1000;
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  packerName: '',
+  deviceName: 'HP-Gudang-01',
+  maxDurationMinutes: 10,
+  scanCooldownSeconds: 3,
+  enableSound: true,
+  driveRootFolderName: 'Rekaman_Packing_ECommerce',
+  videoResolution: '720p',
+};
+
+const LOCAL_PWA_SESSION_BACKUP_KEY = 'packbukti_pwa_active_packer_session_v2';
+
+/**
+ * Sesi login packer aktif (nama, peran Admin/Packer, token sesi, waktu kedaluwarsa maksimal 12 jam).
+ * Pada iPhone / PWA Layar Utama, cadangan sementara disimpan agar pembaruan izin kamera atau
+ * peralihan ke Pengaturan iPhone tidak mengeluarkan packer ke layar login sebelum 12 jam berakhir.
+ */
+export function loadActivePackerSession(): PackerSession | null {
+  try {
+    let raw = sessionStorage.getItem(SESSION_KEY_ACTIVE_PACKER);
+    if (!raw && (isIOSDevice() || isStandalonePwa())) {
+      raw = localStorage.getItem(LOCAL_PWA_SESSION_BACKUP_KEY);
+      if (raw) {
+        sessionStorage.setItem(SESSION_KEY_ACTIVE_PACKER, raw);
+      }
+    }
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PackerSession>;
+    if (!parsed || typeof parsed.nama !== 'string' || !parsed.nama.trim()) {
+      return null;
+    }
+    const expiresAtMs =
+      typeof parsed.expiresAtMs === 'number' ? parsed.expiresAtMs : 0;
+    if (expiresAtMs <= Date.now()) {
+      // Sesi sudah lewat 12 jam -> hapus otomatis
+      sessionStorage.removeItem(SESSION_KEY_ACTIVE_PACKER);
+      localStorage.removeItem(LOCAL_PWA_SESSION_BACKUP_KEY);
+      return null;
+    }
+    return {
+      nama: parsed.nama.trim(),
+      peran: normalizePackerRole(parsed.peran),
+      token: typeof parsed.token === 'string' ? parsed.token : '',
+      loginAt:
+        typeof parsed.loginAt === 'string'
+          ? parsed.loginAt
+          : new Date().toISOString(),
+      expiresAtMs,
+      fotoProfilId:
+        typeof parsed.fotoProfilId === 'string' ? parsed.fotoProfilId : '',
+      fotoProfilDataUrl:
+        typeof parsed.fotoProfilDataUrl === 'string'
+          ? parsed.fotoProfilDataUrl
+          : '',
+      onboardingCompleted: Boolean(parsed.onboardingCompleted),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveActivePackerSession(
+  nama: string,
+  peran: PackerRole,
+  token: string,
+  expiresAtMs?: number,
+  fotoProfilId?: string,
+  fotoProfilDataUrl?: string,
+  onboardingCompleted?: boolean
+): PackerSession {
+  const session: PackerSession = {
+    nama: nama.trim(),
+    peran: normalizePackerRole(peran),
+    token,
+    loginAt: new Date().toISOString(),
+    expiresAtMs: expiresAtMs || Date.now() + MAX_SESSION_DURATION_MS,
+    fotoProfilId: fotoProfilId || '',
+    fotoProfilDataUrl: fotoProfilDataUrl || '',
+    onboardingCompleted: Boolean(onboardingCompleted),
+  };
+  try {
+    const serialized = JSON.stringify(session);
+    sessionStorage.setItem(SESSION_KEY_ACTIVE_PACKER, serialized);
+    if (isIOSDevice() || isStandalonePwa()) {
+      localStorage.setItem(LOCAL_PWA_SESSION_BACKUP_KEY, serialized);
+    }
+  } catch {
+    // ignore
+  }
+  return session;
+}
+
+export function clearActivePackerSession(): void {
+  try {
+    sessionStorage.removeItem(SESSION_KEY_ACTIVE_PACKER);
+    localStorage.removeItem(LOCAL_PWA_SESSION_BACKUP_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Daftar Nama Packer Aktif (selalu diurutkan berdasarkan abjad A-Z).
+ * PIN TIDAK PERNAH disimpan di browser.
+ */
+export function loadPackerNamesList(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PACKER_LIST);
+    if (!raw) {
+      return [...DEFAULT_PACKER_NAMES].sort((a, b) => a.localeCompare(b, 'id'));
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      return [...DEFAULT_PACKER_NAMES].sort((a, b) => a.localeCompare(b, 'id'));
+    }
+    return Array.from(
+      new Set(
+        parsed
+          .map((item) => (typeof item === 'string' ? item.trim() : ''))
+          .filter(Boolean)
+      )
+    ).sort((a, b) => a.localeCompare(b, 'id'));
+  } catch {
+    return [...DEFAULT_PACKER_NAMES].sort((a, b) => a.localeCompare(b, 'id'));
+  }
+}
+
+export function savePackerNamesList(names: string[]): string[] {
+  const cleaned = Array.from(
+    new Set(names.map((n) => n.trim()).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b, 'id'));
+  try {
+    localStorage.setItem(STORAGE_KEY_PACKER_LIST, JSON.stringify(cleaned));
+  } catch {
+    // ignore
+  }
+  return cleaned;
+}
+
+export function loadOrderRows(): OrderRow[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_ORDERS);
+    if (!raw) return DEFAULT_ORDER_ROWS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0
+      ? parsed
+      : DEFAULT_ORDER_ROWS;
+  } catch {
+    return DEFAULT_ORDER_ROWS;
+  }
+}
+
+export function saveOrderRows(rows: OrderRow[]): void {
+  try {
+    localStorage.setItem(STORAGE_KEY_ORDERS, JSON.stringify(rows));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function loadPolaNomorRows(): PolaNomorRow[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_POLA_NOMOR);
+    if (!raw) return DEFAULT_POLA_NOMOR_ROWS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0
+      ? sanitizePolaNomorRows(parsed)
+      : DEFAULT_POLA_NOMOR_ROWS;
+  } catch {
+    return DEFAULT_POLA_NOMOR_ROWS;
+  }
+}
+
+export function savePolaNomorRows(rows: PolaNomorRow[]): PolaNomorRow[] {
+  const validRows =
+    Array.isArray(rows) && rows.length > 0
+      ? sanitizePolaNomorRows(rows)
+      : DEFAULT_POLA_NOMOR_ROWS;
+  try {
+    localStorage.setItem(STORAGE_KEY_POLA_NOMOR, JSON.stringify(validRows));
+  } catch {
+    // ignore quota errors
+  }
+  return validRows;
+}
+
+export function loadDevicesList(): DaftarPerangkatRow[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_DEVICES);
+    if (!raw) return DEFAULT_DAFTAR_PERANGKAT_ROWS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0
+      ? parsed
+      : DEFAULT_DAFTAR_PERANGKAT_ROWS;
+  } catch {
+    return DEFAULT_DAFTAR_PERANGKAT_ROWS;
+  }
+}
+
+export function saveDevicesList(
+  rows: DaftarPerangkatRow[]
+): DaftarPerangkatRow[] {
+  const validRows =
+    Array.isArray(rows) && rows.length > 0
+      ? rows
+      : DEFAULT_DAFTAR_PERANGKAT_ROWS;
+  try {
+    localStorage.setItem(STORAGE_KEY_DEVICES, JSON.stringify(validRows));
+  } catch {
+    // ignore
+  }
+  return validRows;
+}
+
+export function loadRecordings(): RecordingRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_RECORDINGS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecordings(records: RecordingRecord[]): void {
+  try {
+    const serializable = records.map(({ localVideoUrl, ...rest }) => ({
+      ...rest,
+      localVideoUrl: localVideoUrl?.startsWith('blob:') ? '' : localVideoUrl,
+    }));
+    localStorage.setItem(STORAGE_KEY_RECORDINGS, JSON.stringify(serializable));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function loadLogKejadian(): LogKejadianEntry[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_LOG_KEJADIAN);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLogKejadian(entries: LogKejadianEntry[]): void {
+  try {
+    localStorage.setItem(STORAGE_KEY_LOG_KEJADIAN, JSON.stringify(entries));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadPickupRecords(): PickupRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PICKUPS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((item) => ({
+      ...item,
+      jenisPickup: item?.jenisPickup === 'Instant' ? 'Instant' : 'Reguler',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function savePickupRecords(records: PickupRecord[]): void {
+  try {
+    const serializable = records.map(({ localVideoUrl, ...rest }) => ({
+      ...rest,
+      localVideoUrl: localVideoUrl?.startsWith('blob:') ? '' : localVideoUrl,
+    }));
+    localStorage.setItem(STORAGE_KEY_PICKUPS, JSON.stringify(serializable));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadReturRecords(): ReturRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_RETURS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((item) => ({
+      ...item,
+      photos: Array.isArray(item?.photos) ? item.photos : [],
+      videoUrl: typeof item?.videoUrl === 'string' ? item.videoUrl : '',
+      videoFileName:
+        typeof item?.videoFileName === 'string' ? item.videoFileName : '',
+      videoDurationSeconds: Number(item?.videoDurationSeconds) || 0,
+      uploadStatus:
+        item?.uploadStatus === 'pending' || item?.uploadStatus === 'failed'
+          ? item.uploadStatus
+          : 'synced',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function saveReturRecords(records: ReturRecord[]): void {
+  try {
+    const serializable = records.map(({ localVideoUrl, photos, ...rest }) => ({
+      ...rest,
+      localVideoUrl: localVideoUrl?.startsWith('blob:') ? '' : localVideoUrl,
+      photos: (photos || []).map(({ localDataUrl, ...pRest }) => ({
+        ...pRest,
+        // Simpan localDataUrl hanya bila url server/drive belum ada
+        localDataUrl: pRest.url ? undefined : localDataUrl,
+      })),
+    }));
+    localStorage.setItem(STORAGE_KEY_RETURS, JSON.stringify(serializable));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export interface OfflinePickupQueueItem {
+  id: string;
+  kind: 'reguler' | 'instant';
+  pickupRecord: PickupRecord;
+  scannedCode?: string;
+  mimeType?: string;
+  queuedAtMs: number;
+}
+
+export function loadOfflinePickupQueue(): OfflinePickupQueueItem[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_OFFLINE_PICKUP_QUEUE);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveOfflinePickupQueue(items: OfflinePickupQueueItem[]): void {
+  try {
+    localStorage.setItem(STORAGE_KEY_OFFLINE_PICKUP_QUEUE, JSON.stringify(items));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadLocalOnboardingMap(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_ONBOARDING_MAP);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function markLocalOnboardingCompleted(nama: string): void {
+  const key = String(nama || '').trim().toLowerCase();
+  if (!key) return;
+  try {
+    const map = loadLocalOnboardingMap();
+    map[key] = true;
+    localStorage.setItem(STORAGE_KEY_ONBOARDING_MAP, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_SETTINGS);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw);
+    return {
+      packerName:
+        typeof parsed?.packerName === 'string'
+          ? parsed.packerName
+          : DEFAULT_SETTINGS.packerName,
+      deviceName:
+        typeof parsed?.deviceName === 'string'
+          ? parsed.deviceName
+          : DEFAULT_SETTINGS.deviceName,
+      maxDurationMinutes:
+        typeof parsed?.maxDurationMinutes === 'number'
+          ? parsed.maxDurationMinutes
+          : DEFAULT_SETTINGS.maxDurationMinutes,
+      scanCooldownSeconds:
+        typeof parsed?.scanCooldownSeconds === 'number'
+          ? parsed.scanCooldownSeconds
+          : DEFAULT_SETTINGS.scanCooldownSeconds,
+      enableSound:
+        typeof parsed?.enableSound === 'boolean'
+          ? parsed.enableSound
+          : DEFAULT_SETTINGS.enableSound,
+      driveRootFolderName:
+        typeof parsed?.driveRootFolderName === 'string'
+          ? parsed.driveRootFolderName
+          : DEFAULT_SETTINGS.driveRootFolderName,
+      videoResolution: parsed?.videoResolution === '480p' ? '480p' : '720p',
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export function saveSettings(settings: AppSettings): void {
+  try {
+    localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(settings));
+  } catch {
+    // ignore
+  }
+}
+
+// ============================================================================
+// IndexedDB Storage for Video Blobs (Offline Queue & Local Playback)
+// ============================================================================
+const IDB_NAME = 'PackBuktiVideoDB';
+const IDB_STORE = 'videos';
+const IDB_VERSION = 1;
+
+function openVideoDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function saveVideoBlobToIdb(
+  recordId: string,
+  blob: Blob
+): Promise<void> {
+  try {
+    const db = await openVideoDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(blob, recordId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore IDB errors on restricted browsers
+  }
+}
+
+export async function getVideoBlobFromIdb(
+  recordId: string
+): Promise<Blob | null> {
+  try {
+    const db = await openVideoDB();
+    const blob = await new Promise<Blob | null>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(recordId);
+      req.onsuccess = () => resolve((req.result as Blob) || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return blob;
+  } catch {
+    return null;
+  }
+}
+
+export function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = reader.result as string;
+      const base64 = res.includes(',') ? res.split(',')[1] : res;
+      resolve(base64);
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function blobSliceToBase64(blobSlice: Blob): Promise<string> {
+  return blobToBase64(blobSlice);
+}
+// ============================================================================
+// [AKHIR BAGIAN YANG DIGANTI DI src/utils/storage.ts]
+// ============================================================================

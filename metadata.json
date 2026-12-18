@@ -1,0 +1,11 @@
+{
+  "name": "PackBukti — Rekam Video Packing & Scan Resi Otomatis",
+  "description": "Aplikasi web mobile-first perekam bukti video packing online shop otomatis berbasis scan barcode resi & nomor order dengan integrasi Google Drive dan Google Sheet.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

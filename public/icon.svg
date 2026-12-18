@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#020617" />
+  <rect x="56" y="56" width="400" height="400" rx="64" fill="#0f172a" stroke="#f59e0b" stroke-width="16" />
+  <!-- Barcode bars -->
+  <rect x="116" y="136" width="24" height="160" rx="4" fill="#f8fafc" />
+  <rect x="156" y="136" width="12" height="160" rx="2" fill="#f8fafc" />
+  <rect x="184" y="136" width="32" height="160" rx="4" fill="#f8fafc" />
+  <rect x="232" y="136" width="16" height="160" rx="2" fill="#f8fafc" />
+  <rect x="264" y="136" width="28" height="160" rx="4" fill="#f8fafc" />
+  <rect x="308" y="136" width="12" height="160" rx="2" fill="#f8fafc" />
+  <rect x="336" y="136" width="20" height="160" rx="4" fill="#f8fafc" />
+  <rect x="372" y="136" width="24" height="160" rx="4" fill="#f8fafc" />
+  <!-- Red laser scan line -->
+  <rect x="92" y="208" width="328" height="16" rx="8" fill="#ef4444" />
+  <!-- REC badge -->
+  <rect x="136" y="332" width="240" height="68" rx="34" fill="#f59e0b" />
+  <circle cx="184" cy="366" r="14" fill="#020617" />
+  <text x="214" y="378" font-family="monospace, sans-serif" font-size="36" font-weight="900" fill="#020617">PACKREC</text>
+</svg>
