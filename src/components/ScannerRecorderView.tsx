@@ -900,12 +900,22 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             setQcLiveStatusNote('Batas AI penuh — ketuk untuk ulang');
             return false;
           }
-          if (
-            res.status === 503 ||
-            /GEMINI_API_KEY|API key/i.test(String(data?.message || ''))
-          ) {
+          if (res.status === 503) {
             clearLabelRetryTimers();
             setQcLiveStatusNote('Kunci AI server belum aktif');
+            return false;
+          }
+          if (
+            res.status === 403 ||
+            /GEMINI_API_KEY|API key|API_KEY_INVALID|PERMISSION_DENIED/i.test(
+              String(data?.message || '')
+            )
+          ) {
+            clearLabelRetryTimers();
+            setQcLiveStatusNote(
+              data?.message ||
+                'API key AI ditolak. Periksa API key di Settings > Secrets.'
+            );
             return false;
           }
           if (!silentIfUnreadable) {

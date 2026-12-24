@@ -44,7 +44,6 @@ function mapGeminiError(err: unknown): { statusCode: number; message: string } {
 
   if (
     status === 403 ||
-    status === 400 ||
     /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMsg)
   ) {
     return {
