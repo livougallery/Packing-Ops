@@ -1071,7 +1071,9 @@ export interface AppSettings {
   maxDurationMinutes: number;
   scanCooldownSeconds: number;
   enableSound: boolean;
+  stopByScanEnabled?: boolean;
   driveRootFolderName: string;
+  driveRootFolderId?: string;
   videoResolution: VideoResolutionOption;
 }
 
@@ -1390,6 +1392,9 @@ export type SecondScanWhileRecordingResult =
       outcome: 'stop_recording';
     }
   | {
+      outcome: 'ignore_same_label';
+    }
+  | {
       outcome: 'complete_second_number';
       updatedOrder: MatchedOrder;
       completedColumn: 'nomorOrder' | 'nomorResi';
@@ -1403,10 +1408,12 @@ export function evaluateSecondScanWhileRecording(
   scannedCodeRaw: string,
   activeOrder: MatchedOrder,
   orderRows: OrderRow[],
-  polaRows: PolaNomorRow[] = DEFAULT_POLA_NOMOR_ROWS
+  polaRows: PolaNomorRow[] = DEFAULT_POLA_NOMOR_ROWS,
+  options?: { stopByScanEnabled?: boolean }
 ): SecondScanWhileRecordingResult {
   const cleanCode = (scannedCodeRaw || '').trim();
   const lower = cleanCode.toLowerCase();
+  const stopByScanEnabled = options?.stopByScanEnabled !== false;
 
   const activeOrderCodes = [
     activeOrder.scannedCode,
@@ -1421,9 +1428,14 @@ export function evaluateSecondScanWhileRecording(
     )
     .filter(Boolean);
 
-  // 1. Jika kode sama dengan kode pertama / kode yang sudah tercatat pada rekaman aktif -> STOP
+  // 1. Jika kode sama dengan kode pertama / kode yang sudah tercatat pada rekaman aktif:
+  //    - Jika stopByScanEnabled === false (default aman untuk bukti klaim): abaikan diam-diam
+  //      agar label resi boleh tetap tampil full di layar tanpa menghentikan video mendadak.
+  //    - Jika stopByScanEnabled === true: hentikan rekaman via scan ulang.
   if (activeOrderCodes.includes(lower)) {
-    return { outcome: 'stop_recording' };
+    return stopByScanEnabled
+      ? { outcome: 'stop_recording' }
+      : { outcome: 'ignore_same_label' };
   }
 
   const currentPrimaryNumber =

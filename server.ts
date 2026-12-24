@@ -53,6 +53,13 @@ import {
   resolveEffectiveGasScriptUrl,
   sanitizeVideoMimeType,
 } from './src/utils/gasSync.ts';
+import {
+  DEFAULT_DRIVE_ROOT_FOLDER_ID,
+  DEFAULT_DRIVE_ROOT_FOLDER_NAME,
+  extractGoogleDriveFolderId,
+  validateGoogleDriveFolderIdInput,
+  type DriveFolderConfigPublic,
+} from './src/utils/driveFolder.ts';
 import { isTrustedGoogleScriptHost } from './src/utils/registration.ts';
 import {
   SHEET_TABS,
@@ -714,6 +721,59 @@ function getPublicPancakeConfig(): PancakeConnectionPublicStatus {
     lastSyncedAt: serverPancakeConfig.lastSyncedAt,
     lastError: serverPancakeConfig.lastError,
     syncedOrdersCount: serverPancakeConfig.syncedOrdersCount,
+  };
+}
+
+interface ServerDriveFolderConfig {
+  driveRootFolderName: string;
+  driveRootFolderId: string;
+  source: 'env' | 'saved' | 'default';
+}
+
+const ENV_DRIVE_FOLDER_ID = extractGoogleDriveFolderId(
+  process.env.GOOGLE_DRIVE_FOLDER_ID || ''
+);
+const ENV_DRIVE_FOLDER_NAME =
+  String(process.env.GOOGLE_DRIVE_FOLDER_NAME || '').trim() ||
+  DEFAULT_DRIVE_ROOT_FOLDER_NAME;
+
+const serverDriveFolderConfig: ServerDriveFolderConfig = {
+  driveRootFolderName: ENV_DRIVE_FOLDER_NAME,
+  driveRootFolderId: ENV_DRIVE_FOLDER_ID || DEFAULT_DRIVE_ROOT_FOLDER_ID,
+  source: ENV_DRIVE_FOLDER_ID ? 'env' : 'default',
+};
+
+function getPublicDriveFolderConfig(): DriveFolderConfigPublic {
+  return {
+    driveRootFolderName:
+      serverDriveFolderConfig.driveRootFolderName || DEFAULT_DRIVE_ROOT_FOLDER_NAME,
+    driveRootFolderId:
+      serverDriveFolderConfig.driveRootFolderId || DEFAULT_DRIVE_ROOT_FOLDER_ID,
+    source: serverDriveFolderConfig.source,
+  };
+}
+
+function resolveEffectiveDriveFolder(
+  reqFolderName?: unknown,
+  reqFolderId?: unknown
+): { driveRootFolderName: string; driveRootFolderId: string } {
+  const reqId = extractGoogleDriveFolderId(String(reqFolderId || ''));
+  const reqNameRaw = String(reqFolderName || '').trim();
+  const reqIdFromName =
+    !reqId && (reqNameRaw.includes('/folders/') || reqNameRaw.includes('id='))
+      ? extractGoogleDriveFolderId(reqNameRaw)
+      : '';
+
+  const effectiveId =
+    serverDriveFolderConfig.driveRootFolderId || reqId || reqIdFromName || '';
+  const effectiveName =
+    (reqNameRaw && !reqIdFromName ? reqNameRaw : '') ||
+    serverDriveFolderConfig.driveRootFolderName ||
+    'Rekaman_Packing_ECommerce';
+
+  return {
+    driveRootFolderName: effectiveName,
+    driveRootFolderId: effectiveId,
   };
 }
 
@@ -1484,6 +1544,18 @@ function loadPersistedDb(): void {
         serverGoogleSheetConfig.tokenExpired = true; // Token tidak disimpan di disk; perlu masuk ulang saat restart server
       }
     }
+    if (parsed.driveFolder && typeof parsed.driveFolder === 'object') {
+      const df = parsed.driveFolder;
+      const savedName = String(df.driveRootFolderName || '').trim();
+      const savedId = extractGoogleDriveFolderId(String(df.driveRootFolderId || ''));
+      if (savedName) {
+        serverDriveFolderConfig.driveRootFolderName = savedName;
+      }
+      if (!ENV_DRIVE_FOLDER_ID && savedId) {
+        serverDriveFolderConfig.driveRootFolderId = savedId;
+        serverDriveFolderConfig.source = 'saved';
+      }
+    }
     if (Array.isArray(parsed.sessions)) {
       const now = Date.now();
       for (const s of parsed.sessions) {
@@ -1523,6 +1595,10 @@ function persistDbToDisk(): void {
         spreadsheetUrl: serverGoogleSheetConfig.spreadsheetUrl,
         connectedByEmail: serverGoogleSheetConfig.connectedByEmail,
         lastSyncedAt: serverGoogleSheetConfig.lastSyncedAt,
+      },
+      driveFolder: {
+        driveRootFolderName: serverDriveFolderConfig.driveRootFolderName,
+        driveRootFolderId: serverDriveFolderConfig.driveRootFolderId,
       },
       sessions: activeSessions,
     };
@@ -1726,9 +1802,9 @@ function verifyRequestToken(
     } else if (signedResult.reason === 'expired') {
       return {
         valid: false,
-        status: 403,
+        status: 401,
         body: {
-          status: 'forbidden',
+          status: 'unauthorized',
           message: 'Sesi telah berakhir (maksimal 12 jam). Silakan login ulang.',
         },
       };
@@ -1738,10 +1814,10 @@ function verifyRequestToken(
   if (!session) {
     return {
       valid: false,
-      status: 403,
+      status: 401,
       body: {
-        status: 'forbidden',
-        message: requireAdmin ? 'Akses khusus admin' : 'Sesi tidak valid atau sudah berakhir.',
+        status: 'unauthorized',
+        message: 'Sesi tidak valid atau sudah berakhir. Silakan login ulang.',
       },
     };
   }
@@ -1750,9 +1826,9 @@ function verifyRequestToken(
     serverSessionMap.delete(token);
     return {
       valid: false,
-      status: 403,
+      status: 401,
       body: {
-        status: 'forbidden',
+        status: 'unauthorized',
         message: 'Sesi telah berakhir (maksimal 12 jam). Silakan login ulang.',
       },
     };
@@ -2747,15 +2823,18 @@ async function startServer() {
   const registerRateLimitByIp = new Map<string, number[]>();
 
   /**
-   * Pendaftaran mandiri anggota baru (Nama + PIN 6 digit) langsung dari layar awal.
-   * KEAMANAN:
-   * - Peran SELALU ditetapkan "Packer" di sisi server (input peran/role dari klien diabaikan).
-   * - Validasi nama unik (2-30 karakter, tidak membedakan huruf besar/kecil) & PIN 6 digit kuat.
-   * - Rate limit per-IP (maks 10 permintaan / 15 menit).
-   * - Penerusan ke Google Apps Script hanya diizinkan ke URL env server atau host script.google.com sah (anti-SSRF).
-   * - Nilai PIN TIDAK PERNAH ditulis ke Log Kejadian maupun dikembalikan di respons API.
+   * Pendaftaran mandiri dari layar awal DINONAKTIFKAN.
+   * Hanya Admin terautentikasi yang dapat menambahkan anggota baru melalui /api/admin/packers/add.
    */
   app.post('/api/packer-register', async (req, res) => {
+    const auth = verifyRequestToken(req, true);
+    if (!auth.valid) {
+      return res.status(403).json({
+        status: 'error',
+        success: false,
+        message: 'Pendaftaran akun baru hanya dapat dilakukan oleh Admin melalui menu Kelola Tim.',
+      });
+    }
     const now = Date.now();
     const clientIp = String(
       (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
@@ -3029,6 +3108,10 @@ async function startServer() {
     const effectiveProfileScriptUrl = getServerGasScriptUrl(scriptUrl);
     if (effectiveProfileScriptUrl) {
       try {
+        const effectiveProfileFolder = resolveEffectiveDriveFolder(
+          req.body?.driveRootFolderName,
+          req.body?.driveRootFolderId
+        );
         const response = await fetch(effectiveProfileScriptUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -3036,6 +3119,8 @@ async function startServer() {
             action: 'uploadProfilePhoto',
             token: auth.session.token,
             imageDataUrl: rawImage,
+            driveRootFolderName: effectiveProfileFolder.driveRootFolderName,
+            driveRootFolderId: effectiveProfileFolder.driveRootFolderId,
           }),
         });
         const text = await response.text();
@@ -3939,6 +4024,49 @@ async function startServer() {
    * INTEGRASI POS PANCAKE (Koneksi Shop ID + API Key Server-Side & Tarik Order)
    * ==========================================================================
    */
+  app.get('/api/drive-folder/config', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({
+      status: 'ok',
+      driveFolder: getPublicDriveFolderConfig(),
+    });
+  });
+
+  app.post('/api/drive-folder/config', (req, res) => {
+    const auth = verifyRequestToken(req, true);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const rawName = String(req.body?.driveRootFolderName ?? '').trim();
+    const rawIdOrUrl = String(req.body?.driveRootFolderId ?? '').trim();
+    const validation = validateGoogleDriveFolderIdInput(rawIdOrUrl);
+    if (!validation.valid) {
+      return res.status(400).json({
+        status: 'error',
+        message: validation.error || 'Link atau ID Folder Google Drive tidak valid.',
+      });
+    }
+
+    serverDriveFolderConfig.driveRootFolderName =
+      rawName || 'Rekaman_Packing_ECommerce';
+    serverDriveFolderConfig.driveRootFolderId = validation.folderId;
+    serverDriveFolderConfig.source = validation.folderId ? 'saved' : 'default';
+    persistDbToDisk();
+    broadcastRealtimeSync('drive_folder_updated');
+
+    return res.json({
+      status: 'ok',
+      driveFolder: getPublicDriveFolderConfig(),
+      message: validation.folderId
+        ? 'Folder tujuan Google Drive (berdasarkan Link/ID) berhasil disimpan untuk semua perangkat.'
+        : 'Nama folder utama Google Drive berhasil disimpan.',
+    });
+  });
+
   app.get('/api/pancake/status', (req, res) => {
     const auth = verifyRequestToken(req, true);
     if (!auth.valid) {
@@ -4905,7 +5033,10 @@ async function startServer() {
                   fileName: resolvedFileName,
                   dateFolder: resolvedDateFolder,
                   orderFolderName: resolvedOrderFolderName,
-                  driveRootFolderName: String(req.body?.driveRootFolderName || '').trim(),
+                  ...resolveEffectiveDriveFolder(
+                    req.body?.driveRootFolderName,
+                    req.body?.driveRootFolderId
+                  ),
                   mimeType: mimeType || 'video/webm',
                   videoBase64: pickupVideoBase64,
                 },
@@ -5227,7 +5358,10 @@ async function startServer() {
                 tanggalRetur,
                 jamRetur,
                 dateFolder: getWibDateTimeParts(now).dateFolderDDMMYYYY,
-                driveRootFolderName: String(req.body?.driveRootFolderName || '').trim(),
+                ...resolveEffectiveDriveFolder(
+                  req.body?.driveRootFolderName,
+                  req.body?.driveRootFolderId
+                ),
                 perangkat: String(perangkat || '').trim() || '-',
                 photos: gasPhotosPayload,
                 videoBase64: returVideoBase64,
@@ -5501,7 +5635,7 @@ async function startServer() {
    * - Disimpan sebagai string (0 di depan tidak hilang), Status = Aktif, langsung dapat dipakai login
    * - Dicatat di Log Kejadian ("Tambah anggota") TANPA menulis nilai PIN
    */
-  app.post('/api/admin/packers/add', (req, res) => {
+  app.post('/api/admin/packers/add', async (req, res) => {
     const auth = verifyRequestToken(req, true); // WAJIB ADMIN
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
@@ -5526,6 +5660,37 @@ async function startServer() {
 
     const roleNormalized = normalizeRole(req.body?.peran);
     const { waktuLogKejadian } = getWibDateAndTime();
+
+    // Sinkronkan juga ke Google Apps Script jika terhubung agar akun baru langsung bisa login via Google Sheet
+    const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
+    if (effectiveScriptUrl) {
+      try {
+        const gasResp = await fetch(effectiveScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'adminAddPacker',
+            token: auth.session.token,
+            nama: nameCheck.cleanedName,
+            pin: pinCheck.cleanedPin,
+            peran: roleNormalized,
+          }),
+        });
+        const gasText = await gasResp.text();
+        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+        if (parsed.ok && parsed.data && parsed.data.status === 'error') {
+          return res.status(400).json({
+            status: 'error',
+            message:
+              String(parsed.data.message || '').trim() ||
+              'Gagal menyimpan anggota baru ke Google Sheet.',
+          });
+        }
+      } catch {
+        // Tetap simpan secara lokal jika Apps Script sementara tidak terjangkau
+      }
+    }
+
     const newPacker: ServerPackerEntry = {
       nama: nameCheck.cleanedName,
       pin: pinCheck.cleanedPin, // String 6 digit (0 di depan tetap utuh)
@@ -5791,7 +5956,11 @@ async function startServer() {
       return res.status(auth.status).json(auth.body);
     }
 
-    const { scriptUrl, driveRootFolderName } = req.body || {};
+    const { scriptUrl, driveRootFolderName, driveRootFolderId } = req.body || {};
+    const effectiveTestFolder = resolveEffectiveDriveFolder(
+      driveRootFolderName,
+      driveRootFolderId
+    );
     const effectiveTestUrl = getServerGasScriptUrl(scriptUrl);
 
     if (!effectiveTestUrl) {
@@ -5820,7 +5989,8 @@ async function startServer() {
         body: JSON.stringify({
           action: 'testConnection',
           token: auth.session.token,
-          driveRootFolderName: String(driveRootFolderName || '').trim(),
+          driveRootFolderName: effectiveTestFolder.driveRootFolderName,
+          driveRootFolderId: effectiveTestFolder.driveRootFolderId,
         }),
       });
       const text = await response.text();
@@ -6093,9 +6263,15 @@ async function startServer() {
         String(normalizedMeta.nomorResi || normalizedMeta.scannedCode || '')
       );
     }
+    const resolvedUploadDriveFolder = resolveEffectiveDriveFolder(
+      normalizedMeta.driveRootFolderName,
+      normalizedMeta.driveRootFolderId
+    );
+    normalizedMeta.driveRootFolderName = resolvedUploadDriveFolder.driveRootFolderName;
+    normalizedMeta.driveRootFolderId = resolvedUploadDriveFolder.driveRootFolderId;
     if (!normalizedMeta.driveFolderPath) {
       normalizedMeta.driveFolderPath = buildDriveFolderPath(
-        String(normalizedMeta.driveRootFolderName || '').trim() || 'Rekaman_Packing_ECommerce',
+        resolvedUploadDriveFolder.driveRootFolderName,
         String(normalizedMeta.dateFolder),
         String(normalizedMeta.nomorOrder || ''),
         String(normalizedMeta.nomorResi || normalizedMeta.scannedCode || '')

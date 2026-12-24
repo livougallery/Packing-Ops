@@ -21,7 +21,12 @@ test('GOOGLE_APPS_SCRIPT_CODE exposes schema v9, 9-column Data Packing, Data Pic
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('action === "getReturs"'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('action === "recordPickup"'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('action === "recordRetur"'));
-  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function getOrCreateRootFolder(optRootFolderName)'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('const ROOT_DRIVE_FOLDER_ID = "1YBW-p8zSw0J8BpaWIY_1r8AvpqqC0ygl";'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function getOrCreateRootFolder(optRootFolderName, optRootFolderId)'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function extractDriveFolderIdInGas(rawInput)'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('metaInit.driveRootFolderId'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('pData.driveRootFolderId'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('rData.driveRootFolderId'));
   assert.ok(
     GOOGLE_APPS_SCRIPT_CODE.includes('function findLastNonEmptyHeaderColumnInGas(sheet, minScanCols)')
   );

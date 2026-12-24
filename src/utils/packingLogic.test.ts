@@ -6,6 +6,7 @@ import {
   SHEET_COLUMNS_DAFTAR_PERANGKAT,
   PolaNomorRow,
   OrderRow,
+  MatchedOrder,
   RecordingRecord,
   detectNumberTypeByPola,
   evaluateNumberAgainstPola,
@@ -1610,6 +1611,53 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
       buildPickupVideoFileName(new Date(), '#261217ORD01', 'video/webm', 'Andi'),
       '261217ORD01_PICKUP_Andi.webm'
     );
+  });
+
+  it('ignores same shipping label during recording when stopByScanEnabled is false (claim-safe mode)', () => {
+    const activeOrder: MatchedOrder = matchOrderByBarcode(
+      '261224PHWBRNQ8',
+      [],
+      DEFAULT_POLA_NOMOR_ROWS
+    );
+
+    const sameLabelSafe = evaluateSecondScanWhileRecording(
+      '261224PHWBRNQ8',
+      activeOrder,
+      [],
+      DEFAULT_POLA_NOMOR_ROWS,
+      { stopByScanEnabled: false }
+    );
+    assert.equal(sameLabelSafe.outcome, 'ignore_same_label');
+
+    // Second barcode of opposite type (Resi after Order) still completes automatically
+    const oppositeType = evaluateSecondScanWhileRecording(
+      'SPXID067891234567',
+      activeOrder,
+      [],
+      DEFAULT_POLA_NOMOR_ROWS,
+      { stopByScanEnabled: false }
+    );
+    assert.equal(oppositeType.outcome, 'complete_second_number');
+
+    // Different order still triggers busy warning
+    const otherOrder = evaluateSecondScanWhileRecording(
+      '261224OTHER999',
+      activeOrder,
+      [],
+      DEFAULT_POLA_NOMOR_ROWS,
+      { stopByScanEnabled: false }
+    );
+    assert.equal(otherOrder.outcome, 'reject_same_type_or_busy');
+
+    // Legacy stopByScanEnabled=true still stops on same barcode
+    const legacyStop = evaluateSecondScanWhileRecording(
+      '261224PHWBRNQ8',
+      activeOrder,
+      [],
+      DEFAULT_POLA_NOMOR_ROWS,
+      { stopByScanEnabled: true }
+    );
+    assert.equal(legacyStop.outcome, 'stop_recording');
   });
 });
 

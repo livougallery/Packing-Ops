@@ -21,8 +21,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   UserCheck,
-  UserPlus,
-  User,
   ArrowRight,
   AlertCircle,
   RefreshCw,
@@ -36,7 +34,6 @@ import { getConfiguredScriptUrl } from '../config';
 import { lockScreenOrientation } from '../utils/hardware';
 import { unlockAudioContext } from '../utils/sound';
 import { ThemeMode } from '../utils/theme';
-import { validateSelfRegistrationInput } from '../utils/registration';
 
 export interface PinLoginResult {
   success: boolean;
@@ -51,11 +48,6 @@ interface PackerSelectScreenProps {
   isLoadingPackers: boolean;
   onRefreshPackers: () => Promise<boolean | void>;
   onVerifyPinLogin: (nama: string, pin: string) => Promise<PinLoginResult>;
-  onRegisterPacker?: (
-    nama: string,
-    pin: string,
-    confirmPin: string
-  ) => Promise<PinLoginResult>;
   configuredScriptUrl?: string;
   theme?: ThemeMode;
   onToggleTheme?: () => void;
@@ -66,7 +58,6 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
   isLoadingPackers,
   onRefreshPackers,
   onVerifyPinLogin,
-  onRegisterPacker,
   configuredScriptUrl,
   theme = 'dark',
   onToggleTheme,
@@ -83,17 +74,11 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
     a.localeCompare(b, 'id')
   );
 
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [selectedPacker, setSelectedPacker] = useState<string>(
     sortedActivePackers[0] || ''
   );
   const [pin, setPin] = useState<string>('');
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
-  const [regNama, setRegNama] = useState<string>('');
-  const [regPin, setRegPin] = useState<string>('');
-  const [regConfirmPin, setRegConfirmPin] = useState<string>('');
-  const [isRegistering, setIsRegistering] = useState<boolean>(false);
-  const [registerError, setRegisterError] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -108,7 +93,6 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
   const [lockCountdownSec, setLockCountdownSec] = useState<number>(0);
 
   const pinInputRef = useRef<HTMLInputElement | null>(null);
-  const regNameInputRef = useRef<HTMLInputElement | null>(null);
   const lastDropdownRefreshMsRef = useRef<number>(0);
 
   /**
@@ -315,66 +299,6 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
     }
   };
 
-  const handleSwitchMode = (mode: 'login' | 'register') => {
-    setAuthMode(mode);
-    setErrorMessage(null);
-    setRegisterError(null);
-    if (mode === 'register') {
-      setTimeout(() => {
-        regNameInputRef.current?.focus();
-      }, 50);
-    }
-  };
-
-  const handleRegisterSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    unlockAudioContext();
-
-    if (!onRegisterPacker) return;
-
-    if (!isAppConfigured) {
-      setRegisterError('Aplikasi belum dikonfigurasi, hubungi admin');
-      return;
-    }
-
-    if (!navigator.onLine) {
-      setIsOnline(false);
-      setRegisterError('Butuh internet untuk mendaftar');
-      return;
-    }
-
-    const validation = validateSelfRegistrationInput({
-      nama: regNama,
-      pin: regPin,
-      confirmPin: regConfirmPin,
-      existingNames: packerNames,
-    });
-    if (!validation.valid) {
-      setRegisterError(validation.error || 'Periksa kembali nama dan PIN Anda.');
-      return;
-    }
-
-    setIsRegistering(true);
-    setRegisterError(null);
-
-    try {
-      const result = await onRegisterPacker(
-        validation.cleanedName,
-        validation.cleanedPin,
-        regConfirmPin.trim()
-      );
-      if (!result.success) {
-        setRegisterError(
-          result.message || 'Gagal mendaftar. Coba lagi.'
-        );
-      }
-    } catch {
-      setRegisterError('Butuh internet untuk mendaftar');
-    } finally {
-      setIsRegistering(false);
-    }
-  };
-
   const isLocked = Boolean(lockedUntilMs && lockCountdownSec > 0);
   const showLoadErrorBelowDropdown = hasListLoadError || !isOnline;
   const canSubmit =
@@ -383,14 +307,6 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
     pin.length === 6 &&
     !isVerifying &&
     !isLocked &&
-    isOnline;
-  const canSubmitRegister =
-    Boolean(onRegisterPacker) &&
-    isAppConfigured &&
-    regNama.trim().length > 0 &&
-    regPin.length === 6 &&
-    regConfirmPin.length === 6 &&
-    !isRegistering &&
     isOnline;
 
   return (
@@ -429,52 +345,10 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
               PACKBUKTI · STASIUN GUDANG
             </span>
             <h1 className="text-lg sm:text-xl font-extrabold text-neutral-900 dark:text-white tracking-tight leading-snug">
-              {authMode === 'register'
-                ? 'Daftar akun packer baru'
-                : 'Siapa yang packing hari ini?'}
+              Siapa yang packing hari ini?
             </h1>
           </div>
         </div>
-
-        {/* Pengalih Mode Masuk / Daftar Baru */}
-        {onRegisterPacker && (
-          <div
-            role="tablist"
-            aria-label="Mode akses"
-            className="grid grid-cols-2 p-1 rounded-xl bg-neutral-100 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 gap-1"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={authMode === 'login'}
-              data-testid="auth-mode-login-btn"
-              onClick={() => handleSwitchMode('login')}
-              className={`h-9 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                authMode === 'login'
-                  ? 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white shadow-sm'
-                  : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
-              }`}
-            >
-              <UserCheck className="w-3.5 h-3.5" />
-              <span>Masuk</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={authMode === 'register'}
-              data-testid="auth-mode-register-btn"
-              onClick={() => handleSwitchMode('register')}
-              className={`h-9 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                authMode === 'register'
-                  ? 'bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white shadow-sm'
-                  : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
-              }`}
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              <span>Daftar Baru</span>
-            </button>
-          </div>
-        )}
 
         {/* Peringatan Konfigurasi (hanya jika URL belum diatur) */}
         {!isAppConfigured && (
@@ -489,8 +363,7 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
           </div>
         )}
 
-        {/* 2. Form Satu Kolom dari Atas ke Bawah */}
-        {authMode === 'login' ? (
+        {/* 2. Form Satu Kolom dari Atas ke Bawah (Hanya User & PIN — Pendaftaran akun hanya oleh Admin) */}
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
           {/* A. Label "1. PILIH NAMA ANDA" dengan Dropdown */}
           <div className="flex flex-col gap-1.5">
@@ -645,162 +518,6 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
             )}
           </button>
         </form>
-        ) : (
-        <form
-          onSubmit={handleRegisterSubmit}
-          data-testid="packer-register-form"
-          className="flex flex-col gap-4"
-        >
-          {/* 1. Nama Anggota Baru */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="register-name-input"
-                className="text-xs font-bold uppercase tracking-wider text-neutral-600 dark:text-neutral-300"
-              >
-                1. NAMA ANDA
-              </label>
-              <span className="text-xs font-mono text-neutral-500 dark:text-neutral-400">
-                {regNama.trim().length}/30
-              </span>
-            </div>
-            <div className="relative">
-              <User className="w-4 h-4 text-orange-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                ref={regNameInputRef}
-                id="register-name-input"
-                data-testid="register-name-input"
-                type="text"
-                maxLength={30}
-                autoComplete="name"
-                value={regNama}
-                onChange={(e) => {
-                  setRegNama(e.target.value);
-                  if (registerError) setRegisterError(null);
-                }}
-                disabled={isRegistering || !isAppConfigured}
-                placeholder="Contoh: Budi Santoso"
-                className="w-full h-12 bg-neutral-50 dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 focus:border-orange-500 disabled:opacity-50 rounded-xl pl-10 pr-4 text-sm font-semibold text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-600 focus:outline-none transition-colors"
-              />
-            </div>
-          </div>
-
-          {/* 2. Buat PIN 6 Digit */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="register-pin-input"
-                className="text-xs font-bold uppercase tracking-wider text-neutral-600 dark:text-neutral-300"
-              >
-                2. BUAT PIN 6 DIGIT
-              </label>
-              <span
-                data-testid="register-pin-counter"
-                className="text-xs font-mono text-neutral-500 dark:text-neutral-400"
-              >
-                {regPin.length}/6 digit
-              </span>
-            </div>
-            <div className="relative">
-              <KeyRound className="w-4 h-4 text-orange-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                id="register-pin-input"
-                data-testid="register-pin-input"
-                type="password"
-                inputMode="numeric"
-                pattern="[0-9]*"
-                maxLength={6}
-                autoComplete="new-password"
-                value={regPin}
-                onChange={(e) => {
-                  setRegPin(e.target.value.replace(/\D/g, '').slice(0, 6));
-                  if (registerError) setRegisterError(null);
-                }}
-                disabled={isRegistering || !isAppConfigured}
-                placeholder="••••••"
-                className="w-full h-12 bg-neutral-50 dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 focus:border-orange-500 disabled:opacity-50 rounded-xl pl-10 pr-4 text-center text-lg tracking-[0.4em] font-mono font-bold text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-600 focus:outline-none transition-colors"
-              />
-            </div>
-            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-              6 digit angka, tidak sama semua (000000) atau berurutan (123456).
-            </p>
-          </div>
-
-          {/* 3. Konfirmasi PIN 6 Digit */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="register-confirm-pin-input"
-                className="text-xs font-bold uppercase tracking-wider text-neutral-600 dark:text-neutral-300"
-              >
-                3. KONFIRMASI PIN 6 DIGIT
-              </label>
-              <span
-                data-testid="register-confirm-pin-counter"
-                className="text-xs font-mono text-neutral-500 dark:text-neutral-400"
-              >
-                {regConfirmPin.length}/6 digit
-              </span>
-            </div>
-            <div className="relative">
-              <KeyRound className="w-4 h-4 text-orange-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                id="register-confirm-pin-input"
-                data-testid="register-confirm-pin-input"
-                type="password"
-                inputMode="numeric"
-                pattern="[0-9]*"
-                maxLength={6}
-                autoComplete="new-password"
-                value={regConfirmPin}
-                onChange={(e) => {
-                  setRegConfirmPin(
-                    e.target.value.replace(/\D/g, '').slice(0, 6)
-                  );
-                  if (registerError) setRegisterError(null);
-                }}
-                disabled={isRegistering || !isAppConfigured}
-                placeholder="••••••"
-                className="w-full h-12 bg-neutral-50 dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 focus:border-orange-500 disabled:opacity-50 rounded-xl pl-10 pr-4 text-center text-lg tracking-[0.4em] font-mono font-bold text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-600 focus:outline-none transition-colors"
-              />
-            </div>
-          </div>
-
-          {/* Pesan Error Pendaftaran */}
-          {registerError && (
-            <div
-              data-testid="register-error-alert"
-              className="rounded-xl p-3 border text-xs font-semibold flex items-start gap-2.5 bg-orange-50 dark:bg-orange-950/60 border-orange-300 dark:border-orange-500/50 text-orange-800 dark:text-orange-200"
-            >
-              <AlertCircle className="w-4 h-4 text-orange-500 shrink-0 mt-0.5" />
-              <p data-testid="register-error-message" className="flex-1">
-                {registerError}
-              </p>
-            </div>
-          )}
-
-          {/* Tombol Daftar & Masuk */}
-          <button
-            type="submit"
-            data-testid="register-submit-btn"
-            disabled={!canSubmitRegister}
-            className="w-full h-12 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:bg-neutral-200 dark:disabled:bg-neutral-800 disabled:text-neutral-400 dark:disabled:text-neutral-500 disabled:cursor-not-allowed active:scale-[0.99] text-white font-bold text-sm uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer"
-          >
-            {isRegistering ? (
-              <>
-                <RefreshCw className="w-4 h-4 animate-spin" />
-                <span>Mendaftarkan Akun...</span>
-              </>
-            ) : (
-              <>
-                <UserPlus className="w-4 h-4" />
-                <span>DAFTAR &amp; MASUK</span>
-                <ArrowRight className="w-4 h-4" />
-              </>
-            )}
-          </button>
-        </form>
-        )}
       </div>
     </div>
   );

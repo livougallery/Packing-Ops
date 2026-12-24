@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   CheckCircle2,
   AlertCircle,
@@ -17,17 +17,20 @@ import {
   validatePancakeApiKey,
   type PancakeConnectionPublicStatus,
 } from '../utils/pancakePos';
+import { isSessionExpiredHttpError } from '../utils/sessionHttp';
 
 interface PancakePosPanelProps {
   sessionToken: string;
   onStatusChange?: (config: PancakeConnectionPublicStatus) => void;
   onOrdersSynced?: () => Promise<unknown> | void;
+  onSessionInvalid?: () => void;
 }
 
 export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
   sessionToken,
   onStatusChange,
   onOrdersSynced,
+  onSessionInvalid,
 }) => {
   const [config, setConfig] = useState<PancakeConnectionPublicStatus | null>(null);
   const [shopIdInput, setShopIdInput] = useState('');
@@ -39,6 +42,8 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
   >(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const onSessionInvalidRef = useRef(onSessionInvalid);
+  onSessionInvalidRef.current = onSessionInvalid;
 
   const loadStatus = useCallback(async () => {
     if (!sessionToken) return;
@@ -47,10 +52,21 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
         cache: 'no-store',
         headers: {
           Authorization: `Bearer ${sessionToken}`,
+          'x-packbukti-token': sessionToken,
         },
       });
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (isSessionExpiredHttpError(res.status, data?.message)) {
+          setErrorMessage(
+            'Sesi login sudah berakhir. Konfirmasi PIN Anda untuk memuat status POS Pancake.'
+          );
+          onSessionInvalidRef.current?.();
+        } else if (data?.message) {
+          setErrorMessage(String(data.message));
+        }
+        return;
+      }
       if (data?.pancake) {
         const cfg = data.pancake as PancakeConnectionPublicStatus;
         setConfig(cfg);
@@ -59,6 +75,9 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
           setShopIdInput((prev) => prev || cfg.shopId);
         }
         setAutoLookupOnScan(cfg.autoLookupOnScan !== false);
+        setErrorMessage((prev) =>
+          prev && /sesi|login|token/i.test(prev) ? null : prev
+        );
       }
     } catch {
       // Abaikan jika offline
@@ -96,6 +115,7 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${sessionToken}`,
+          'x-packbukti-token': sessionToken,
         },
         body: JSON.stringify({
           shopId: shopIdInput.trim(),
@@ -105,6 +125,9 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.status !== 'ok') {
+        if (isSessionExpiredHttpError(res.status, data?.message)) {
+          onSessionInvalid?.();
+        }
         setErrorMessage(
           data?.message ||
             'Gagal menghubungkan POS Pancake. Periksa Shop ID & API Key.'
@@ -138,11 +161,15 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${sessionToken}`,
+          'x-packbukti-token': sessionToken,
         },
         body: JSON.stringify({ pageSize: 50 }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.status !== 'ok') {
+        if (isSessionExpiredHttpError(res.status, data?.message)) {
+          onSessionInvalid?.();
+        }
         setErrorMessage(
           data?.message || 'Gagal menarik daftar order dari POS Pancake.'
         );
@@ -174,6 +201,7 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${sessionToken}`,
+          'x-packbukti-token': sessionToken,
         },
       });
       const data = await res.json().catch(() => ({}));
@@ -184,6 +212,9 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
         setApiKeyInput('');
         setSuccessMessage('Koneksi POS Pancake diputuskan.');
       } else {
+        if (isSessionExpiredHttpError(res.status, data?.message)) {
+          onSessionInvalid?.();
+        }
         setErrorMessage(data?.message || 'Gagal memutuskan koneksi.');
       }
     } catch {
@@ -388,6 +419,14 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
               )}
             </button>
           </div>
+          {isConnected && config?.maskedApiKey && (
+            <p className="text-[11px] text-emerald-300/90 leading-relaxed">
+              API Key sudah aktif di server (
+              <span className="font-mono font-bold">{config.maskedApiKey}</span>
+              ). Kolom ini sengaja dikosongkan demi keamanan — isi hanya jika
+              ingin mengganti API Key baru.
+            </p>
+          )}
         </div>
 
         <label className="min-h-[44px] flex items-center justify-between gap-3 rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 cursor-pointer">

@@ -190,9 +190,10 @@ export async function readShippingLabelWithGemini(
             text:
               'Bacalah label pengiriman e-commerce (Shopee, TikTok Shop, Tokopedia, Lazada, atau resi gudang) pada gambar ini secara teliti, termasuk teks kecil di tabel rincian produk di bagian bawah atau samping barcode. ' +
               'Ekstrak seluruh item pesanan yang tercetak di bagian daftar produk/SKU/variasi pada label: ' +
-              '1) productName (nama produk singkat & jelas tanpa noise promosi berlebihan), ' +
-              '2) color (warna atau varian warna dalam Bahasa Indonesia, misalnya Hitam, Putih, Navy, Marun, Abu-abu, Krem; tulis "-" jika warna memang tidak tercantum), ' +
-              '3) qty (jumlah pcs berupa bilangan bulat, default 1 jika tidak tercetak angka berbeda). ' +
+              '1) productName (nama produk singkat & jelas tanpa noise promosi berlebihan, misalnya "Row Pants", "Ettea T-Shirt"), ' +
+              '2) color (warna atau varian warna seperti "Beauty Black", "Hitam", "Ivory", "Navy"; tulis "-" jika tidak tercantum), ' +
+              '3) size (ukuran/size seperti "XL", "S/M", "M/L", "One Size", "All Size", "28"; tulis "-" jika tidak tercantum), ' +
+              '4) qty (jumlah pcs berupa bilangan bulat, default 1 jika tidak tercetak angka berbeda). ' +
               'Jika gambar bukan label pengiriman, terlalu buram sehingga huruf tidak terbaca, atau memang tidak ada daftar produk pada label, set labelReadable=false dan isi guidance singkat dalam Bahasa Indonesia.',
           },
         ],
@@ -222,7 +223,12 @@ export async function readShippingLabelWithGemini(
                     color: {
                       type: 'string',
                       description:
-                        'Warna produk pada label pengiriman (Bahasa Indonesia), atau "-" jika tidak tercantum.',
+                        'Warna produk pada label pengiriman (mis. Beauty Black, Hitam, Ivory), atau "-" jika tidak tercantum.',
+                    },
+                    size: {
+                      type: 'string',
+                      description:
+                        'Ukuran/size produk pada label pengiriman (mis. XL, S/M, One Size), atau "-" jika tidak tercantum.',
                     },
                     qty: {
                       type: 'integer',
@@ -230,10 +236,10 @@ export async function readShippingLabelWithGemini(
                     },
                     notes: {
                       type: 'string',
-                      description: 'Varian tambahan singkat seperti ukuran (opsional).',
+                      description: 'SKU atau catatan varian singkat (opsional).',
                     },
                   },
-                  required: ['productName', 'color', 'qty'],
+                  required: ['productName', 'color', 'size', 'qty'],
                 },
               },
               guidance: {
@@ -267,7 +273,7 @@ export async function readShippingLabelWithGemini(
       guidance:
         String(parsed.guidance || '').trim() ||
         (items.length > 0
-          ? 'Label terbaca. Sistem akan otomatis mengecek barang saat dipacking.'
+          ? 'Label terbaca. Tunjukkan label stiker produk ke kamera untuk dicek otomatis.'
           : 'Daftar produk pada label belum terbaca jelas. Dekatkan bagian rincian produk di label ke kamera.'),
     };
   } catch (err) {
@@ -279,11 +285,8 @@ export async function readShippingLabelWithGemini(
 }
 
 /**
- * Memeriksa kesesuaian barang fisik yang sedang dipacking terhadap item di label pengiriman
- * (Nama Produk, Warna, dan Jumlah Pcs). Mendukung:
- * - Mode 2 langkah: labelItems sudah diketahui + itemsImageDataUrl (foto barang)
- * - Mode 2 foto sekaligus: labelImage + itemsImage
- * - Mode 1 frame gabungan: label pengiriman dan barang fisik terlihat bersamaan di 1 foto
+ * Memeriksa kesesuaian stiker label produk / barang fisik yang ditunjukkan ke kamera
+ * terhadap item pesanan pada label pengiriman / POS Pancake (Nama Produk, Warna, Ukuran, dan Jumlah Pcs).
  */
 export async function verifyPackedItemsWithGemini(params: {
   itemsImage: { mimeType: string; base64Data: string };
@@ -307,7 +310,7 @@ export async function verifyPackedItemsWithGemini(params: {
   if (params.labelImage) {
     inputBlocks.push({
       type: 'text',
-      text: 'GAMBAR 1 — LABEL PENGIRIMAN (acuan pesanan yang harus dipacking):',
+      text: 'GAMBAR 1 — LABEL PENGIRIMAN CETAK (acuan pesanan yang harus dipacking):',
     });
     inputBlocks.push({
       type: 'image',
@@ -316,7 +319,7 @@ export async function verifyPackedItemsWithGemini(params: {
     });
     inputBlocks.push({
       type: 'text',
-      text: 'GAMBAR 2 — BARANG FISIK YANG SEDANG DIPACKING:',
+      text: 'GAMBAR 2 — STIKER LABEL PRODUK / BARANG YANG DITUNJUKKAN KE KAMERA:',
     });
     inputBlocks.push({
       type: 'image',
@@ -333,17 +336,21 @@ export async function verifyPackedItemsWithGemini(params: {
 
   const labelContextInstruction =
     knownLabelItems.length > 0
-      ? `Data item pada LABEL PENGIRIMAN yang harus dicocokkan adalah:\n${JSON.stringify(knownLabelItems, null, 2)}\n` +
-        'Periksa foto barang fisik yang sedang dipacking dan cocokkan secara ketat dengan data label di atas:\n' +
-        '1. NAMA / JENIS PRODUK: Apakah bentuk/jenis barang fisik benar-benar sesuai dengan nama produk di label?\n' +
-        '2. WARNA: Apakah warna barang fisik sesuai dengan warna di label? (Perhatikan pencahayaan, bedakan dengan tegas misalnya Hitam vs Putih, Navy vs Hitam, Marun vs Merah terang).\n' +
-        '3. JUMLAH (PCS): Hitung secara cermat berapa jumlah fisik unit/pcs barang yang terlihat di foto.\n' +
-        'PENTING: Jika pada frame kamera BELUM terlihat barang dagangan fisik sama sekali (misalnya hanya terlihat meja kosong, kertas resi/label saja, kursi, atau tangan kosong), set isUnclear=true dan detectedItems=[].\n' +
-        'Kembalikan labelItems persis sesuai data label di atas, dan detectedItems sesuai barang fisik yang benar-benar terlihat.'
-      : 'Periksa gambar dengan teliti. Ekstrak daftar item pesanan dari LABEL PENGIRIMAN ke dalam labelItems (productName, color, qty), ' +
-        'lalu identifikasi BARANG FISIK yang sedang dipacking di sampingnya ke dalam detectedItems (productName, color, qty). ' +
-        'Cocokkan 3 hal secara ketat: Nama/Jenis Produk, Warna, dan Jumlah (Pcs). ' +
-        'Jika label atau barang tidak terlihat jelas/tertutup penuh, set isUnclear=true dan beri guidance singkat dalam Bahasa Indonesia.';
+      ? `Data pesanan dari LABEL PENGIRIMAN / POS yang harus dicocokkan adalah:\n${JSON.stringify(knownLabelItems, null, 2)}\n` +
+        'TUGAS UTAMA ANDA — BACA STIKER LABEL PRODUK / HANGTAG PADA KEMASAN BARANG:\n' +
+        '1. PRIORITAS BACA TEKS STIKER PRODUK: Di gudang fashion/e-commerce, packer sering menunjukkan plastik/kemasan produk yang ditempeli stiker putih bertuliskan Nama Produk, Warna, Ukuran/Size, dan kode SKU (contoh: "Ettea T-Shirt", "beauty black , one size", "LVU-TOP-13"). Baca teks stiker produk itu dengan SANGAT AKURAT!\n' +
+        '2. FOKUS HANYA PADA 1 PRODUK / STIKER UTAMA DI DEPAN (FOREGROUND): Jika ada plastik/stiker lain yang buram atau berada di belakang/pinggir (background), ABAIKAN sepenuhnya! Hanya laporkan stiker/barang yang paling dekat, paling fokus, dan sengaja ditunjukkan ke kamera.\n' +
+        '3. COCOKKAN 4 HAL SECARA KETAT:\n' +
+        '   - NAMA PRODUK: Salin persis nama produk yang tercetak di stiker (misal "Ettea T-Shirt" vs pesanan "Row Pants" -> productMismatch=true!).\n' +
+        '   - WARNA: Salin warna yang tercetak di stiker (misal "beauty black", "ivory", "hitam") atau warna fisik barang jika tidak ada stiker.\n' +
+        '   - UKURAN / SIZE: Salin persis ukuran pada stiker (misal "one size", "XL", "S/M", "M/L", "All Size"; tulis "-" jika tidak terlihat). Jika pesanan "XL" tetapi stiker tertulis "one size" atau "S/M" -> sizeMismatch=true!\n' +
+        '   - JUMLAH (PCS): Hitung jumlah barang/stiker utama yang ditunjukkan (default 1 untuk 1 plastik/stiker yang dipegang).\n' +
+        '4. PENTING — ABAIKAN RESI PENGIRIMAN SAAT CEK BARANG: Jika kamera saat ini HANYA memperlihatkan kertas label pengiriman/resi (ada barcode ekspedisi SPX/J&T/Shopee/TikTok/alamat penerima), meja kosong, lakban, atau tangan kosong TANPA stiker produk / barang yang ditunjukkan, WAJIB set isUnclear=true dan detectedItems=[]!\n' +
+        'Kembalikan labelItems persis sesuai data pesanan di atas, dan detectedItems sesuai teks stiker produk / barang utama yang benar-benar terlihat.'
+      : 'Periksa gambar dengan teliti. Ekstrak daftar item pesanan dari LABEL PENGIRIMAN ke dalam labelItems (productName, color, size, qty), ' +
+        'lalu baca STIKER LABEL PRODUK / barang utama di depan kamera ke dalam detectedItems (productName, color, size, qty). ' +
+        'Abaikan plastik/stiker buram di latar belakang. Cocokkan 4 hal: Nama Produk, Warna, Ukuran/Size, dan Jumlah (Pcs). ' +
+        'Jika label atau barang tidak terlihat jelas, set isUnclear=true dan beri guidance singkat dalam Bahasa Indonesia.';
 
   inputBlocks.push({ type: 'text', text: labelContextInstruction });
 
@@ -352,9 +359,8 @@ export async function verifyPackedItemsWithGemini(params: {
       ai.interactions.create({
         model: GEMINI_VISION_MODEL,
         system_instruction:
-          'Anda adalah inspektor QC gudang e-commerce yang sangat teliti mencegah salah kirim barang (wrong item, wrong color, wrong qty). ' +
-          'Utamakan keamanan: jika warna berbeda, produk berbeda, atau jumlah pcs kurang/lebih, WAJIB laporkan perbedaan secara jujur dan jelas. ' +
-          'Jika barang fisik sesuai dengan label, gunakan nama produk dan warna yang konsisten agar sistem dapat mencocokkannya dengan akurat. ' +
+          'Anda adalah inspektor QC gudang e-commerce yang sangat teliti membaca stiker label produk pada kemasan plastik/baju dan mencocokkannya dengan label pengiriman untuk mencegah salah kirim (salah produk, salah warna, salah ukuran/size, atau salah qty). ' +
+          'JANGAN PERNAH menebak cocok jika teks pada stiker jelas berbeda! Salin persis teks nama produk, warna, dan ukuran yang tercetak pada stiker di foreground, dan abaikan stiker buram di background. ' +
           'Jawab HANYA dalam JSON sesuai skema.',
         input: inputBlocks,
         generation_config: {
@@ -369,7 +375,7 @@ export async function verifyPackedItemsWithGemini(params: {
               isUnclear: {
                 type: 'boolean',
                 description:
-                  'True jika gambar terlalu buram, gelap, atau barang/label belum terlihat sehingga tidak bisa diverifikasi.',
+                  'True jika gambar terlalu buram, gelap, hanya menampilkan kertas resi/meja kosong, atau belum ada stiker produk/barang yang ditunjukkan.',
               },
               labelItems: {
                 type: 'array',
@@ -378,9 +384,10 @@ export async function verifyPackedItemsWithGemini(params: {
                   properties: {
                     productName: { type: 'string' },
                     color: { type: 'string' },
+                    size: { type: 'string' },
                     qty: { type: 'integer' },
                   },
-                  required: ['productName', 'color', 'qty'],
+                  required: ['productName', 'color', 'size', 'qty'],
                 },
               },
               detectedItems: {
@@ -390,22 +397,27 @@ export async function verifyPackedItemsWithGemini(params: {
                   properties: {
                     productName: { type: 'string' },
                     color: { type: 'string' },
+                    size: { type: 'string' },
                     qty: { type: 'integer' },
                   },
-                  required: ['productName', 'color', 'qty'],
+                  required: ['productName', 'color', 'size', 'qty'],
                 },
               },
               productMismatch: {
                 type: 'boolean',
-                description: 'True jika jenis/nama produk fisik berbeda dari label.',
+                description: 'True jika nama/jenis produk pada stiker/barang berbeda dari pesanan.',
               },
               colorMismatch: {
                 type: 'boolean',
-                description: 'True jika warna barang fisik berbeda dari label.',
+                description: 'True jika warna produk pada stiker/barang berbeda dari pesanan.',
+              },
+              sizeMismatch: {
+                type: 'boolean',
+                description: 'True jika ukuran/size pada stiker produk berbeda dari pesanan (mis. XL vs One Size).',
               },
               qtyMismatch: {
                 type: 'boolean',
-                description: 'True jika jumlah pcs barang fisik berbeda dari label.',
+                description: 'True jika jumlah pcs barang jelas berbeda dari pesanan.',
               },
               guidance: {
                 type: 'string',
@@ -418,6 +430,7 @@ export async function verifyPackedItemsWithGemini(params: {
               'detectedItems',
               'productMismatch',
               'colorMismatch',
+              'sizeMismatch',
               'qtyMismatch',
               'guidance',
             ],
@@ -433,6 +446,7 @@ export async function verifyPackedItemsWithGemini(params: {
       detectedItems?: Array<Partial<PackingItemSpec>>;
       productMismatch?: boolean;
       colorMismatch?: boolean;
+      sizeMismatch?: boolean;
       qtyMismatch?: boolean;
       guidance?: string;
     }>(interaction.output_text);
@@ -455,6 +469,7 @@ export async function verifyPackedItemsWithGemini(params: {
     return evaluatePackingComparison(effectiveLabelItems, detectedItems, {
       aiProductMismatchHint: Boolean(parsed.productMismatch),
       aiColorMismatchHint: Boolean(parsed.colorMismatch),
+      aiSizeMismatchHint: Boolean(parsed.sizeMismatch),
       aiQtyMismatchHint: Boolean(parsed.qtyMismatch),
       aiGuidance: String(parsed.guidance || '').trim() || undefined,
       isUnclear: Boolean(parsed.isUnclear),

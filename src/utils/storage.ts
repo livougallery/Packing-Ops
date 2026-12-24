@@ -23,6 +23,10 @@ import {
   sanitizePolaNomorRows,
 } from './packingLogic';
 import type { ReturRecord } from './returLogic';
+import {
+  DEFAULT_DRIVE_ROOT_FOLDER_ID,
+  DEFAULT_DRIVE_ROOT_FOLDER_NAME,
+} from './driveFolder';
 import { isIOSDevice, isStandalonePwa } from './hardware';
 
 const STORAGE_KEY_ORDERS = 'packbukti_order_rows_v3';
@@ -47,7 +51,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxDurationMinutes: 10,
   scanCooldownSeconds: 3,
   enableSound: true,
-  driveRootFolderName: 'Rekaman_Packing_ECommerce',
+  stopByScanEnabled: true,
+  driveRootFolderName: DEFAULT_DRIVE_ROOT_FOLDER_NAME,
+  driveRootFolderId: DEFAULT_DRIVE_ROOT_FOLDER_ID,
   videoResolution: '720p',
 };
 
@@ -441,10 +447,19 @@ export function loadSettings(): AppSettings {
         typeof parsed?.enableSound === 'boolean'
           ? parsed.enableSound
           : DEFAULT_SETTINGS.enableSound,
+      stopByScanEnabled:
+        typeof parsed?.stopByScanEnabled === 'boolean'
+          ? parsed.stopByScanEnabled
+          : DEFAULT_SETTINGS.stopByScanEnabled,
       driveRootFolderName:
         typeof parsed?.driveRootFolderName === 'string'
           ? parsed.driveRootFolderName
           : DEFAULT_SETTINGS.driveRootFolderName,
+      driveRootFolderId:
+        typeof parsed?.driveRootFolderId === 'string' &&
+        parsed.driveRootFolderId.trim()
+          ? parsed.driveRootFolderId.trim()
+          : DEFAULT_DRIVE_ROOT_FOLDER_ID,
       videoResolution: parsed?.videoResolution === '480p' ? '480p' : '720p',
     };
   } catch {

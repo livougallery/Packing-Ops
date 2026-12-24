@@ -77,6 +77,8 @@ function mismatchBadgeLabel(field: MismatchField): string {
       return 'NAMA PRODUK BEDA';
     case 'color':
       return 'WARNA BEDA';
+    case 'size':
+      return 'UKURAN BEDA';
     case 'qty':
       return 'JUMLAH PCS BEDA';
     case 'missing_item':
@@ -93,7 +95,7 @@ export const PackingQualityCheckModal: React.FC<
   onClose,
   sessionToken,
   cameraReady,
-  aiCameraEnabled = false,
+  aiCameraEnabled = true,
   onCaptureCameraFrame,
   labelItems,
   onLabelItemsChange,
@@ -123,6 +125,7 @@ export const PackingQualityCheckModal: React.FC<
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
           'x-packbukti-token': sessionToken,
         },
         body: JSON.stringify({ imageDataUrl }),
@@ -168,6 +171,7 @@ export const PackingQualityCheckModal: React.FC<
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
           'x-packbukti-token': sessionToken,
         },
         body: JSON.stringify({

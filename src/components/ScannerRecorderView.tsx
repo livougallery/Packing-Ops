@@ -95,6 +95,13 @@ import {
   getMatchedLabelItemIndices,
   buildMismatchSignature,
 } from '../utils/packingVerification';
+import {
+  type SmartRescanState,
+  createInitialSmartRescanState,
+  evaluateSmartRescanCameraTick,
+  evaluateSmartRescanUsbScan,
+  isCodeMatchingActiveLabel,
+} from '../utils/smartRescanStop';
 import { isSessionExpiredHttpError } from '../utils/sessionHttp';
 import type {
   ScanFrameWorkerRequest,
@@ -283,7 +290,21 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const hasPlayedMatchChimeRef = useRef<boolean>(false);
   const labelRetryTimersRef = useRef<number[]>([]);
   const lastSyncedProductSigRef = useRef<string>('');
-  const aiServiceUnavailableRef = useRef<boolean>(true);
+  const aiServiceUnavailableRef = useRef<boolean>(false);
+  const aiRateLimitUntilMsRef = useRef<number>(0);
+
+  // State & ref untuk "Scan Ulang Pintar" (label aman tampil penuh di awal, tahan 2 detik saat selesai)
+  const smartRescanRef = useRef<SmartRescanState | null>(null);
+  const stopByScanEnabledRef = useRef<boolean>(settings.stopByScanEnabled !== false);
+  const [smartRescanUi, setSmartRescanUi] = useState<{
+    phase: 'initial_show' | 'armed' | 'holding';
+    holdRemainingSeconds: number | null;
+    holdProgressPct: number;
+  } | null>(null);
+
+  useEffect(() => {
+    stopByScanEnabledRef.current = settings.stopByScanEnabled !== false;
+  }, [settings.stopByScanEnabled]);
 
   const updateQcLabelItemsSync = useCallback((items: PackingItemSpec[]) => {
     qcLabelItemsRef.current = items;
@@ -695,6 +716,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       labelRetryTimersRef.current = [];
       setActiveOrder(null);
       activeOrderRef.current = null;
+      smartRescanRef.current = null;
+      setSmartRescanUi(null);
       elapsedSecondsRef.current = 0;
       setElapsedSeconds(0);
       setCameraBoxMode('idle');
@@ -781,6 +804,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     labelRetryTimersRef.current = [];
     setActiveOrder(null);
     activeOrderRef.current = null;
+    smartRescanRef.current = null;
+    setSmartRescanUi(null);
     elapsedSecondsRef.current = 0;
     setElapsedSeconds(0);
     setCameraBoxMode('idle');
@@ -1003,6 +1028,15 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             onSessionInvalid?.();
             return;
           }
+          if (res.status === 429) {
+            aiRateLimitUntilMsRef.current = Date.now() + 12_000;
+            if (!isAuto) {
+              setQcLiveStatusNote(
+                'Batas cek AI sementara penuh — tunggu beberapa detik.'
+              );
+            }
+            return;
+          }
           if (
             res.status === 503 ||
             res.status === 403 ||
@@ -1022,8 +1056,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         }
         if (data?.verification) {
           const result = data.verification as PackingVerificationResult;
+          const activeLabelItems =
+            knownItems.length > 0 ? knownItems : result.labelItems;
           if (result.labelItems.length > 0 && knownItems.length === 0) {
-            setQcLabelItems(result.labelItems);
+            updateQcLabelItemsSync(result.labelItems);
           }
 
           if (result.status === 'mismatch') {
@@ -1042,10 +1078,55 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               hasPlayedMatchChimeRef.current = true;
               triggerQcFeedback('match');
             }
-          } else if (!isAuto) {
-            setQcResult(result);
-            setQcLiveStatusNote(result.summary);
-            triggerQcFeedback('unclear');
+          } else {
+            // Cek apakah ada item baru yang cocok (parsial per stiker pada order multi-item)
+            const matchedNow = getMatchedLabelItemIndices(
+              activeLabelItems,
+              result
+            );
+            if (matchedNow.length > 0) {
+              const prevSet = new Set(verifiedProductIndicesRef.current);
+              const prevSize = prevSet.size;
+              matchedNow.forEach((idx) => prevSet.add(idx));
+              const mergedArr = Array.from(prevSet);
+              verifiedProductIndicesRef.current = mergedArr;
+              setVerifiedProductIndices(mergedArr);
+              lastAlertSignatureRef.current = '';
+
+              if (
+                activeLabelItems.length > 0 &&
+                mergedArr.length >= activeLabelItems.length
+              ) {
+                const promotedMatch: PackingVerificationResult = {
+                  ...result,
+                  status: 'match',
+                  summary: `Semua produk (${activeLabelItems.length}) sesuai label pesanan!`,
+                  mismatches: [],
+                };
+                setQcResult(promotedMatch);
+                setQcLiveStatusNote(promotedMatch.summary);
+                if (!hasPlayedMatchChimeRef.current) {
+                  hasPlayedMatchChimeRef.current = true;
+                  triggerQcFeedback('match');
+                }
+              } else {
+                // Bersihkan status mismatch lama jika stiker yang baru ditunjukkan sudah benar
+                if (qcResultRef.current?.status === 'mismatch') {
+                  setQcResult(result);
+                }
+                setQcLiveStatusNote(
+                  `${mergedArr.length}/${activeLabelItems.length} produk cocok · Tunjukkan berikutnya`
+                );
+                if (mergedArr.length > prevSize) {
+                  playSoundFeedback('pickup_ok', isSoundActive);
+                  triggerFlash('green');
+                }
+              }
+            } else if (!isAuto) {
+              setQcResult(result);
+              setQcLiveStatusNote(result.summary);
+              triggerQcFeedback('unclear');
+            }
           }
         }
       } catch {
@@ -1062,15 +1143,47 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       captureLiveCameraFrame,
       isSoundActive,
       triggerQcFeedback,
+      triggerFlash,
       onSessionInvalid,
+      updateQcLabelItemsSync,
     ]
   );
 
-  // AI kamera dinonaktifkan — produk dimuat langsung dari POS Pancake / Data Packing
+  // Pemantauan AI otomatis selama rekaman berjalan: membaca stiker label produk yang ditunjukkan ke kamera
+  // dan mencocokkannya dengan produk pada label pengiriman / POS Pancake secara berkala.
   useEffect(() => {
-    void handleReadLabelFromLiveCamera;
-    void handleCheckItemsFromLiveCamera;
-  }, [handleReadLabelFromLiveCamera, handleCheckItemsFromLiveCamera]);
+    if (!isRecording || !sessionToken || qcLabelItems.length === 0) return;
+
+    const runAutoCheck = () => {
+      if (!isRecordingRef.current) return;
+      if (aiServiceUnavailableRef.current) return;
+      if (Date.now() < aiRateLimitUntilMsRef.current) return;
+      if (qcModalOpenRef.current || isCheckingItemsLiveRef.current) return;
+      if (isReadingLabelLiveRef.current) return;
+      // Hentikan polling otomatis jika seluruh produk pesanan sudah terverifikasi cocok
+      const totalItems = qcLabelItemsRef.current.length;
+      if (
+        totalItems > 0 &&
+        verifiedProductIndicesRef.current.length >= totalItems &&
+        qcResultRef.current?.status !== 'mismatch'
+      ) {
+        return;
+      }
+      void handleCheckItemsFromLiveCamera({ autoCheck: true });
+    };
+
+    const initialTimer = window.setTimeout(runAutoCheck, 1800);
+    const intervalId = window.setInterval(runAutoCheck, 3500);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [
+    isRecording,
+    sessionToken,
+    qcLabelItems.length,
+    handleCheckItemsFromLiveCamera,
+  ]);
 
   // Jika Data Packing baru tersinkronisasi saat rekaman sudah berjalan, tampilkan produk otomatis
   useEffect(() => {
@@ -1154,11 +1267,20 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       setVerifiedProductIndices([]);
       verifiedProductIndicesRef.current = [];
       lastSyncedProductSigRef.current = '';
-      aiServiceUnavailableRef.current = true;
+      aiServiceUnavailableRef.current = false;
+      aiRateLimitUntilMsRef.current = 0;
       setQcMismatchBannerDismissed(false);
       setQcLiveStatusNote(null);
       lastAlertSignatureRef.current = '';
       hasPlayedMatchChimeRef.current = false;
+
+      const startNowMs = Date.now();
+      smartRescanRef.current = createInitialSmartRescanState(startNowMs);
+      setSmartRescanUi({
+        phase: 'initial_show',
+        holdRemainingSeconds: null,
+        holdProgressPct: 0,
+      });
 
       recordingStartDateRef.current = new Date();
       recordingStartDeviceNameRef.current = String(settings.deviceName || '').trim();
@@ -1201,17 +1323,44 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       if (parsedFromSheet.length > 0) {
         qcLabelItemsRef.current = parsedFromSheet;
         setQcLabelItems(parsedFromSheet);
-        setQcLiveStatusNote('POS Pancake');
+        setQcLiveStatusNote('Tunjukkan stiker produk ke kamera');
       }
 
-      // 2. Cari order langsung ke POS Pancake via backend (AI kamera dinonaktifkan)
-      initialScanFrameRef.current = null;
-      firstCandidateFrameRef.current = null;
-      followUpScanFrameRef.current = null;
+      // Helper fallback: baca produk langsung dari foto label pengiriman cetak menggunakan AI Vision
+      const tryFallbackReadPrintedLabel = () => {
+        if (!isRecordingRef.current || qcLabelItemsRef.current.length > 0) return;
+        if (aiServiceUnavailableRef.current) return;
+        const bestFrame =
+          followUpScanFrameRef.current ||
+          initialScanFrameRef.current ||
+          firstCandidateFrameRef.current ||
+          captureLiveCameraFrame();
+        void handleReadLabelFromLiveCamera(true, bestFrame).then((ok) => {
+          if (
+            !ok &&
+            isRecordingRef.current &&
+            qcLabelItemsRef.current.length === 0 &&
+            !aiServiceUnavailableRef.current
+          ) {
+            const retryId = window.setTimeout(() => {
+              if (
+                isRecordingRef.current &&
+                qcLabelItemsRef.current.length === 0 &&
+                !aiServiceUnavailableRef.current
+              ) {
+                void handleReadLabelFromLiveCamera(true);
+              }
+            }, 2200);
+            labelRetryTimersRef.current.push(retryId);
+          }
+        });
+      };
+
+      // 2. Cari order ke POS Pancake via backend, lalu fallback otomatis baca label cetak via AI Vision jika belum ada di Pancake
       if (sessionToken && parsedFromSheet.length === 0) {
         isReadingLabelLiveRef.current = true;
         setIsReadingLabelLive(true);
-        setQcLiveStatusNote('Mencari di POS Pancake...');
+        setQcLiveStatusNote('Mencari produk order...');
 
         fetch('/api/pancake/lookup-order', {
           method: 'POST',
@@ -1247,7 +1396,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               clearLabelRetryTimers();
               const items = data.items as PackingItemSpec[];
               updateQcLabelItemsSync(items);
-              setQcLiveStatusNote('POS Pancake');
+              setQcLiveStatusNote('Tunjukkan stiker produk ke kamera');
               // Lengkapi nomor order / resi jika POS Pancake mengembalikannya
               const curr = activeOrderRef.current;
               if (
@@ -1263,21 +1412,25 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                 activeOrderRef.current = enriched;
                 setActiveOrder(enriched);
               }
-            } else if (data && data.pancakeConnected === false) {
-              setQcLiveStatusNote('POS Pancake belum terhubung');
-            } else if (data && data.reason === 'api_error') {
-              setQcLiveStatusNote('Gagal akses POS Pancake · Ketuk isi');
             } else {
-              setQcLiveStatusNote('Order tidak ada di Pancake · Ketuk isi');
+              // Order tidak ditemukan di POS Pancake atau Pancake belum terhubung -> baca langsung dari label cetak di kamera!
+              isReadingLabelLiveRef.current = false;
+              setIsReadingLabelLive(false);
+              tryFallbackReadPrintedLabel();
+              return;
             }
           })
           .catch(() => {
             if (!isRecordingRef.current) return;
-            setQcLiveStatusNote('Gagal akses POS Pancake · Ketuk isi');
-          })
-          .finally(() => {
             isReadingLabelLiveRef.current = false;
             setIsReadingLabelLive(false);
+            tryFallbackReadPrintedLabel();
+          })
+          .finally(() => {
+            if (qcLabelItemsRef.current.length > 0) {
+              isReadingLabelLiveRef.current = false;
+              setIsReadingLabelLive(false);
+            }
           });
       }
 
@@ -1457,7 +1610,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   }, [isTourActive]);
 
   const handleBarcodeDetected = useCallback(
-    async (rawCode: string) => {
+    async (rawCode: string, source: 'camera' | 'usb' = 'camera') => {
       // Selama tur interaktif aktif, jangan jalankan scan atau rekaman sungguhan
       if (isTourActiveRef.current) return;
 
@@ -1513,14 +1666,37 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           code,
           currentActive,
           orderRows,
-          polaRows
+          polaRows,
+          { stopByScanEnabled: settings.stopByScanEnabled !== false }
         );
 
+        if (secondScanEval.outcome === 'ignore_same_label') {
+          lastScanRef.current = { code, timestamp: nowMs };
+          return;
+        }
+
         if (secondScanEval.outcome === 'stop_recording') {
+          if (source === 'camera') {
+            // Untuk kamera HP, penghentian via scan ulang dikelola oleh "Scan Ulang Pintar"
+            // (label aman tampil penuh di awal, sempat hilang, lalu tahan 2 detik saat selesai)
+            return;
+          }
+          // Untuk scanner tembak USB/Bluetooth, tombol pelatuk ditekan sengaja oleh packer
+          const usbEval = evaluateSmartRescanUsbScan(
+            smartRescanRef.current || createInitialSmartRescanState(nowMs - 5000),
+            nowMs
+          );
+          smartRescanRef.current = usbEval.nextState;
+          if (!usbEval.shouldTriggerStop) {
+            return;
+          }
           lastScanRef.current = { code, timestamp: nowMs };
           if (qcResultRef.current?.status === 'mismatch') {
             playSoundFeedback('mismatch_alert', isSoundActive);
             triggerFlash('red');
+            if (smartRescanRef.current) {
+              smartRescanRef.current = { ...smartRescanRef.current, phase: 'armed' };
+            }
             setShowMismatchStopConfirm(true);
             return;
           }
@@ -1542,6 +1718,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     },
     [
       settings.scanCooldownSeconds,
+      settings.stopByScanEnabled,
       orderRows,
       polaRows,
       captureLiveCameraFrame,
@@ -1552,6 +1729,100 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       showCameraToast,
     ]
   );
+
+  /**
+   * Evaluasi setiap frame barcode kamera untuk "Scan Ulang Pintar":
+   * - Dipanggil setiap ~115ms baik saat barcode terbaca maupun kosong (rawCode === null).
+   * - Selama label awal terus tampil di layar, rekaman tidak pernah terpotong.
+   * - Setelah durasi >= 6 detik dan label sempat hilang >= 3.5 detik, mengarahkan kembali
+   *   label yang sama selama 2 detik otomatis menyimpan & mengakhiri rekaman.
+   */
+  const processCameraFrameForSmartStop = useCallback(
+    (rawCode: string | null) => {
+      if (
+        !isRecordingRef.current ||
+        !stopByScanEnabledRef.current ||
+        !smartRescanRef.current ||
+        !activeOrderRef.current ||
+        isTourActiveRef.current
+      ) {
+        return;
+      }
+
+      const active = activeOrderRef.current;
+      const activeCodes = [
+        active.scannedCode,
+        active.secondScannedCode || '',
+        active.nomorOrder,
+        active.nomorResi,
+      ]
+        .flatMap((v) => String(v || '').split(','))
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const sawActiveLabel = isCodeMatchingActiveLabel(rawCode, activeCodes);
+      const nowMs = Date.now();
+      const prevPhase = smartRescanRef.current.phase;
+      const evalRes = evaluateSmartRescanCameraTick(
+        smartRescanRef.current,
+        sawActiveLabel,
+        nowMs
+      );
+      smartRescanRef.current = evalRes.nextState;
+
+      if (evalRes.nextState.phase !== 'triggered') {
+        const nextPhase = evalRes.nextState.phase;
+        setSmartRescanUi((prev) => {
+          if (
+            prev &&
+            prev.phase === nextPhase &&
+            prev.holdRemainingSeconds === evalRes.holdRemainingSeconds &&
+            Math.abs(prev.holdProgressPct - evalRes.holdProgressPct) < 8
+          ) {
+            return prev;
+          }
+          return {
+            phase: nextPhase,
+            holdRemainingSeconds: evalRes.holdRemainingSeconds,
+            holdProgressPct: evalRes.holdProgressPct,
+          };
+        });
+      }
+
+      if (prevPhase !== 'holding' && evalRes.nextState.phase === 'holding') {
+        playSoundFeedback('start', isSoundActive);
+      }
+
+      if (evalRes.shouldTriggerStop) {
+        setSmartRescanUi(null);
+        lastScanRef.current = {
+          code: active.scannedCode || active.nomorResi || active.nomorOrder,
+          timestamp: nowMs,
+        };
+        if (qcResultRef.current?.status === 'mismatch') {
+          playSoundFeedback('mismatch_alert', isSoundActive);
+          triggerFlash('red');
+          smartRescanRef.current = {
+            ...evalRes.nextState,
+            phase: 'armed',
+            holdStartedAtMs: null,
+            lastHoldSeenAtMs: null,
+          };
+          setShowMismatchStopConfirm(true);
+          return;
+        }
+        void finishRecordingAndSave('barcode_stop');
+      }
+    },
+    [finishRecordingAndSave, isSoundActive, triggerFlash]
+  );
+
+  const processCameraFrameForSmartStopRef = useRef(
+    processCameraFrameForSmartStop
+  );
+  useEffect(() => {
+    processCameraFrameForSmartStopRef.current = processCameraFrameForSmartStop;
+  }, [processCameraFrameForSmartStop]);
 
   // Daftarkan callback pause/resume kamera ke AppHeader bersama
   useEffect(() => {
@@ -1767,9 +2038,16 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             nativeBusy = true;
             try {
               const results = await detector.detect(videoPreviewRef.current);
-              if (results && results.length > 0 && results[0].rawValue) {
+              const detectedRaw =
+                results && results.length > 0 && results[0].rawValue
+                  ? results[0].rawValue
+                  : null;
+              if (isRecordingRef.current) {
+                processCameraFrameForSmartStopRef.current(detectedRaw);
+              }
+              if (detectedRaw) {
                 const evalRes = evaluateConsecutiveBarcodeRead(
-                  results[0].rawValue,
+                  detectedRaw,
                   consecutiveReadRef.current,
                   Date.now()
                 );
@@ -1778,7 +2056,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                   firstCandidateFrameRef.current = captureLiveCameraFrame();
                 }
                 if (evalRes.confirmedCode) {
-                  void handleBarcodeDetectedRef.current(evalRes.confirmedCode);
+                  void handleBarcodeDetectedRef.current(evalRes.confirmedCode, 'camera');
                 }
               }
             } catch {
@@ -1806,6 +2084,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             if (resp.engine) {
               setScannerEngine(resp.engine);
             }
+            if (isRecordingRef.current) {
+              processCameraFrameForSmartStopRef.current(resp.code || null);
+            }
             if (resp.code) {
               const evalRes = evaluateConsecutiveBarcodeRead(
                 resp.code,
@@ -1817,7 +2098,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                 firstCandidateFrameRef.current = captureLiveCameraFrame();
               }
               if (evalRes.confirmedCode) {
-                void handleBarcodeDetectedRef.current(evalRes.confirmedCode);
+                void handleBarcodeDetectedRef.current(evalRes.confirmedCode, 'camera');
               }
             }
           };
@@ -1971,7 +2252,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         if (keyBuffer.trim().length >= 5) {
           const captured = keyBuffer.trim();
           keyBuffer = '';
-          void handleBarcodeDetectedRef.current(captured);
+          void handleBarcodeDetectedRef.current(captured, 'usb');
         } else {
           keyBuffer = '';
         }
@@ -2560,6 +2841,46 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                   </span>
                 </div>
 
+                {/* Hitung Mundur Scan Ulang Pintar (Tahan Label 2 Detik untuk Selesai) */}
+                {smartRescanUi?.phase === 'holding' && (
+                  <div
+                    data-testid="smart-rescan-hold-banner"
+                    role="status"
+                    aria-live="assertive"
+                    className="max-w-md mx-auto w-full rounded-xl bg-emerald-950/92 backdrop-blur-md border border-emerald-400/80 text-white px-3.5 py-2 shadow-xl space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs font-bold">
+                      <span className="inline-flex items-center gap-1.5 text-emerald-200">
+                        <ScanBarcode className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span>Scan ulang · Tahan label untuk selesai</span>
+                      </span>
+                      <span className="font-mono text-emerald-300 tabular-nums shrink-0">
+                        {smartRescanUi.holdRemainingSeconds ?? 1}d
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-400 transition-[width] duration-150 ease-linear"
+                        style={{ width: `${smartRescanUi.holdProgressPct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Panduan singkat 5 detik pertama agar packer tahu label resi aman tampil full di layar */}
+                {elapsedSeconds <= 5 &&
+                  !durationReminderText &&
+                  smartRescanUi?.phase !== 'holding' && (
+                    <div
+                      data-testid="recording-claim-safe-hint"
+                      className="max-w-md mx-auto w-fit rounded-full bg-neutral-950/75 backdrop-blur-md border border-white/15 text-neutral-100 px-3 py-1 text-[11px] font-medium shadow"
+                    >
+                      {settings.stopByScanEnabled !== false
+                        ? 'Tunjukkan resi penuh · Scan ulang 2d saat selesai'
+                        : 'Tunjukkan resi penuh · Tekan Stop saat selesai'}
+                    </div>
+                  )}
+
                 {/* Pengingat Durasi Setiap 2 Menit */}
                 {durationReminderText && (
                   <div
@@ -3142,10 +3463,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                 </div>
                 <div className="space-y-1">
                   <h3 className="text-sm sm:text-base font-extrabold text-neutral-900 dark:text-white leading-snug">
-                    Batalkan rekaman order {cancelTargetLabel}?
+                    Hentikan rekaman order {cancelTargetLabel}?
                   </h3>
-                  <p className="text-xs text-orange-700 dark:text-orange-300 font-semibold">
-                    Jika dibatalkan, video tidak disimpan dan sesi direset.
+                  <p className="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                    Pilih <strong>Simpan Video</strong> untuk mengakhiri &amp; menyimpan bukti packing, atau <strong>Buang Video</strong> jika ingin membatalkan sesi ini.
                   </p>
                   <p
                     data-testid="cancel-dialog-live-timer"
@@ -3157,22 +3478,39 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               </div>
             </div>
 
-            <div className="shrink-0 grid grid-cols-2 gap-2.5 pt-2 border-t border-neutral-200 dark:border-neutral-800">
-              <button
-                type="button"
-                data-testid="cancel-dialog-continue-btn"
-                onClick={() => setShowCancelConfirmDialog(false)}
-                className="min-h-[44px] py-2 px-3 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-bold text-xs sm:text-sm transition-colors cursor-pointer"
-              >
-                Lanjut Rekam
-              </button>
+            <div className="shrink-0 flex flex-col gap-2 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="stop-dialog-save-btn"
+                  onClick={() => {
+                    setShowCancelConfirmDialog(false);
+                    if (qcResultRef.current?.status === 'mismatch') {
+                      setShowMismatchStopConfirm(true);
+                      return;
+                    }
+                    void finishRecordingAndSave('manual_stop');
+                  }}
+                  className="min-h-[44px] py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs sm:text-sm transition-colors cursor-pointer"
+                >
+                  Simpan Video
+                </button>
+                <button
+                  type="button"
+                  data-testid="cancel-dialog-continue-btn"
+                  onClick={() => setShowCancelConfirmDialog(false)}
+                  className="min-h-[44px] py-2 px-3 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-bold text-xs sm:text-sm transition-colors cursor-pointer"
+                >
+                  Lanjut Rekam
+                </button>
+              </div>
               <button
                 type="button"
                 data-testid="cancel-dialog-confirm-btn"
                 onClick={() => void confirmCancelAndDiscardRecording()}
-                className="min-h-[44px] py-2 px-3 rounded-xl bg-red-50 dark:bg-red-950/60 hover:bg-red-100 dark:hover:bg-red-900/60 border border-red-400 dark:border-red-500 text-red-700 dark:text-red-200 font-bold text-xs sm:text-sm transition-colors cursor-pointer"
+                className="min-h-[40px] py-2 px-3 rounded-xl bg-red-50 dark:bg-red-950/60 hover:bg-red-100 dark:hover:bg-red-900/60 border border-red-400/70 dark:border-red-500/60 text-red-700 dark:text-red-300 font-bold text-xs transition-colors cursor-pointer"
               >
-                Batal
+                Batalkan &amp; Buang Video
               </button>
             </div>
           </div>
@@ -3388,7 +3726,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         onClose={() => setQcModalOpen(false)}
         sessionToken={sessionToken}
         cameraReady={cameraReady}
-        aiCameraEnabled={false}
+        aiCameraEnabled={true}
         onCaptureCameraFrame={captureLiveCameraFrame}
         labelItems={qcLabelItems}
         onLabelItemsChange={updateQcLabelItemsSync}

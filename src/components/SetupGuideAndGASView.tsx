@@ -70,6 +70,12 @@ import {
   type GoogleSheetConnectionInfo,
 } from '../utils/googleSheetsSync';
 import type { PancakeConnectionPublicStatus } from '../utils/pancakePos';
+import { isSessionExpiredHttpError } from '../utils/sessionHttp';
+import {
+  extractGoogleDriveFolderId,
+  validateGoogleDriveFolderIdInput,
+  formatDriveFolderIdShort,
+} from '../utils/driveFolder';
 
 // [AWAL BAGIAN YANG DIGANTI DI SetupGuideAndGASView.tsx: Props Foto Profil & Tombol Kembali "‹"]
 interface SetupGuideAndGASViewProps {
@@ -80,6 +86,7 @@ interface SetupGuideAndGASViewProps {
   profilePhotoUrl?: string;
   onBackToApp?: () => void;
   sessionToken: string;
+  onSessionInvalid?: () => void;
   packerNamesList: string[];
   onRefreshPackerList: () => Promise<boolean | void>;
   devicesList: DaftarPerangkatRow[];
@@ -212,6 +219,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   profilePhotoUrl = '',
   onBackToApp,
   sessionToken,
+  onSessionInvalid,
   onRefreshPackerList,
   devicesList,
   onRefreshDevices,
@@ -237,13 +245,28 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
     }
   }, [googleSheetInfo]);
 
+  const onSessionInvalidRef = useRef(onSessionInvalid);
+  onSessionInvalidRef.current = onSessionInvalid;
+
   useEffect(() => {
     if (!sessionToken) return;
     fetch('/api/pancake/status', {
       cache: 'no-store',
-      headers: { Authorization: `Bearer ${sessionToken}` },
+      headers: {
+        Authorization: `Bearer ${sessionToken}`,
+        'x-packbukti-token': sessionToken,
+      },
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (isSessionExpiredHttpError(res.status, data?.message)) {
+            onSessionInvalidRef.current?.();
+          }
+          return null;
+        }
+        return data;
+      })
       .then((data) => {
         if (data?.pancake) {
           setPancakeConfig(data.pancake as PancakeConnectionPublicStatus);
@@ -280,6 +303,43 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   const [tempDriveFolder, setTempDriveFolder] = useState<string>(
     settings.driveRootFolderName
   );
+  const [tempDriveFolderId, setTempDriveFolderId] = useState<string>(
+    settings.driveRootFolderId || ''
+  );
+  const [driveFolderError, setDriveFolderError] = useState<string | null>(null);
+  const [isSavingDriveFolder, setIsSavingDriveFolder] = useState(false);
+
+  const onUpdateSettingsRef = useRef(onUpdateSettings);
+  onUpdateSettingsRef.current = onUpdateSettings;
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    fetch('/api/drive-folder/config', {
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${sessionToken}`,
+        'x-packbukti-token': sessionToken,
+      },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.driveFolder) {
+          const srvName = String(
+            data.driveFolder.driveRootFolderName || ''
+          ).trim();
+          const srvId = String(
+            data.driveFolder.driveRootFolderId || ''
+          ).trim();
+          if (srvId || srvName) {
+            onUpdateSettingsRef.current({
+              ...(srvName ? { driveRootFolderName: srvName } : {}),
+              driveRootFolderId: srvId,
+            });
+          }
+        }
+      })
+      .catch(() => {});
+  }, [sessionToken]);
 
   // State untuk Daftar Perangkat (Dropdown, (+) Tambah perangkat, dan menu ⋯ Nonaktifkan)
   const [showAddDeviceModal, setShowAddDeviceModal] = useState(false);
@@ -694,6 +754,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
           pin: pinCheck.cleanedPin,
           peran: newMemberRole,
           token: sessionToken,
+          scriptUrl: configuredUrl,
         }),
       });
       const data = await res.json();
@@ -811,6 +872,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
           scriptUrl: configuredUrl,
           token: sessionToken,
           driveRootFolderName: settings.driveRootFolderName,
+          driveRootFolderId: settings.driveRootFolderId || '',
         }),
       });
       const data = await res.json();
@@ -819,16 +881,20 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
       if (incomingSchema && onGasSchemaStatusChange) {
         onGasSchemaStatusChange(incomingSchema);
       }
+      const folderDetail =
+        ok && data?.folderName
+          ? ` Folder aktif: ${data.folderName}${data.scriptAccountEmail ? ` (${data.scriptAccountEmail})` : ''}.`
+          : '';
       setConnectionState({
         loading: false,
         connected: ok,
         outdated: Boolean(incomingSchema?.outdated),
         message:
-          typeof data?.message === 'string' && data.message.trim()
+          (typeof data?.message === 'string' && data.message.trim()
             ? data.message.trim()
             : ok
               ? 'Koneksi Google Drive & Spreadsheet aktif!'
-              : 'Gagal menghubungkan ke Google Apps Script.',
+              : 'Gagal menghubungkan ke Google Apps Script.') + folderDetail,
       });
     } catch {
       setConnectionState({
@@ -1956,6 +2022,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
             sessionToken={sessionToken}
             onStatusChange={setPancakeConfig}
             onOrdersSynced={onRefreshOrderRows}
+            onSessionInvalid={onSessionInvalid}
           />
         )}
 
@@ -2125,6 +2192,52 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               </span>
             </button>
           </div>
+
+          {/* Hentikan lewat scan ulang: toggle (AKTIF secara default dengan Scan Ulang Pintar anti-berhenti mendadak) */}
+          <div
+            data-testid="row-stop-by-scan-toggle"
+            className="w-full min-h-[58px] px-4 py-2.5 flex items-center justify-between gap-3"
+          >
+            <div className="min-w-0 pr-1">
+              <div className="text-sm font-medium text-white">
+                Hentikan lewat scan ulang
+              </div>
+              <div className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                {settings.stopByScanEnabled
+                  ? 'Scan ulang pintar: label aman tampil penuh di awal, tahan 2 detik saat selesai'
+                  : 'Nonaktif — akhiri rekaman hanya lewat tombol Stop di layar'}
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(settings.stopByScanEnabled)}
+              aria-label="Hentikan lewat scan ulang"
+              data-testid="settings-stop-by-scan-toggle"
+              onClick={() =>
+                onUpdateSettings({
+                  stopByScanEnabled: !settings.stopByScanEnabled,
+                })
+              }
+              className="min-h-[48px] min-w-[56px] flex items-center justify-end cursor-pointer focus:outline-none shrink-0"
+            >
+              <span
+                className={`relative inline-flex h-7 w-12 shrink-0 rounded-full border-2 transition-colors duration-200 ease-in-out ${
+                  settings.stopByScanEnabled
+                    ? 'bg-amber-500 border-amber-400'
+                    : 'bg-slate-800 border-slate-700'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-slate-950 shadow transition duration-200 ease-in-out my-0.5 ${
+                    settings.stopByScanEnabled
+                      ? 'translate-x-5'
+                      : 'translate-x-0.5'
+                  }`}
+                />
+              </span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -2228,16 +2341,28 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
             data-testid="row-drive-folder"
             onClick={() => {
               setTempDriveFolder(settings.driveRootFolderName);
+              setTempDriveFolderId(settings.driveRootFolderId || '');
+              setDriveFolderError(null);
               setActiveSheet('drive_folder');
             }}
             className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-800/60 transition-colors cursor-pointer"
           >
-            <span className="text-sm font-medium text-white shrink-0">
-              Folder utama Drive
-            </span>
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-white shrink-0">
+                Folder utama Drive
+              </div>
+              {settings.driveRootFolderId && (
+                <div
+                  data-testid="value-drive-folder-id"
+                  className="text-[11px] font-mono text-emerald-400 truncate mt-0.5"
+                >
+                  ID: {formatDriveFolderIdShort(settings.driveRootFolderId)}
+                </div>
+              )}
+            </div>
             <span
               data-testid="value-drive-folder"
-              className="text-sm text-slate-400 font-medium truncate max-w-[180px]"
+              className="text-sm text-slate-400 font-medium truncate max-w-[170px]"
             >
               {settings.driveRootFolderName}
             </span>
@@ -2793,7 +2918,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         </div>
       )}
 
-      {/* 5. Kolom Ketik: Folder Utama Drive */}
+      {/* 5. Kolom Ketik: Folder Utama Drive (Link / ID Folder + Nama Folder) */}
       {activeSheet === 'drive_folder' && (
         <div
           data-testid="sheet-drive-folder"
@@ -2802,37 +2927,145 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
           className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 shadow-2xl">
-            <div className="text-sm font-bold text-white">
-              Folder utama Drive
+            <div className="space-y-1">
+              <div className="text-sm font-bold text-white">
+                Folder utama Google Drive
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Semua video packing, video pickup, foto &amp; video retur, serta
+                foto profil akan disimpan ke folder ini.
+              </p>
             </div>
-            <input
-              type="text"
-              data-testid="input-drive-folder"
-              value={tempDriveFolder}
-              onChange={(e) => setTempDriveFolder(e.target.value)}
-              placeholder="Rekaman_Packing_ECommerce"
-              className="w-full h-12 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3.5 text-sm font-mono font-bold text-white focus:outline-none"
-            />
-            <div className="flex items-center gap-2.5">
+
+            {driveFolderError && (
+              <div
+                data-testid="drive-folder-error"
+                role="alert"
+                className="rounded-xl bg-red-950/80 border border-red-500/50 px-3 py-2 text-[11px] font-semibold text-red-200"
+              >
+                {driveFolderError}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="input-drive-folder-id"
+                className="block text-[11px] font-bold text-slate-300"
+              >
+                Link atau ID Folder Google Drive (Disarankan)
+              </label>
+              <input
+                id="input-drive-folder-id"
+                type="text"
+                data-testid="input-drive-folder-id"
+                value={tempDriveFolderId}
+                onChange={(e) => {
+                  setTempDriveFolderId(e.target.value);
+                  setDriveFolderError(null);
+                }}
+                placeholder="https://drive.google.com/drive/folders/..."
+                className="w-full h-11 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3.5 text-xs font-mono font-semibold text-white focus:outline-none"
+              />
+              {extractGoogleDriveFolderId(tempDriveFolderId) && (
+                <div
+                  data-testid="detected-drive-folder-id"
+                  className="text-[11px] font-mono text-emerald-400 break-all"
+                >
+                  ID terdeteksi: {extractGoogleDriveFolderId(tempDriveFolderId)}
+                </div>
+              )}
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Jika folder milik email lain (mis. akun 5 TB), pastikan folder
+                tersebut sudah di-<strong>Share (Editor)</strong> ke email
+                pemilik Google Apps Script.
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="input-drive-folder"
+                className="block text-[11px] font-bold text-slate-300"
+              >
+                Nama Folder (Cadangan)
+              </label>
+              <input
+                id="input-drive-folder"
+                type="text"
+                data-testid="input-drive-folder"
+                value={tempDriveFolder}
+                onChange={(e) => setTempDriveFolder(e.target.value)}
+                placeholder="Rekaman_Packing_ECommerce"
+                className="w-full h-11 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3.5 text-sm font-mono font-bold text-white focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center gap-2.5 pt-1">
               <button
                 type="button"
+                disabled={isSavingDriveFolder}
                 onClick={() => setActiveSheet(null)}
-                className="flex-1 min-h-[48px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs cursor-pointer"
+                className="flex-1 min-h-[48px] rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-bold text-xs cursor-pointer"
               >
                 Batal
               </button>
               <button
                 type="button"
                 data-testid="save-drive-folder-btn"
-                onClick={() => {
-                  const cleaned =
+                disabled={isSavingDriveFolder}
+                onClick={async () => {
+                  const cleanedName =
                     tempDriveFolder.trim() || 'Rekaman_Packing_ECommerce';
-                  onUpdateSettings({ driveRootFolderName: cleaned });
-                  setActiveSheet(null);
+                  const idCheck =
+                    validateGoogleDriveFolderIdInput(tempDriveFolderId);
+                  if (!idCheck.valid) {
+                    setDriveFolderError(
+                      idCheck.error || 'Link atau ID Folder tidak valid.'
+                    );
+                    return;
+                  }
+                  setIsSavingDriveFolder(true);
+                  setDriveFolderError(null);
+                  try {
+                    const res = await fetch('/api/drive-folder/config', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${sessionToken}`,
+                        'x-packbukti-token': sessionToken,
+                      },
+                      body: JSON.stringify({
+                        driveRootFolderName: cleanedName,
+                        driveRootFolderId: idCheck.folderId,
+                      }),
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                      if (isSessionExpiredHttpError(res.status, data?.message)) {
+                        onSessionInvalidRef.current?.();
+                      }
+                      setDriveFolderError(
+                        data?.message || 'Gagal menyimpan folder tujuan Drive.'
+                      );
+                      return;
+                    }
+                    onUpdateSettings({
+                      driveRootFolderName: cleanedName,
+                      driveRootFolderId: idCheck.folderId,
+                    });
+                    setActiveSheet(null);
+                  } catch {
+                    onUpdateSettings({
+                      driveRootFolderName: cleanedName,
+                      driveRootFolderId: idCheck.folderId,
+                    });
+                    setActiveSheet(null);
+                  } finally {
+                    setIsSavingDriveFolder(false);
+                  }
                 }}
-                className="flex-1 min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs cursor-pointer"
+                className="flex-1 min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-black text-xs cursor-pointer"
               >
-                Simpan
+                {isSavingDriveFolder ? 'Menyimpan...' : 'Simpan'}
               </button>
             </div>
           </div>

@@ -41,7 +41,7 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  */
 
 const GAS_SCHEMA_VERSION = "2026-12-v9";
-const ROOT_DRIVE_FOLDER_ID = ""; // Opsional: Isi ID Folder Google Drive Anda
+const ROOT_DRIVE_FOLDER_ID = "1YBW-p8zSw0J8BpaWIY_1r8AvpqqC0ygl"; // Folder Google Drive Rekaman_Packing_ECommerce
 const DEFAULT_ROOT_FOLDER_NAME = "Rekaman_Packing_ECommerce";
 
 const TAB_DATA_PACKING = "Data Packing";
@@ -222,7 +222,14 @@ function doPost(e) {
       if (!auth.valid) {
         return jsonResponse({ status: "forbidden", message: auth.message });
       }
-      const folder = getOrCreateRootFolder(payload.driveRootFolderName || "");
+      const folder = getOrCreateRootFolder(
+        payload.driveRootFolderName || "",
+        payload.driveRootFolderId || ""
+      );
+      var activeEmail = "";
+      try {
+        activeEmail = Session.getEffectiveUser().getEmail() || "";
+      } catch (e) {}
       return jsonResponse({
         status: "ok",
         schemaVersion: GAS_SCHEMA_VERSION,
@@ -239,6 +246,9 @@ function doPost(e) {
         ],
         message: "Koneksi Google Sheet (Data Packing 9 Kolom, Data Pickup, Data Retur, Daftar Perangkat, Daftar Packer, Pola Nomor) & Google Drive berhasil!",
         folderName: folder.getName(),
+        folderId: folder.getId(),
+        folderUrl: folder.getUrl(),
+        scriptAccountEmail: activeEmail,
         spreadsheetName: ss.getName()
       });
     }
@@ -377,7 +387,13 @@ function doPost(e) {
         return jsonResponse({ status: "forbidden", message: auth.message || "Sesi tidak valid. Silakan login kembali." });
       }
       // Packer dan Admin hanya bisa mengubah foto profilnya sendiri (auth.session.nama)
-      return updateOwnProfilePhotoInDriveAndSheet(ss, auth.session.nama, payload.imageDataUrl || payload.imageBase64 || "");
+      return updateOwnProfilePhotoInDriveAndSheet(
+        ss,
+        auth.session.nama,
+        payload.imageDataUrl || payload.imageBase64 || "",
+        payload.driveRootFolderName || "",
+        payload.driveRootFolderId || ""
+      );
     }
     // [AKHIR BAGIAN YANG DIGANTI DI Google Apps Script: Action uploadProfilePhoto]
 
@@ -386,7 +402,10 @@ function doPost(e) {
       const metaInit = payload.metadata || {};
       const mimeInit = String(payload.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
       const totalBytesInit = Number(payload.totalBytes || 0);
-      const rootFolderInit = getOrCreateRootFolder(metaInit.driveRootFolderName || "");
+      const rootFolderInit = getOrCreateRootFolder(
+        metaInit.driveRootFolderName || "",
+        metaInit.driveRootFolderId || ""
+      );
       const dateFolderNameInit = normalizeDateFolderDDMMYYYYInGas(metaInit.dateFolder || "");
       const dateFolderInit = getOrCreateSubFolder(rootFolderInit, dateFolderNameInit);
       const orderFolderNameInit = sanitizeFolderName(String(metaInit.orderFolderName || buildDriveOrderFolderNameInGas(metaInit.nomorOrder, metaInit.nomorResi || metaInit.scannedCode)));
@@ -516,7 +535,10 @@ function doPost(e) {
     let fileUrl = meta.driveFileUrl || "";
     let fileId = "";
 
-    const rootFolder = getOrCreateRootFolder(meta.driveRootFolderName || "");
+    const rootFolder = getOrCreateRootFolder(
+      meta.driveRootFolderName || "",
+      meta.driveRootFolderId || ""
+    );
     const dateFolderName = normalizeDateFolderDDMMYYYYInGas(meta.dateFolder || "");
     const dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
     const orderFolderName = sanitizeFolderName(String(meta.orderFolderName || buildDriveOrderFolderNameInGas(meta.nomorOrder, meta.nomorResi || meta.scannedCode)));
@@ -1091,7 +1113,10 @@ function recordPickupToSheetAndDrive(ss, pData) {
     var fileId = "";
 
     if (pData.videoBase64 && String(pData.videoBase64).length > 0) {
-      var rootFolder = getOrCreateRootFolder(pData.driveRootFolderName || "");
+      var rootFolder = getOrCreateRootFolder(
+        pData.driveRootFolderName || "",
+        pData.driveRootFolderId || ""
+      );
       var dateFolderName = normalizeDateFolderDDMMYYYYInGas(pData.dateFolder || "");
       var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
       var orderFolderName = sanitizeFolderName(String(pData.orderFolderName || buildDriveOrderFolderNameInGas(nomorOrder, nomorResi)));
@@ -1173,7 +1198,10 @@ function recordReturToSheetAndDrive(ss, rData) {
     var jamRetur = String(rData.jamRetur || Utilities.formatDate(now, "Asia/Jakarta", "HH:mm")).trim();
     var perangkat = String(rData.perangkat || "").trim();
 
-    var rootFolder = getOrCreateRootFolder(rData.driveRootFolderName || "");
+    var rootFolder = getOrCreateRootFolder(
+      rData.driveRootFolderName || "",
+      rData.driveRootFolderId || ""
+    );
     var dateFolderName = normalizeDateFolderDDMMYYYYInGas(rData.dateFolder || "");
     var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
     var returRoot = getOrCreateSubFolder(dateFolder, "Retur");
@@ -2168,7 +2196,7 @@ function updatePackerRoleOrStatus(ss, actorAdminName, targetNamaRaw, newPeranRaw
  * di kolom ke-8 "Foto Profil" pada tab "Daftar Packer".
  * Perubahan foto profil TIDAK dicatat di Log Kejadian.
  */
-function updateOwnProfilePhotoInDriveAndSheet(ss, actorNameRaw, rawImageDataUrl) {
+function updateOwnProfilePhotoInDriveAndSheet(ss, actorNameRaw, rawImageDataUrl, optDriveRootFolderName, optDriveRootFolderId) {
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
@@ -2213,7 +2241,10 @@ function updateOwnProfilePhotoInDriveAndSheet(ss, actorNameRaw, rawImageDataUrl)
       return jsonResponse({ status: "error", message: "Akun tidak ditemukan di Daftar Packer." });
     }
 
-    var rootFolder = getOrCreateRootFolder();
+    var rootFolder = getOrCreateRootFolder(
+      optDriveRootFolderName || "",
+      optDriveRootFolderId || ""
+    );
     var profileFolder = getOrCreateSubFolder(rootFolder, "Foto Profil");
     var fileName = "FotoProfil_" + sanitizeFolderName(canonicalNama) + ".jpg";
 
@@ -2633,10 +2664,32 @@ function readDataPackingRows(ss) {
 }
 // [AKHIR BAGIAN YANG DIGANTI DI Google Apps Script: Penulisan & Pembacaan "Jam Packing"]
 
-function getOrCreateRootFolder(optRootFolderName) {
+function extractDriveFolderIdInGas(rawInput) {
+  var cleaned = String(rawInput || "").trim();
+  if (!cleaned) return "";
+  var foldersMatch = cleaned.match(/\\/folders\\/([a-zA-Z0-9_-]{12,128})/i);
+  if (foldersMatch && foldersMatch[1]) return foldersMatch[1].trim();
+  var queryMatch = cleaned.match(/[?&]id=([a-zA-Z0-9_-]{12,128})/i);
+  if (queryMatch && queryMatch[1]) return queryMatch[1].trim();
+  if (cleaned.indexOf("/") === -1 && cleaned.indexOf(" ") === -1 && /^[a-zA-Z0-9_-]{12,128}$/.test(cleaned)) {
+    return cleaned;
+  }
+  return "";
+}
+
+function getOrCreateRootFolder(optRootFolderName, optRootFolderId) {
+  var dynamicId = extractDriveFolderIdInGas(optRootFolderId || "");
+  if (!dynamicId && optRootFolderName && (String(optRootFolderName).indexOf("/folders/") !== -1 || String(optRootFolderName).indexOf("id=") !== -1)) {
+    dynamicId = extractDriveFolderIdInGas(optRootFolderName);
+  }
+  if (dynamicId) {
+    try {
+      return DriveApp.getFolderById(dynamicId);
+    } catch (e) {}
+  }
   if (ROOT_DRIVE_FOLDER_ID && ROOT_DRIVE_FOLDER_ID.trim() !== "") {
     try {
-      return DriveApp.getFolderById(ROOT_DRIVE_FOLDER_ID.trim());
+      return DriveApp.getFolderById(extractDriveFolderIdInGas(ROOT_DRIVE_FOLDER_ID) || ROOT_DRIVE_FOLDER_ID.trim());
     } catch (e) {}
   }
   const cleanCustom = sanitizeFolderName(optRootFolderName || "");

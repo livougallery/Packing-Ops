@@ -2,12 +2,14 @@ export interface PackingItemSpec {
   productName: string;
   color: string;
   qty: number;
+  size?: string;
   notes?: string;
 }
 
 export type MismatchField =
   | 'product'
   | 'color'
+  | 'size'
   | 'qty'
   | 'missing_item'
   | 'extra_item';
@@ -33,7 +35,7 @@ export interface PackingVerificationResult {
 }
 
 const COLOR_SYNONYM_GROUPS: string[][] = [
-  ['hitam', 'black', 'blk', 'jet black', 'charcoal black'],
+  ['hitam', 'black', 'blk', 'jet black', 'charcoal black', 'beauty black', 'eclipse black'],
   ['putih', 'white', 'wht', 'broken white', 'off white', 'bw'],
   ['merah', 'red', 'crimson', 'scarlet'],
   ['marun', 'maroon', 'merah marun', 'merah maroon', 'burgundy', 'wine'],
@@ -48,9 +50,9 @@ const COLOR_SYNONYM_GROUPS: string[][] = [
   ['oranye', 'orange', 'oren', 'terracotta', 'terakota', 'coral'],
   ['ungu', 'purple', 'violet', 'lilac', 'lavender', 'plum'],
   ['pink', 'merah muda', 'rose', 'dusty pink', 'magenta', 'fuschia', 'fuchsia', 'salem', 'peach'],
-  ['coklat', 'cokelat', 'brown', 'milo', 'mocca', 'moka', 'kopi', 'coffee', 'tan', 'caramel', 'choco', 'chocolate'],
-  ['krem', 'cream', 'beige', 'khaki', 'ivory', 'nude', 'sand', 'oat', 'oatmeal'],
-  ['abu', 'abu-abu', 'abu abu', 'grey', 'gray', 'silver', 'perak', 'dark grey', 'abu tua', 'abu muda', 'light grey', 'misty'],
+  ['coklat', 'cokelat', 'brown', 'milo', 'mocca', 'moka', 'kopi', 'coffee', 'tan', 'caramel', 'choco', 'chocolate', 'espresso'],
+  ['krem', 'cream', 'beige', 'khaki', 'ivory', 'nude', 'sand', 'oat', 'oatmeal', 'champagne', 'ecru'],
+  ['abu', 'abu-abu', 'abu abu', 'grey', 'gray', 'silver', 'perak', 'dark grey', 'abu tua', 'abu muda', 'light grey', 'misty', 'charcoal'],
   ['transparan', 'bening', 'clear', 'transparent'],
 ];
 
@@ -70,10 +72,126 @@ export function normalizeTextToken(raw: string): string {
     .trim();
 }
 
+/**
+ * Ekstrak token ukuran (size) yang distandarkan dari teks varian/warna/ukuran,
+ * misalnya: "Beauty Black / XL" -> "xl", "beauty black , one size" -> "onesize",
+ * "S/M" -> "s/m", "All Size" -> "onesize", "XXL" / "2XL" -> "xxl".
+ */
+export function normalizeSizeName(raw: string): string {
+  const text = String(raw || '')
+    .toLowerCase()
+    .replace(/[(),;|]+/g, ' / ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text || text === '-' || text === 'n/a' || text === 'tidak disebutkan') {
+    return '';
+  }
+
+  // 1. One Size / All Size / Free Size
+  if (/\b(one\s*-?\s*size|all\s*-?\s*size|free\s*-?\s*size|onesize|allsize|freesize|os)\b/i.test(text)) {
+    return 'onesize';
+  }
+
+  // 2. Ukuran gabungan (S/M, M/L, L/XL, XS/S, XL/XXL, S-M, M-L, dst.)
+  const comboMatch = text.match(
+    /\b(xxs|xs|s|m|l|xl|xxl|2xl|3xl)\s*[/-]\s*(xs|s|m|l|xl|xxl|2xl|3xl)\b/i
+  );
+  if (comboMatch) {
+    const normalizePart = (p: string) => {
+      const lp = p.toLowerCase();
+      if (lp === '2xl') return 'xxl';
+      if (lp === '3xl') return 'xxxl';
+      return lp;
+    };
+    return `${normalizePart(comboMatch[1])}/${normalizePart(comboMatch[2])}`;
+  }
+
+  // 3. Ukuran huruf standar (prioritas kata setelah pemisah / atau di akhir agar tidak salah tangkap kata biasa)
+  const segments = text
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i].replace(/^(?:size|ukuran|uk|sz)\s*[:.-]?\s*/i, '').trim();
+    if (/^(xxxs|xxs|xs|s|m|l|xl|xxl|xxxl|2xl|3xl|4xl|5xl)$/i.test(seg)) {
+      const lp = seg.toLowerCase();
+      if (lp === '2xl') return 'xxl';
+      if (lp === '3xl') return 'xxxl';
+      return lp;
+    }
+    // Ukuran angka eksplisit pada segmen tersendiri (mis. "Beauty Black / 28" atau "Size 30")
+    if (/^(2[4-9]|3[0-9]|4[0-6])$/.test(seg)) {
+      return seg;
+    }
+  }
+
+  // 4. Fallback pola eksplisit "size XL" / "ukuran M" / "uk 28" atau token ukuran multi-huruf di akhir teks
+  const explicitMatch = text.match(
+    /\b(?:size|ukuran|uk|sz)\s*[:.-]?\s*(xxxs|xxs|xs|s|m|l|xl|xxl|xxxl|2xl|3xl|4xl|5xl|2[4-9]|3[0-9]|4[0-6])\b/i
+  );
+  if (explicitMatch) {
+    const lp = explicitMatch[1].toLowerCase();
+    if (lp === '2xl') return 'xxl';
+    if (lp === '3xl') return 'xxxl';
+    return lp;
+  }
+
+  const standaloneMultiChar = text.match(/\b(xxxs|xxs|xs|xl|xxl|xxxl|2xl|3xl|4xl|5xl)\b/i);
+  if (standaloneMultiChar) {
+    const lp = standaloneMultiChar[1].toLowerCase();
+    if (lp === '2xl') return 'xxl';
+    if (lp === '3xl') return 'xxxl';
+    return lp;
+  }
+
+  return '';
+}
+
+export function extractItemSize(item: Partial<PackingItemSpec>): string {
+  const candidates = [item.size, item.notes, item.color, item.productName];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const found = normalizeSizeName(cand);
+    if (found) return found;
+  }
+  return '';
+}
+
+export function formatSizeDisplay(normSize: string): string {
+  if (!normSize) return '-';
+  if (normSize === 'onesize') return 'One Size';
+  return normSize.toUpperCase();
+}
+
+export function sizesMatch(
+  labelItem: Partial<PackingItemSpec> | string,
+  detectedItem: Partial<PackingItemSpec> | string
+): boolean {
+  const normLabel =
+    typeof labelItem === 'string'
+      ? normalizeSizeName(labelItem)
+      : extractItemSize(labelItem);
+  const normDetected =
+    typeof detectedItem === 'string'
+      ? normalizeSizeName(detectedItem)
+      : extractItemSize(detectedItem);
+  // Jika label pesanan tidak mencantumkan ukuran spesifik, jangan salahkan ukuran
+  if (!normLabel) return true;
+  if (!normDetected) return false;
+  return normLabel === normDetected;
+}
+
 export function normalizeColorName(raw: string): string {
   const cleaned = normalizeTextToken(raw)
     .replace(/^warna\s+/i, '')
     .replace(/^color\s+/i, '')
+    // Hapus segmen ukuran agar warna seperti "Beauty Black / XL" tetap murni "beauty black"
+    .replace(
+      /\s*[/-]\s*(?:one\s*size|all\s*size|free\s*size|onesize|allsize|freesize|xxxs|xxs|xs|s|m|l|xl|xxl|xxxl|2xl|3xl|4xl|5xl|s\/m|m\/l|l\/xl|xs\/s|2[4-9]|3[0-9]|4[0-6])\b/gi,
+      ''
+    )
+    .replace(/\b(?:one\s*size|all\s*size|free\s*size|onesize|allsize|freesize)\b/gi, '')
+    .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned || cleaned === '-' || cleaned === 'tidak disebutkan' || cleaned === 'n/a') {
     return '';
@@ -137,7 +255,9 @@ const PRODUCT_STOPWORDS = new Set([
   'm',
   'l',
   'allsize',
+  'onesize',
   'all',
+  'one',
 ]);
 
 function extractProductKeywords(raw: string): string[] {
@@ -147,6 +267,57 @@ function extractProductKeywords(raw: string): string[] {
   // Hapus token warna agar perbandingan fokus ke nama/jenis produk
   return tokens.filter((t) => !COLOR_CANONICAL_MAP.has(t));
 }
+
+const GENERIC_GARMENT_CATEGORY_WORDS = new Set([
+  'pants',
+  'pant',
+  'trousers',
+  'celana',
+  'top',
+  'atasan',
+  'shirt',
+  'tshirt',
+  'tee',
+  'kaos',
+  'kaus',
+  'kemeja',
+  'blouse',
+  'dress',
+  'gamis',
+  'skirt',
+  'rok',
+  'jacket',
+  'jaket',
+  'hoodie',
+  'sweater',
+  'cardigan',
+  'blazer',
+  'vest',
+  'rompi',
+  'shorts',
+  'jeans',
+  'culotte',
+  'kulot',
+  'tunic',
+  'tunik',
+  'scarf',
+  'hijab',
+  'bag',
+  'tas',
+  'shoes',
+  'sepatu',
+  'sandal',
+  'hat',
+  'topi',
+  'satin',
+  'cotton',
+  'linen',
+  'knit',
+  'rib',
+  'polos',
+  'panjang',
+  'pendek',
+]);
 
 export function productNamesMatch(
   labelProduct: string,
@@ -166,15 +337,23 @@ export function productNamesMatch(
   }
   const setB = new Set(kwB);
   let overlap = 0;
+  let distinctiveOverlap = 0;
   for (const w of kwA) {
-    if (
+    const matched =
       setB.has(w) ||
-      kwB.some((b) => (b.length >= 4 && w.includes(b)) || (w.length >= 4 && b.includes(w)))
-    ) {
+      kwB.some((b) => (b.length >= 4 && w.includes(b)) || (w.length >= 4 && b.includes(w)));
+    if (matched) {
       overlap += 1;
+      if (!GENERIC_GARMENT_CATEGORY_WORDS.has(w)) {
+        distinctiveOverlap += 1;
+      }
     }
   }
   const minLen = Math.min(kwA.length, kwB.length);
+  // Hindari cocok palsu antara 2 style berbeda yang hanya sama jenis pakaian/bahannya (mis. "Row Pants" vs "Satin Pants", "Ettea T-Shirt" vs "Lea T-Shirt")
+  if (minLen >= 2 && overlap < minLen && distinctiveOverlap === 0) {
+    return false;
+  }
   return overlap / minLen >= 0.5;
 }
 
@@ -184,21 +363,28 @@ export function sanitizePackingItem(
   if (!raw || typeof raw !== 'object') return null;
   const productName = String(raw.productName ?? '').trim();
   const color = String(raw.color ?? '').trim();
+  const size = raw.size ? String(raw.size).trim() : undefined;
   const qtyNum = Number(raw.qty);
   const qty = Number.isFinite(qtyNum) && qtyNum >= 0 ? Math.round(qtyNum) : 0;
-  if (!productName && !color && qty <= 0) return null;
-  return {
+  if (!productName && !color && !size && qty <= 0) return null;
+  const result: PackingItemSpec = {
     productName: productName || 'Produk tidak disebutkan',
     color: color || '-',
     qty: qty > 0 ? qty : 1,
-    notes: raw.notes ? String(raw.notes).trim() : undefined,
   };
+  if (size && size !== '-' && size.toLowerCase() !== 'n/a') {
+    result.size = size;
+  }
+  if (raw.notes && String(raw.notes).trim()) {
+    result.notes = String(raw.notes).trim();
+  }
+  return result;
 }
 
 /**
  * Evaluasi kesesuaian deterministik antara daftar item di label pengiriman
- * dan daftar barang fisik yang terdeteksi saat packing.
- * Memeriksa 3 aspek utama: Nama Produk, Warna, dan Jumlah (Pcs).
+ * dan daftar barang/stiker produk yang terdeteksi saat packing.
+ * Memeriksa 4 aspek utama: Nama Produk, Warna, Ukuran/Size, dan Jumlah (Pcs).
  */
 export function evaluatePackingComparison(
   rawLabelItems: PackingItemSpec[],
@@ -206,6 +392,7 @@ export function evaluatePackingComparison(
   options?: {
     aiProductMismatchHint?: boolean;
     aiColorMismatchHint?: boolean;
+    aiSizeMismatchHint?: boolean;
     aiQtyMismatchHint?: boolean;
     aiGuidance?: string;
     isUnclear?: boolean;
@@ -226,56 +413,56 @@ export function evaluatePackingComparison(
       summary:
         labelItems.length === 0
           ? 'Detail produk pada label belum terbaca jelas.'
-          : 'Menunggu barang terlihat jelas di depan kamera.',
+          : 'Tunjukkan label produk ke kamera untuk dicek otomatis.',
       labelItems,
       detectedItems,
       mismatches: [],
       checkedAtIso,
       guidance:
         options?.aiGuidance ||
-        'Letakkan barang di depan kamera agar sistem dapat mencocokkannya secara otomatis.',
+        'Arahkan label stiker produk atau barang ke kamera agar sistem mencocokkannya otomatis.',
     };
   }
 
   if (detectedItems.length === 0) {
-    // Saat pemantauan otomatis berjalan di latar belakang, meja kosong / hanya label belum dianggap salah barang
+    // Saat pemantauan otomatis berjalan di latar belakang, meja kosong / hanya resi belum dianggap salah barang
     if (options?.autoCheck) {
       return {
         status: 'unclear',
-        summary: 'Menunggu barang diletakkan di depan kamera.',
+        summary: 'Menunggu label produk / barang ditunjukkan ke kamera.',
         labelItems,
         detectedItems,
         mismatches: [],
         checkedAtIso,
         guidance:
           options?.aiGuidance ||
-          'Tunjukkan barang yang akan dipacking di depan kamera untuk dicek otomatis.',
+          'Tunjukkan label stiker produk yang akan dipacking di depan kamera untuk dicek otomatis.',
       };
     }
 
     return {
       status: 'mismatch',
-      summary: 'Barang fisik tidak terlihat di area kamera.',
+      summary: 'Barang / label produk tidak terlihat di area kamera.',
       labelItems,
       detectedItems,
       mismatches: labelItems.map((item) => ({
         field: 'missing_item',
         severity: 'critical',
-        labelValue: `${item.productName} (${item.color}) × ${item.qty} pcs`,
+        labelValue: `${formatSingleLabelItem(item)}`,
         detectedValue: 'Tidak ditemukan (0 pcs)',
-        message: `Barang "${item.productName}" warna ${item.color} (${item.qty} pcs) belum terlihat di depan kamera.`,
+        message: `Barang "${item.productName}" (${item.color}) sebanyak ${item.qty} pcs belum terlihat di depan kamera.`,
       })),
       checkedAtIso,
       guidance:
         options?.aiGuidance ||
-        'Letakkan seluruh barang yang akan dipacking di depan kamera sebelum dibungkus.',
+        'Tunjukkan seluruh produk/stiker label yang akan dipacking di depan kamera sebelum dibungkus.',
     };
   }
 
   const mismatches: PackingMismatchDetail[] = [];
   const usedDetectedIndices = new Set<number>();
 
-  // Jika hanya 1 item label dan 1 item terdeteksi, bandingkan langsung ketiga atributnya
+  // Jika hanya 1 item label dan 1 item terdeteksi, bandingkan langsung keempat atributnya
   if (labelItems.length === 1 && detectedItems.length === 1) {
     const label = labelItems[0];
     const detected = detectedItems[0];
@@ -286,7 +473,16 @@ export function evaluatePackingComparison(
     const colorOk =
       !options?.aiColorMismatchHint &&
       colorsMatch(label.color, detected.color);
-    const qtyOk = !options?.aiQtyMismatchHint && label.qty === detected.qty;
+    const labelSize = extractItemSize(label);
+    const detectedSize = extractItemSize(detected);
+    const sizeOk =
+      !options?.aiSizeMismatchHint && sizesMatch(label, detected);
+    // Saat autoCheck menunjukkan 1 stiker produk untuk pesanan qty > 1 (mis. 2 pcs item sama),
+    // jangan langsung alarm kurang pcs jika produk, warna, dan ukuran stiker cocok.
+    const qtyOk =
+      !options?.aiQtyMismatchHint &&
+      (label.qty === detected.qty ||
+        (Boolean(options?.autoCheck) && detected.qty === 1 && label.qty > 1 && nameOk && colorOk && sizeOk));
 
     if (!nameOk) {
       mismatches.push({
@@ -294,7 +490,7 @@ export function evaluatePackingComparison(
         severity: 'critical',
         labelValue: label.productName,
         detectedValue: detected.productName,
-        message: `Nama produk berbeda: di label "${label.productName}", barang terdeteksi "${detected.productName}".`,
+        message: `Produk berbeda: pesanan "${label.productName}", di kamera terbaca "${detected.productName}".`,
       });
     }
     if (!colorOk) {
@@ -303,7 +499,16 @@ export function evaluatePackingComparison(
         severity: 'critical',
         labelValue: label.color,
         detectedValue: detected.color,
-        message: `Warna berbeda: di label "${label.color}", barang terdeteksi "${detected.color}".`,
+        message: `Warna berbeda: pesanan "${label.color}", di kamera terbaca "${detected.color}".`,
+      });
+    }
+    if (!sizeOk && (labelSize || options?.aiSizeMismatchHint)) {
+      mismatches.push({
+        field: 'size',
+        severity: 'critical',
+        labelValue: formatSizeDisplay(labelSize),
+        detectedValue: formatSizeDisplay(detectedSize),
+        message: `Ukuran berbeda: pesanan ${formatSizeDisplay(labelSize)}, di kamera terbaca ${formatSizeDisplay(detectedSize)}.`,
       });
     }
     if (!qtyOk) {
@@ -315,11 +520,87 @@ export function evaluatePackingComparison(
         severity: 'critical',
         labelValue: `${label.qty} pcs`,
         detectedValue: `${detected.qty} pcs`,
-        message: `Jumlah (pcs) tidak sesuai: di label ${label.qty} pcs, terdeteksi ${detected.qty} pcs (${diffText}).`,
+        message: `Jumlah (pcs) tidak sesuai: pesanan ${label.qty} pcs, terdeteksi ${detected.qty} pcs (${diffText}).`,
       });
     }
+  } else if (options?.autoCheck && labelItems.length > 1 && detectedItems.length < labelItems.length) {
+    // Mode cek otomatis per-stiker untuk order multi-produk:
+    // Packer biasanya menunjukkan 1 plastik/stiker produk per satu waktu ke kamera.
+    // Jika stiker yang ditunjukkan cocok dengan salah satu item pesanan -> tandai cocok (parsial) tanpa alarm merah.
+    // Jika stiker yang ditunjukkan TIDAK cocok dengan item mana pun (salah produk/warna/ukuran) -> langsung alarm merah!
+    let matchedCount = 0;
+    for (const det of detectedItems) {
+      const exactMatch = labelItems.find(
+        (lbl) =>
+          productNamesMatch(lbl.productName, det.productName) &&
+          colorsMatch(lbl.color, det.color) &&
+          sizesMatch(lbl, det)
+      );
+      if (exactMatch) {
+        if (det.qty > exactMatch.qty) {
+          const diff = det.qty - exactMatch.qty;
+          mismatches.push({
+            field: 'qty',
+            severity: 'critical',
+            labelValue: `${exactMatch.productName}: ${exactMatch.qty} pcs`,
+            detectedValue: `${det.qty} pcs`,
+            message: `Jumlah "${exactMatch.productName}" berlebih: pesanan ${exactMatch.qty} pcs, terdeteksi ${det.qty} pcs (lebih ${diff} pcs).`,
+          });
+        } else {
+          matchedCount += 1;
+        }
+        continue;
+      }
+
+      // Cek apakah nama produk cocok tapi warna atau ukurannya salah
+      const sameProduct = labelItems.find((lbl) =>
+        productNamesMatch(lbl.productName, det.productName)
+      );
+      if (sameProduct) {
+        if (!colorsMatch(sameProduct.color, det.color)) {
+          mismatches.push({
+            field: 'color',
+            severity: 'critical',
+            labelValue: `${sameProduct.productName}: ${sameProduct.color}`,
+            detectedValue: `${det.productName}: ${det.color}`,
+            message: `Warna "${sameProduct.productName}" berbeda: pesanan "${sameProduct.color}", di kamera terbaca "${det.color}".`,
+          });
+        }
+        if (!sizesMatch(sameProduct, det)) {
+          const lblSize = formatSizeDisplay(extractItemSize(sameProduct));
+          const detSize = formatSizeDisplay(extractItemSize(det));
+          mismatches.push({
+            field: 'size',
+            severity: 'critical',
+            labelValue: `${sameProduct.productName}: ${lblSize}`,
+            detectedValue: `${det.productName}: ${detSize}`,
+            message: `Ukuran "${sameProduct.productName}" berbeda: pesanan ${lblSize}, di kamera terbaca ${detSize}.`,
+          });
+        }
+      } else {
+        mismatches.push({
+          field: 'product',
+          severity: 'critical',
+          labelValue: labelItems.map((i) => i.productName).join(' / '),
+          detectedValue: formatSingleLabelItem(det),
+          message: `Produk tidak ada di pesanan: di kamera terbaca "${formatSingleLabelItem(det)}".`,
+        });
+      }
+    }
+
+    if (mismatches.length === 0 && matchedCount > 0) {
+      return {
+        status: 'unclear',
+        summary: `${matchedCount}/${labelItems.length} produk cocok · Tunjukkan produk berikutnya`,
+        labelItems,
+        detectedItems,
+        mismatches: [],
+        checkedAtIso,
+        guidance: 'Produk terdeteksi cocok. Tunjukkan label produk berikutnya ke kamera.',
+      };
+    }
   } else {
-    // Multi-item: pasangkan tiap item label dengan item terdeteksi paling mirip
+    // Multi-item lengkap: pasangkan tiap item label dengan item terdeteksi paling mirip
     for (const label of labelItems) {
       let bestIdx = -1;
       let bestScore = -1;
@@ -329,6 +610,9 @@ export function evaluatePackingComparison(
         let score = 0;
         if (productNamesMatch(label.productName, det.productName)) score += 4;
         if (colorsMatch(label.color, det.color)) score += 3;
+        if (extractItemSize(label) && extractItemSize(det) && sizesMatch(label, det)) {
+          score += 2;
+        }
         if (label.qty === det.qty) score += 1;
         if (score > bestScore) {
           bestScore = score;
@@ -340,9 +624,9 @@ export function evaluatePackingComparison(
         mismatches.push({
           field: 'missing_item',
           severity: 'critical',
-          labelValue: `${label.productName} (${label.color}) × ${label.qty} pcs`,
+          labelValue: formatSingleLabelItem(label),
           detectedValue: 'Tidak ditemukan',
-          message: `Item "${label.productName}" warna ${label.color} (${label.qty} pcs) tidak ditemukan di barang yang dipacking.`,
+          message: `Item "${label.productName}" (${label.color}) ×${label.qty} belum ditemukan di barang yang dipacking.`,
         });
         continue;
       }
@@ -356,7 +640,7 @@ export function evaluatePackingComparison(
           severity: 'critical',
           labelValue: label.productName,
           detectedValue: det.productName,
-          message: `Produk berbeda: di label "${label.productName}", barang terdeteksi "${det.productName}".`,
+          message: `Produk berbeda: pesanan "${label.productName}", barang terdeteksi "${det.productName}".`,
         });
       }
       if (!colorsMatch(label.color, det.color)) {
@@ -365,7 +649,18 @@ export function evaluatePackingComparison(
           severity: 'critical',
           labelValue: `${label.productName}: ${label.color}`,
           detectedValue: `${det.productName}: ${det.color}`,
-          message: `Warna "${label.productName}" berbeda: di label "${label.color}", terdeteksi "${det.color}".`,
+          message: `Warna "${label.productName}" berbeda: pesanan "${label.color}", terdeteksi "${det.color}".`,
+        });
+      }
+      if (!sizesMatch(label, det)) {
+        const lblSize = formatSizeDisplay(extractItemSize(label));
+        const detSize = formatSizeDisplay(extractItemSize(det));
+        mismatches.push({
+          field: 'size',
+          severity: 'critical',
+          labelValue: `${label.productName}: ${lblSize}`,
+          detectedValue: `${det.productName}: ${detSize}`,
+          message: `Ukuran "${label.productName}" berbeda: pesanan ${lblSize}, terdeteksi ${detSize}.`,
         });
       }
       if (label.qty !== det.qty) {
@@ -377,7 +672,7 @@ export function evaluatePackingComparison(
           severity: 'critical',
           labelValue: `${label.productName}: ${label.qty} pcs`,
           detectedValue: `${det.qty} pcs`,
-          message: `Jumlah "${label.productName}" tidak sesuai: di label ${label.qty} pcs, terdeteksi ${det.qty} pcs (${diffText}).`,
+          message: `Jumlah "${label.productName}" tidak sesuai: pesanan ${label.qty} pcs, terdeteksi ${det.qty} pcs (${diffText}).`,
         });
       }
     }
@@ -389,8 +684,8 @@ export function evaluatePackingComparison(
         field: 'extra_item',
         severity: 'warning',
         labelValue: 'Tidak ada di label',
-        detectedValue: `${det.productName} (${det.color}) × ${det.qty} pcs`,
-        message: `Ada barang tambahan tidak tercantum di label: "${det.productName}" (${det.color}) sebanyak ${det.qty} pcs.`,
+        detectedValue: formatSingleLabelItem(det),
+        message: `Ada barang tambahan tidak tercantum di pesanan: "${formatSingleLabelItem(det)}".`,
       });
     });
   }
@@ -406,7 +701,7 @@ export function evaluatePackingComparison(
       detectedItems,
       mismatches: [],
       checkedAtIso,
-      guidance: 'Produk, warna, dan jumlah pcs sudah sesuai. Aman untuk dilanjutkan packing.',
+      guidance: 'Produk, warna, ukuran, dan jumlah pcs sudah sesuai. Aman untuk dilanjutkan packing.',
     };
   }
 
@@ -415,6 +710,7 @@ export function evaluatePackingComparison(
       mismatches.map((m) => {
         if (m.field === 'product') return 'Nama Produk';
         if (m.field === 'color') return 'Warna';
+        if (m.field === 'size') return 'Ukuran';
         if (m.field === 'qty') return 'Jumlah (Pcs)';
         if (m.field === 'missing_item') return 'Barang Kurang';
         return 'Barang Tambahan';
@@ -424,14 +720,14 @@ export function evaluatePackingComparison(
 
   return {
     status: 'mismatch',
-    summary: `${mismatchFields.join(', ')} tidak sesuai! (Label ${totalLabelPcs} pcs vs Barang ${totalDetectedPcs} pcs)`,
+    summary: `${mismatchFields.join(', ')} tidak sesuai! (Pesanan ${totalLabelPcs} pcs vs Kamera ${totalDetectedPcs} pcs)`,
     labelItems,
     detectedItems,
     mismatches,
     checkedAtIso,
     guidance:
       options?.aiGuidance ||
-      'Hentikan pengemasan sejenak dan periksa kembali produk, warna, dan jumlah pcs sebelum paket disegel.',
+      'Hentikan pengemasan sejenak dan periksa kembali nama produk, warna, ukuran, dan jumlah pcs sebelum paket disegel.',
   };
 }
 
@@ -470,7 +766,7 @@ export function parseAndValidateImageDataUrl(
 }
 
 /**
- * Format 1 item produk dari label secara ringkas: "Nama Produk (Warna) ×1".
+ * Format 1 item produk dari label secara ringkas: "Nama Produk (Warna / Ukuran) ×1".
  */
 export function formatSingleLabelItem(item: PackingItemSpec): string {
   const name = String(item.productName || '').trim() || 'Produk';
@@ -478,8 +774,20 @@ export function formatSingleLabelItem(item: PackingItemSpec): string {
   const hasColor = Boolean(
     color && color !== '-' && color.toLowerCase() !== 'n/a'
   );
+  const rawSize = String(item.size || '').trim();
+  const hasSize = Boolean(
+    rawSize && rawSize !== '-' && rawSize.toLowerCase() !== 'n/a'
+  );
+  const colorAlreadyHasSize = hasColor && Boolean(normalizeSizeName(color));
+  const variantLabel = hasColor
+    ? hasSize && !colorAlreadyHasSize
+      ? `${color} / ${rawSize}`
+      : color
+    : hasSize
+      ? rawSize
+      : '';
   const qty = Math.max(1, Math.round(Number(item.qty) || 1));
-  return hasColor ? `${name} (${color}) ×${qty}` : `${name} ×${qty}`;
+  return variantLabel ? `${name} (${variantLabel}) ×${qty}` : `${name} ×${qty}`;
 }
 
 /**
@@ -522,7 +830,8 @@ export function getMatchedLabelItemIndices(
       const det = result.detectedItems[detIdx];
       if (
         productNamesMatch(label.productName, det.productName) &&
-        colorsMatch(label.color, det.color)
+        colorsMatch(label.color, det.color) &&
+        sizesMatch(label, det)
       ) {
         matchedDetIdx = detIdx;
         break;

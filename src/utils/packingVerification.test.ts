@@ -206,3 +206,61 @@ test('parseProductListText & formatProductChecklistStatus parse and summarize pr
   );
   assert.equal(formatProductChecklistStatus([], []), '');
 });
+
+test('extracts sizes cleanly and flags wrong product or wrong size on printed product stickers', () => {
+  // Kasus nyata dari foto pengguna: Pesanan "Row Pants (Beauty Black / XL) ×1",
+  // stiker di kamera terbaca "Ettea T-Shirt | beauty black, one size"
+  const wrongProductAndSize = evaluatePackingComparison(
+    [{ productName: 'Row Pants', color: 'Beauty Black / XL', qty: 1 }],
+    [{ productName: 'Ettea T-Shirt', color: 'beauty black', size: 'one size', qty: 1 }],
+    { autoCheck: true }
+  );
+  assert.equal(wrongProductAndSize.status, 'mismatch');
+  assert.ok(wrongProductAndSize.mismatches.some((m) => m.field === 'product'));
+  assert.ok(wrongProductAndSize.mismatches.some((m) => m.field === 'size'));
+
+  // Produk dan warna sama, tetapi ukuran salah (XL vs S/M) -> wajib mismatch!
+  const wrongSizeOnly = evaluatePackingComparison(
+    [{ productName: 'Row Pants', color: 'Beauty Black / XL', qty: 1 }],
+    [{ productName: 'Row Pants', color: 'beauty black', size: 'S/M', qty: 1 }],
+    { autoCheck: true }
+  );
+  assert.equal(wrongSizeOnly.status, 'mismatch');
+  assert.deepEqual(
+    wrongSizeOnly.mismatches.map((m) => m.field),
+    ['size']
+  );
+
+  // Produk, warna, dan ukuran cocok -> match!
+  const exactMatch = evaluatePackingComparison(
+    [{ productName: 'Row Pants', color: 'Beauty Black / XL', qty: 1 }],
+    [{ productName: 'Row Pants', color: 'beauty black', size: 'XL', qty: 1 }],
+    { autoCheck: true }
+  );
+  assert.equal(exactMatch.status, 'match');
+  assert.equal(exactMatch.mismatches.length, 0);
+
+  // Multi-item autoCheck: tunjukkan 1 stiker yang benar -> ceklis parsial TANPA alarm merah palsu
+  const multiLabel = [
+    { productName: 'Row Pants', color: 'Beauty Black / XL', qty: 1 },
+    { productName: 'Ettea T-Shirt', color: 'Beauty Black / One Size', qty: 1 },
+  ];
+  const partialStickerOk = evaluatePackingComparison(
+    multiLabel,
+    [{ productName: 'Ettea T-Shirt', color: 'beauty black', size: 'one size', qty: 1 }],
+    { autoCheck: true }
+  );
+  assert.equal(partialStickerOk.status, 'unclear');
+  assert.equal(partialStickerOk.mismatches.length, 0);
+  assert.deepEqual(getMatchedLabelItemIndices(multiLabel, partialStickerOk), [1]);
+
+  // Multi-item autoCheck: tunjukkan stiker produk yang SALAH -> langsung mismatch merah!
+  const partialStickerWrong = evaluatePackingComparison(
+    multiLabel,
+    [{ productName: 'Satin Pants', color: 'Ivory', size: 'S/M', qty: 1 }],
+    { autoCheck: true }
+  );
+  assert.equal(partialStickerWrong.status, 'mismatch');
+  assert.ok(partialStickerWrong.mismatches.some((m) => m.field === 'product'));
+});
+
