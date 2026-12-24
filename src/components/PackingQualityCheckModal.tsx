@@ -24,6 +24,7 @@ interface PackingQualityCheckModalProps {
   onClose: () => void;
   sessionToken: string;
   cameraReady: boolean;
+  aiCameraEnabled?: boolean;
   onCaptureCameraFrame: () => string | null;
   labelItems: PackingItemSpec[];
   onLabelItemsChange: (items: PackingItemSpec[]) => void;
@@ -92,6 +93,7 @@ export const PackingQualityCheckModal: React.FC<
   onClose,
   sessionToken,
   cameraReady,
+  aiCameraEnabled = false,
   onCaptureCameraFrame,
   labelItems,
   onLabelItemsChange,
@@ -288,10 +290,14 @@ export const PackingQualityCheckModal: React.FC<
                 id="packing-qc-modal-title"
                 className="text-sm sm:text-base font-bold text-neutral-900 dark:text-white truncate"
               >
-                Cek Kesesuaian Produk, Warna &amp; Pcs
+                {aiCameraEnabled
+                  ? 'Cek Kesesuaian Produk, Warna & Pcs'
+                  : 'Daftar Produk Order (POS Pancake)'}
               </h2>
               <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
-                Cocokkan rincian label pengiriman dengan barang yang dipacking
+                {aiCameraEnabled
+                  ? 'Cocokkan rincian label pengiriman dengan barang yang dipacking'
+                  : 'Rincian produk otomatis dari POS Pancake atau sesuaikan manual'}
               </p>
             </div>
           </div>
@@ -465,18 +471,22 @@ export const PackingQualityCheckModal: React.FC<
             </div>
           )}
 
-          {/* BAGIAN 1: DATA LABEL PENGIRIMAN */}
+          {/* BAGIAN 1: DATA PRODUK ORDER */}
           <div className="rounded-2xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h3 className="text-xs font-bold uppercase tracking-wider text-neutral-700 dark:text-neutral-300">
-                  1. Rincian Label Pengiriman
+                  {aiCameraEnabled
+                    ? '1. Rincian Label Pengiriman'
+                    : 'Rincian Produk Order'}
                 </h3>
                 <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                  Foto label pengiriman atau sesuaikan nama produk, warna, dan pcs.
+                  {aiCameraEnabled
+                    ? 'Foto label pengiriman atau sesuaikan nama produk, warna, dan pcs.'
+                    : 'Produk dimuat dari POS Pancake. Anda dapat mengedit atau menambah item manual di sini.'}
                 </p>
               </div>
-              {labelPreviewUrl && (
+              {aiCameraEnabled && labelPreviewUrl && (
                 <img
                   src={labelPreviewUrl}
                   alt="Pratinjau foto label"
@@ -485,32 +495,34 @@ export const PackingQualityCheckModal: React.FC<
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                data-testid="qc-capture-label-btn"
-                disabled={isBusy || !cameraReady}
-                onClick={handleCaptureLabelFromCamera}
-                className="min-h-[40px] px-3 py-2 rounded-xl bg-neutral-900 dark:bg-neutral-800 hover:bg-neutral-800 dark:hover:bg-neutral-700 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-              >
-                {isReadingLabel ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-orange-400" />
-                ) : (
-                  <Camera className="w-4 h-4 text-orange-400" />
-                )}
-                <span>Foto Label</span>
-              </button>
-              <button
-                type="button"
-                data-testid="qc-upload-label-btn"
-                disabled={isBusy}
-                onClick={() => labelFileInputRef.current?.click()}
-                className="min-h-[40px] px-3 py-2 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 text-neutral-800 dark:text-neutral-200 border border-neutral-300 dark:border-neutral-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <Upload className="w-4 h-4 text-neutral-500" />
-                <span>Upload Label</span>
-              </button>
-            </div>
+            {aiCameraEnabled && (
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="qc-capture-label-btn"
+                  disabled={isBusy || !cameraReady}
+                  onClick={handleCaptureLabelFromCamera}
+                  className="min-h-[40px] px-3 py-2 rounded-xl bg-neutral-900 dark:bg-neutral-800 hover:bg-neutral-800 dark:hover:bg-neutral-700 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  {isReadingLabel ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-orange-400" />
+                  ) : (
+                    <Camera className="w-4 h-4 text-orange-400" />
+                  )}
+                  <span>Foto Label</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="qc-upload-label-btn"
+                  disabled={isBusy}
+                  onClick={() => labelFileInputRef.current?.click()}
+                  className="min-h-[40px] px-3 py-2 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 text-neutral-800 dark:text-neutral-200 border border-neutral-300 dark:border-neutral-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Upload className="w-4 h-4 text-neutral-500" />
+                  <span>Upload Label</span>
+                </button>
+              </div>
+            )}
 
             {labelInfoMsg && (
               <div className="text-[11px] text-orange-700 dark:text-orange-300 bg-orange-500/10 border border-orange-500/25 rounded-xl px-2.5 py-2">
@@ -518,12 +530,22 @@ export const PackingQualityCheckModal: React.FC<
               </div>
             )}
 
-            {/* Daftar Item Label (Bisa Diedit / Ditambah Manual) */}
+            {/* Daftar Item Produk (Bisa Diedit / Ditambah Manual) */}
             <div className="space-y-2">
               {labelItems.length === 0 ? (
                 <div className="text-center py-3 px-2 rounded-xl border border-dashed border-neutral-300 dark:border-neutral-700 text-xs text-neutral-500 dark:text-neutral-400">
-                  Belum ada item label terbaca. Tekan <strong>Foto Label</strong>,{' '}
-                  <strong>Upload Label</strong>, atau tambah manual di bawah.
+                  {aiCameraEnabled ? (
+                    <>
+                      Belum ada item label terbaca. Tekan <strong>Foto Label</strong>,{' '}
+                      <strong>Upload Label</strong>, atau tambah manual di bawah.
+                    </>
+                  ) : (
+                    <>
+                      Belum ada produk dari POS Pancake untuk order ini. Pastikan{' '}
+                      <strong>POS Pancake</strong> sudah terhubung di Pengaturan, atau tambah
+                      item manual di bawah.
+                    </>
+                  )}
                 </div>
               ) : (
                 labelItems.map((item, idx) => (
@@ -589,93 +611,99 @@ export const PackingQualityCheckModal: React.FC<
             </div>
           </div>
 
-          {/* BAGIAN 2: PERIKSA BARANG YANG DIPACKING */}
-          <div className="rounded-2xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 p-3.5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-neutral-700 dark:text-neutral-300">
-                  2. Cocokkan Barang yang Dipacking
-                </h3>
-                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                  Arahkan kamera ke barang (atau label + barang bersamaan), lalu
-                  tekan Cek Barang.
-                </p>
-              </div>
-              {itemsPreviewUrl && (
-                <img
-                  src={itemsPreviewUrl}
-                  alt="Pratinjau foto barang"
-                  className="w-11 h-11 rounded-lg object-cover border border-neutral-300 dark:border-neutral-700 shrink-0"
-                />
+          {/* BAGIAN 2: PERIKSA / CEKLIS BARANG YANG DIPACKING */}
+          {(aiCameraEnabled || labelItems.length > 0) && (
+            <div className="rounded-2xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 p-3.5 space-y-3">
+              {aiCameraEnabled && (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-neutral-700 dark:text-neutral-300">
+                        2. Cocokkan Barang yang Dipacking
+                      </h3>
+                      <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                        Arahkan kamera ke barang (atau label + barang bersamaan), lalu
+                        tekan Cek Barang.
+                      </p>
+                    </div>
+                    {itemsPreviewUrl && (
+                      <img
+                        src={itemsPreviewUrl}
+                        alt="Pratinjau foto barang"
+                        className="w-11 h-11 rounded-lg object-cover border border-neutral-300 dark:border-neutral-700 shrink-0"
+                      />
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      data-testid="qc-check-items-camera-btn"
+                      disabled={isBusy || !cameraReady}
+                      onClick={handleCaptureItemsFromCamera}
+                      className="min-h-[44px] px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
+                    >
+                      {isCheckingItems ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Memeriksa barang...</span>
+                        </>
+                      ) : (
+                        <>
+                          <PackageCheck className="w-4 h-4" />
+                          <span>Cek Barang via Kamera</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="qc-upload-items-btn"
+                      disabled={isBusy}
+                      onClick={() => itemsFileInputRef.current?.click()}
+                      className="min-h-[44px] px-4 py-2.5 rounded-xl bg-neutral-900 dark:bg-neutral-800 hover:bg-neutral-800 dark:hover:bg-neutral-700 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                    >
+                      {isCheckingItems ? (
+                        <RefreshCw className="w-4 h-4 animate-spin text-orange-400" />
+                      ) : (
+                        <Upload className="w-4 h-4 text-orange-400" />
+                      )}
+                      <span>Upload / Foto Barang</span>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {labelItems.length > 0 && verificationResult?.status !== 'match' && (
+                <button
+                  type="button"
+                  data-testid="qc-manual-mark-match-btn"
+                  onClick={() => {
+                    const totalPcs = labelItems.reduce(
+                      (sum, it) => sum + Math.max(1, Number(it.qty) || 1),
+                      0
+                    );
+                    const manualResult: PackingVerificationResult = {
+                      status: 'match',
+                      summary: `Dicek sesuai (${labelItems.length} jenis produk, total ${totalPcs} pcs cocok).`,
+                      labelItems,
+                      detectedItems: labelItems,
+                      mismatches: [],
+                      checkedAtIso: new Date().toISOString(),
+                      guidance:
+                        'Packer menandai seluruh produk pada order ini sudah sesuai.',
+                    };
+                    onVerificationResult(manualResult);
+                    onTriggerAlertFeedback('match');
+                  }}
+                  className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>Tandai Semua Produk Sesuai</span>
+                </button>
               )}
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <button
-                type="button"
-                data-testid="qc-check-items-camera-btn"
-                disabled={isBusy || !cameraReady}
-                onClick={handleCaptureItemsFromCamera}
-                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
-              >
-                {isCheckingItems ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Memeriksa barang...</span>
-                  </>
-                ) : (
-                  <>
-                    <PackageCheck className="w-4 h-4" />
-                    <span>Cek Barang via Kamera</span>
-                  </>
-                )}
-              </button>
-
-              <button
-                type="button"
-                data-testid="qc-upload-items-btn"
-                disabled={isBusy}
-                onClick={() => itemsFileInputRef.current?.click()}
-                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-neutral-900 dark:bg-neutral-800 hover:bg-neutral-800 dark:hover:bg-neutral-700 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
-              >
-                {isCheckingItems ? (
-                  <RefreshCw className="w-4 h-4 animate-spin text-orange-400" />
-                ) : (
-                  <Upload className="w-4 h-4 text-orange-400" />
-                )}
-                <span>Upload / Foto Barang</span>
-              </button>
-            </div>
-
-            {labelItems.length > 0 && verificationResult?.status !== 'match' && (
-              <button
-                type="button"
-                data-testid="qc-manual-mark-match-btn"
-                onClick={() => {
-                  const totalPcs = labelItems.reduce(
-                    (sum, it) => sum + Math.max(1, Number(it.qty) || 1),
-                    0
-                  );
-                  const manualResult: PackingVerificationResult = {
-                    status: 'match',
-                    summary: `Dicek manual sesuai (${labelItems.length} jenis produk, total ${totalPcs} pcs cocok).`,
-                    labelItems,
-                    detectedItems: labelItems,
-                    mismatches: [],
-                    checkedAtIso: new Date().toISOString(),
-                    guidance:
-                      'Packer menandai seluruh produk pada order ini sudah sesuai.',
-                  };
-                  onVerificationResult(manualResult);
-                  onTriggerAlertFeedback('match');
-                }}
-                className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
-              >
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>Tandai Semua Produk Sesuai</span>
-              </button>
-            )}
-          </div>
+          )}
         </div>
 
         {/* Hidden file inputs */}

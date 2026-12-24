@@ -283,6 +283,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const hasPlayedMatchChimeRef = useRef<boolean>(false);
   const labelRetryTimersRef = useRef<number[]>([]);
   const lastSyncedProductSigRef = useRef<string>('');
+  const aiServiceUnavailableRef = useRef<boolean>(true);
 
   const updateQcLabelItemsSync = useCallback((items: PackingItemSpec[]) => {
     qcLabelItemsRef.current = items;
@@ -901,8 +902,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             return false;
           }
           if (res.status === 503) {
+            aiServiceUnavailableRef.current = true;
             clearLabelRetryTimers();
-            setQcLiveStatusNote('Kunci AI server belum aktif');
+            setQcLiveStatusNote('AI belum aktif · Ketuk isi manual');
             return false;
           }
           if (
@@ -911,11 +913,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               String(data?.message || '')
             )
           ) {
+            aiServiceUnavailableRef.current = true;
             clearLabelRetryTimers();
-            setQcLiveStatusNote(
-              data?.message ||
-                'API key AI ditolak. Periksa API key di Settings > Secrets.'
-            );
+            setQcLiveStatusNote('API key AI ditolak · Ketuk isi manual');
             return false;
           }
           if (!silentIfUnreadable) {
@@ -1003,6 +1003,15 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             onSessionInvalid?.();
             return;
           }
+          if (
+            res.status === 503 ||
+            res.status === 403 ||
+            /GEMINI_API_KEY|API_KEY_INVALID|PERMISSION_DENIED/i.test(
+              String(data?.message || '')
+            )
+          ) {
+            aiServiceUnavailableRef.current = true;
+          }
           if (!isAuto) {
             setQcLiveStatusNote(
               data?.message || 'Gagal memeriksa kesesuaian barang.'
@@ -1057,96 +1066,47 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     ]
   );
 
-  // Pemantauan otomatis membaca label pengiriman berkala selama rekaman jika produk belum terisi
+  // AI kamera dinonaktifkan — produk dimuat langsung dari POS Pancake / Data Packing
   useEffect(() => {
-    if (!isRecording || !sessionToken || qcLabelItems.length > 0) {
-      return;
+    void handleReadLabelFromLiveCamera;
+    void handleCheckItemsFromLiveCamera;
+  }, [handleReadLabelFromLiveCamera, handleCheckItemsFromLiveCamera]);
+
+  // Jika Data Packing baru tersinkronisasi saat rekaman sudah berjalan, tampilkan produk otomatis
+  useEffect(() => {
+    if (!isRecording || !activeOrder || qcLabelItems.length > 0) return;
+    const normCandidates = [
+      activeOrder.nomorOrder,
+      activeOrder.nomorResi,
+      activeOrder.scannedCode,
+    ]
+      .map((c) => String(c || '').trim().replace(/^#/, '').toLowerCase())
+      .filter(Boolean);
+    if (normCandidates.length === 0) return;
+
+    const matchedRow = orderRows.find((r) => {
+      if (!r.product || !r.product.trim()) return false;
+      const rOrd = String(r.nomorOrder || '').trim().replace(/^#/, '').toLowerCase();
+      const rResi = String(r.nomorResi || '').trim().replace(/^#/, '').toLowerCase();
+      return normCandidates.some(
+        (c) => (rOrd && rOrd === c) || (rResi && rResi === c)
+      );
+    });
+    if (!matchedRow?.product) return;
+
+    const parsed = parseProductListText(matchedRow.product);
+    if (parsed.length > 0) {
+      clearLabelRetryTimers();
+      updateQcLabelItemsSync(parsed);
+      setQcLiveStatusNote('POS Pancake');
     }
-
-    let cancelled = false;
-    let attempts = 0;
-    const MAX_AUTO_LABEL_ATTEMPTS = 15;
-
-    const intervalId = window.setInterval(() => {
-      if (
-        cancelled ||
-        !isRecordingRef.current ||
-        qcLabelItemsRef.current.length > 0 ||
-        qcModalOpenRef.current ||
-        isReadingLabelLiveRef.current ||
-        isCheckingItemsLiveRef.current
-      ) {
-        return;
-      }
-      if (attempts >= MAX_AUTO_LABEL_ATTEMPTS) {
-        window.clearInterval(intervalId);
-        return;
-      }
-      attempts += 1;
-      const followUp = followUpScanFrameRef.current;
-      followUpScanFrameRef.current = null;
-      void handleReadLabelFromLiveCamera(true, followUp || undefined);
-    }, 4000);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-    };
   }, [
     isRecording,
-    sessionToken,
+    activeOrder,
+    orderRows,
     qcLabelItems.length,
-    handleReadLabelFromLiveCamera,
-  ]);
-
-  // Pemantauan otomatis barang fisik vs produk di label selama rekaman berlangsung
-  useEffect(() => {
-    if (
-      !isRecording ||
-      !sessionToken ||
-      qcLabelItems.length === 0 ||
-      qcResult?.status === 'match'
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    const initialTimer = window.setTimeout(() => {
-      if (
-        !cancelled &&
-        isRecordingRef.current &&
-        !qcModalOpenRef.current &&
-        !isCheckingItemsLiveRef.current &&
-        !isReadingLabelLiveRef.current
-      ) {
-        void handleCheckItemsFromLiveCamera({ autoCheck: true });
-      }
-    }, 2600);
-
-    const intervalId = window.setInterval(() => {
-      if (
-        !cancelled &&
-        isRecordingRef.current &&
-        !qcModalOpenRef.current &&
-        !isCheckingItemsLiveRef.current &&
-        !isReadingLabelLiveRef.current &&
-        qcResultRef.current?.status !== 'match'
-      ) {
-        void handleCheckItemsFromLiveCamera({ autoCheck: true });
-      }
-    }, 4500);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(initialTimer);
-      window.clearInterval(intervalId);
-    };
-  }, [
-    isRecording,
-    sessionToken,
-    qcLabelItems.length,
-    qcResult?.status,
-    handleCheckItemsFromLiveCamera,
+    clearLabelRetryTimers,
+    updateQcLabelItemsSync,
   ]);
 
   // Sinkronisasi realtime kolom Product & Ceklis Produk ke Data Packing & Google Sheet saat item atau ceklis berubah
@@ -1194,6 +1154,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       setVerifiedProductIndices([]);
       verifiedProductIndicesRef.current = [];
       lastSyncedProductSigRef.current = '';
+      aiServiceUnavailableRef.current = true;
       setQcMismatchBannerDismissed(false);
       setQcLiveStatusNote(null);
       lastAlertSignatureRef.current = '';
@@ -1218,7 +1179,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       playSoundFeedback('start', isSoundActive);
       triggerFlash('green');
 
-      // 1. Cek langsung daftar produk yang sudah ada di Data Packing (Sheet / sinkronisasi POS Pancake)
+      // 1. Cek langsung daftar produk yang sudah ada di Data Packing (hasil sinkronisasi POS Pancake / Sheet)
       const normCandidates = [
         matched.nomorOrder,
         matched.nomorResi,
@@ -1240,116 +1201,84 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       if (parsedFromSheet.length > 0) {
         qcLabelItemsRef.current = parsedFromSheet;
         setQcLabelItems(parsedFromSheet);
-        setQcLiveStatusNote('Memantau kesesuaian barang...');
+        setQcLiveStatusNote('POS Pancake');
       }
 
-      // 2. Cari order via backend (cache server / API POS Pancake) SECARA PARALEL dengan OCR label kamera
-      const capturedAtScan =
-        initialScanFrameRef.current || firstCandidateFrameRef.current;
+      // 2. Cari order langsung ke POS Pancake via backend (AI kamera dinonaktifkan)
       initialScanFrameRef.current = null;
       firstCandidateFrameRef.current = null;
-      if (sessionToken) {
-        const startCameraLabelFallback = () => {
-          if (qcLabelItemsRef.current.length > 0 || !isRecordingRef.current) {
-            return;
-          }
-          if (capturedAtScan) {
-            void handleReadLabelFromLiveCamera(true, capturedAtScan).then(
-              (ok) => {
-                if (
-                  !ok &&
-                  isRecordingRef.current &&
-                  qcLabelItemsRef.current.length === 0 &&
-                  followUpScanFrameRef.current
-                ) {
-                  const followUp = followUpScanFrameRef.current;
-                  followUpScanFrameRef.current = null;
-                  void handleReadLabelFromLiveCamera(true, followUp);
-                }
-              }
-            );
-          } else {
-            const t0 = window.setTimeout(() => {
-              if (
-                isRecordingRef.current &&
-                qcLabelItemsRef.current.length === 0
-              ) {
-                const followUp = followUpScanFrameRef.current;
-                followUpScanFrameRef.current = null;
-                void handleReadLabelFromLiveCamera(
-                  true,
-                  followUp || undefined
-                );
-              }
-            }, 300);
-            labelRetryTimersRef.current = [t0];
-          }
-        };
+      followUpScanFrameRef.current = null;
+      if (sessionToken && parsedFromSheet.length === 0) {
+        isReadingLabelLiveRef.current = true;
+        setIsReadingLabelLive(true);
+        setQcLiveStatusNote('Mencari di POS Pancake...');
 
-        if (parsedFromSheet.length === 0) {
-          // Jalankan pembacaan label dari frame scan SEGERA tanpa menunggu respons API Pancake
-          startCameraLabelFallback();
-
-          fetch('/api/pancake/lookup-order', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${sessionToken}`,
-              'x-packbukti-token': sessionToken,
-            },
-            body: JSON.stringify({
-              scannedCode: matched.scannedCode,
-              nomorOrder: matched.nomorOrder,
-              nomorResi: matched.nomorResi,
-            }),
+        fetch('/api/pancake/lookup-order', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+            'x-packbukti-token': sessionToken,
+          },
+          body: JSON.stringify({
+            scannedCode: matched.scannedCode,
+            nomorOrder: matched.nomorOrder,
+            nomorResi: matched.nomorResi,
+          }),
+        })
+          .then(async (r) => {
+            const json = await r.json().catch(() => null);
+            if (!r.ok && isSessionExpiredHttpError(r.status, json?.message)) {
+              clearLabelRetryTimers();
+              setQcLiveStatusNote('Sesi berakhir — konfirmasi PIN');
+              onSessionInvalid?.();
+              return null;
+            }
+            return r.ok ? json : null;
           })
-            .then(async (r) => {
-              const json = await r.json().catch(() => null);
-              if (!r.ok && isSessionExpiredHttpError(r.status, json?.message)) {
-                clearLabelRetryTimers();
-                setQcLiveStatusNote('Sesi berakhir — konfirmasi PIN');
-                onSessionInvalid?.();
-                return null;
-              }
-              return r.ok ? json : null;
-            })
-            .then((data) => {
-              if (!isRecordingRef.current) return;
+          .then((data) => {
+            if (!isRecordingRef.current) return;
+            if (
+              data &&
+              data.found &&
+              Array.isArray(data.items) &&
+              data.items.length > 0
+            ) {
+              clearLabelRetryTimers();
+              const items = data.items as PackingItemSpec[];
+              updateQcLabelItemsSync(items);
+              setQcLiveStatusNote('POS Pancake');
+              // Lengkapi nomor order / resi jika POS Pancake mengembalikannya
+              const curr = activeOrderRef.current;
               if (
-                data &&
-                data.found &&
-                Array.isArray(data.items) &&
-                data.items.length > 0
+                curr &&
+                ((data.nomorOrder && !curr.nomorOrder) ||
+                  (data.nomorResi && !curr.nomorResi))
               ) {
-                clearLabelRetryTimers();
-                const items = data.items as PackingItemSpec[];
-                updateQcLabelItemsSync(items);
-                setQcLiveStatusNote(
-                  data.source === 'pancake'
-                    ? 'Produk dimuat dari POS Pancake. Memantau barang...'
-                    : 'Memantau kesesuaian barang...'
-                );
-                // Lengkapi nomor order / resi jika POS Pancake mengembalikannya
-                const curr = activeOrderRef.current;
-                if (
-                  curr &&
-                  ((data.nomorOrder && !curr.nomorOrder) ||
-                    (data.nomorResi && !curr.nomorResi))
-                ) {
-                  const enriched: MatchedOrder = {
-                    ...curr,
-                    nomorOrder: curr.nomorOrder || data.nomorOrder || '',
-                    nomorResi: curr.nomorResi || data.nomorResi || '',
-                  };
-                  activeOrderRef.current = enriched;
-                  setActiveOrder(enriched);
-                }
+                const enriched: MatchedOrder = {
+                  ...curr,
+                  nomorOrder: curr.nomorOrder || data.nomorOrder || '',
+                  nomorResi: curr.nomorResi || data.nomorResi || '',
+                };
+                activeOrderRef.current = enriched;
+                setActiveOrder(enriched);
               }
-            })
-            .catch(() => {
-              // OCR label kamera sudah berjalan secara paralel
-            });
-        }
+            } else if (data && data.pancakeConnected === false) {
+              setQcLiveStatusNote('POS Pancake belum terhubung');
+            } else if (data && data.reason === 'api_error') {
+              setQcLiveStatusNote('Gagal akses POS Pancake · Ketuk isi');
+            } else {
+              setQcLiveStatusNote('Order tidak ada di Pancake · Ketuk isi');
+            }
+          })
+          .catch(() => {
+            if (!isRecordingRef.current) return;
+            setQcLiveStatusNote('Gagal akses POS Pancake · Ketuk isi');
+          })
+          .finally(() => {
+            isReadingLabelLiveRef.current = false;
+            setIsReadingLabelLive(false);
+          });
       }
 
       const stream = mediaStreamRef.current;
@@ -2489,7 +2418,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-7 pointer-events-auto">
                 <div className="max-w-md mx-auto w-full flex flex-col items-center gap-3">
                   <p className="text-xs text-neutral-200 text-center font-medium">
-                    Resi, nomor order, dan produk di label akan dibaca otomatis
+                    Resi, nomor order, dan produk dari POS Pancake dimuat otomatis
                   </p>
                   <button
                     type="button"
@@ -2821,7 +2750,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                                 <span>Mencocokkan...</span>
                               </>
                             ) : (
-                              <span>Memantau...</span>
+                              <span>
+                                {verifiedProductIndexSet.size}/{qcLabelItems.length} dicek
+                              </span>
                             )}
                           </span>
                         ) : isReadingLabelLive ? (
@@ -2830,16 +2761,15 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                             className="inline-flex items-center gap-1 text-white/85 font-medium"
                           >
                             <Loader2 className="w-3 h-3 animate-spin text-orange-300 shrink-0" />
-                            <span>Membaca produk...</span>
+                            <span>Mencari di POS Pancake...</span>
                           </span>
                         ) : (
                           <span
                             data-testid="active-label-product-empty"
                             className="inline-flex items-center gap-1 text-orange-200/95 font-medium truncate"
                           >
-                            <Camera className="w-3 h-3 shrink-0 text-orange-300" />
                             <span className="truncate">
-                              {qcLiveStatusNote || 'Arahkan label / ketuk isi'}
+                              {qcLiveStatusNote || 'Order tidak ada di Pancake · Ketuk isi'}
                             </span>
                           </span>
                         )}
@@ -3458,6 +3388,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         onClose={() => setQcModalOpen(false)}
         sessionToken={sessionToken}
         cameraReady={cameraReady}
+        aiCameraEnabled={false}
         onCaptureCameraFrame={captureLiveCameraFrame}
         labelItems={qcLabelItems}
         onLabelItemsChange={updateQcLabelItemsSync}

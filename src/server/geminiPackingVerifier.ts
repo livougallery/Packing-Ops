@@ -6,14 +6,16 @@ import {
   type PackingVerificationResult,
 } from '../utils/packingVerification.ts';
 
-const GEMINI_VISION_MODEL = 'gemini-3.5-flash-lite';
-const GEMINI_REQUEST_TIMEOUT_MS = 16_000;
+const GEMINI_VISION_MODEL = 'gemini-helium';
+const GEMINI_REQUEST_TIMEOUT_MS = 18_000;
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey = '';
 
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  const apiKey = String(
+    process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || ''
+  ).trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     const err = new Error(
       'GEMINI_API_KEY belum terpasang di server. Silakan periksa API key pada panel Settings > Secrets.'
@@ -138,7 +140,20 @@ function parseJsonResponseText<T>(rawText: string | undefined): T {
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  return JSON.parse(unfenced || '{}') as T;
+  try {
+    return JSON.parse(unfenced || '{}') as T;
+  } catch {
+    const objStart = unfenced.indexOf('{');
+    const objEnd = unfenced.lastIndexOf('}');
+    if (objStart >= 0 && objEnd > objStart) {
+      try {
+        return JSON.parse(unfenced.slice(objStart, objEnd + 1)) as T;
+      } catch {
+        return {} as T;
+      }
+    }
+    return {} as T;
+  }
 }
 
 export interface ReadLabelResponse {

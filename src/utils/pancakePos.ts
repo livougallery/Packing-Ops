@@ -150,6 +150,7 @@ export function parsePancakeOrderItems(orderObj: unknown): PackingItemSpec[] {
 
     const productName = String(
       variationInfo.name ||
+        variationInfo.product_name ||
         item.product_name ||
         productObj.name ||
         item.name ||
@@ -194,16 +195,29 @@ export function mapPancakeOrderToPackBuktiRow(
       ? (ord.shipping_address as Record<string, unknown>)
       : {};
 
+  const isUsableOrderCode = (val: unknown): string => {
+    const cleaned = stripMarketplaceOrderPrefix(String(val ?? ''));
+    // Abaikan ID channel internal Pancake yang bernilai negatif (mis. "-3" untuk Shopee)
+    if (!cleaned || /^-\d+$/.test(cleaned)) return '';
+    return cleaned;
+  };
+
   const pancakeOrderId = String(ord.id ?? '').trim();
-  const displayId = String(
-    ord.display_id || ord.order_code || ord.order_sn || ord.order_sources_id || pancakeOrderId
-  )
-    .replace(/^#/, '')
-    .trim();
+  const displayId =
+    isUsableOrderCode(ord.order_sn) ||
+    isUsableOrderCode(ord.order_code) ||
+    isUsableOrderCode(ord.display_id) ||
+    isUsableOrderCode(ord.id) ||
+    isUsableOrderCode(ord.reference_id) ||
+    isUsableOrderCode(partner.order_number_vtp) ||
+    isUsableOrderCode(partnerInfo.order_number_vtp) ||
+    isUsableOrderCode(ord.order_sources_id);
 
   const tracking = String(
     partner.extend_code ||
+      partner.tracking_number ||
       partnerInfo.extend_code ||
+      partnerInfo.tracking_number ||
       ord.extend_code ||
       ord.tracking_number ||
       ord.tracking_code ||
@@ -229,11 +243,18 @@ export function mapPancakeOrderToPackBuktiRow(
   };
 }
 
-function normalizeLookupToken(raw: string): string {
+function stripMarketplaceOrderPrefix(raw: string): string {
   return String(raw || '')
     .trim()
     .replace(/^#/, '')
-    .toUpperCase();
+    .replace(/^(?:shopee|tiktok|lazada|tokopedia|tt|sp|s)[_-]+/i, '')
+    .trim();
+}
+
+function normalizeLookupToken(raw: string): string {
+  const stripped = stripMarketplaceOrderPrefix(raw);
+  if (/^-\d+$/.test(stripped)) return '';
+  return stripped.toUpperCase();
 }
 
 /**
@@ -255,12 +276,31 @@ export function matchPancakeOrderByCode(
     if (!mapped) continue;
 
     const rawRec = rawOrder as Record<string, unknown>;
+    const partner =
+      rawRec.partner && typeof rawRec.partner === 'object'
+        ? (rawRec.partner as Record<string, unknown>)
+        : {};
+    const partnerInfo =
+      rawRec.partner_info && typeof rawRec.partner_info === 'object'
+        ? (rawRec.partner_info as Record<string, unknown>)
+        : {};
     const orderKeys = [
       mapped.nomorOrder,
       mapped.nomorResi,
       mapped.pancakeOrderId,
-      String(rawRec.order_sources_id || ''),
+      String(rawRec.id || ''),
       String(rawRec.display_id || ''),
+      String(rawRec.order_sn || ''),
+      String(rawRec.order_code || ''),
+      String(rawRec.reference_id || ''),
+      String(rawRec.order_sources_id || ''),
+      String(rawRec.extend_code || ''),
+      String(rawRec.tracking_number || ''),
+      String(rawRec.tracking_code || ''),
+      String(partner.order_number_vtp || ''),
+      String(partner.extend_code || ''),
+      String(partnerInfo.order_number_vtp || ''),
+      String(partnerInfo.extend_code || ''),
     ]
       .map((k) => normalizeLookupToken(k))
       .filter(Boolean);

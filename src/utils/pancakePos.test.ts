@@ -80,3 +80,69 @@ test('parsePancakeOrderItems, mapPancakeOrderToPackBuktiRow, and matchPancakeOrd
   const matchedByOrder = matchPancakeOrderByCode(sampleOrders, ['#261217PAN001']);
   assert.equal(matchedByOrder?.nomorResi, 'SPXID2612170001');
 });
+
+test('mapPancakeOrderToPackBuktiRow and matchPancakeOrderByCode match Shopee Order SN with prefixes', () => {
+  const shopeeOrders = [
+    {
+      id: 882101,
+      display_id: '10492',
+      order_sources_id: 'shopee_261224PHWBRNQ8',
+      order_sn: '261224PHWBRNQ8',
+      partner: { extend_code: 'SPXID059128371' },
+      items: [
+        {
+          quantity: 1,
+          variation_info: {
+            product_name: 'LIVOU - Gena Pants',
+            color: 'Hitam',
+          },
+        },
+      ],
+    },
+  ];
+
+  const mapped = mapPancakeOrderToPackBuktiRow(shopeeOrders[0]);
+  assert.ok(mapped);
+  assert.equal(mapped.nomorOrder, '261224PHWBRNQ8');
+  assert.equal(mapped.productText, 'LIVOU - Gena Pants (Hitam) ×1');
+
+  const matched = matchPancakeOrderByCode(shopeeOrders, ['261224PHWBRNQ8']);
+  assert.ok(matched);
+  assert.equal(matched.nomorOrder, '261224PHWBRNQ8');
+  assert.equal(matched.items[0].productName, 'LIVOU - Gena Pants');
+});
+
+test('mapPancakeOrderToPackBuktiRow ignores negative marketplace_id channel code (-3) and reads Shopee id', () => {
+  const realPancakeOrder = {
+    id: '261224PHWBRNQ8',
+    marketplace_id: '-3',
+    order_sources: '-3',
+    order_sources_name: 'Shopee',
+    status_name: 'delivered',
+    partner: { extend_code: '3403143721736192126' },
+    items: [
+      {
+        quantity: 1,
+        variation_info: {
+          name: 'Lea Top',
+          fields: [
+            { name: 'Colour', value: 'Steel Grey' },
+            { name: 'Size', value: 'One Size' },
+          ],
+        },
+      },
+    ],
+  };
+
+  const mapped = mapPancakeOrderToPackBuktiRow(realPancakeOrder);
+  assert.ok(mapped);
+  assert.equal(mapped.nomorOrder, '261224PHWBRNQ8');
+  assert.equal(mapped.nomorResi, '3403143721736192126');
+  assert.equal(mapped.productText, 'Lea Top (Steel Grey / One Size) ×1');
+
+  const matched = matchPancakeOrderByCode([realPancakeOrder], ['261224PHWBRNQ8']);
+  assert.ok(matched);
+  assert.equal(matched.nomorOrder, '261224PHWBRNQ8');
+});
+
+

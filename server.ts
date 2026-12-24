@@ -23,6 +23,7 @@
 //      (kosong "" jika perangkat belum dipilih).
 // ============================================================================
 
+import 'dotenv/config';
 import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -4158,33 +4159,61 @@ async function startServer() {
       !serverPancakeConfig.shopId ||
       !effectiveKey
     ) {
-      return res.json({ status: 'ok', found: false, items: [], productText: '' });
+      return res.json({
+        status: 'ok',
+        found: false,
+        pancakeConnected: false,
+        reason: 'pancake_not_connected',
+        items: [],
+        productText: '',
+      });
     }
 
     try {
-      const searchQuery = nomorResi || nomorOrder || scannedCode;
-      const lookupUrl = buildPancakeApiUrl(
-        `shops/${encodeURIComponent(serverPancakeConfig.shopId)}/orders`,
-        {
-          api_key: effectiveKey,
-          search: searchQuery,
-          page_size: 10,
-          page_number: 1,
-        }
+      const uniqueQueries = Array.from(
+        new Set(
+          [nomorResi, nomorOrder, scannedCode]
+            .map((v) => String(v || '').trim().replace(/^#/, ''))
+            .filter(Boolean)
+        )
       );
-      const apiRes = await fetch(lookupUrl, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
-      if (!apiRes.ok) {
-        return res.json({ status: 'ok', found: false, items: [], productText: '' });
+      let matched = null;
+      for (const searchQuery of uniqueQueries) {
+        const lookupUrl = buildPancakeApiUrl(
+          `shops/${encodeURIComponent(serverPancakeConfig.shopId)}/orders`,
+          {
+            api_key: effectiveKey,
+            search: searchQuery,
+            page_size: 10,
+            page_number: 1,
+          }
+        );
+        const apiRes = await fetch(lookupUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+        if (!apiRes.ok) continue;
+        const apiJson = (await apiRes.json().catch(() => ({}))) as {
+          data?: unknown[];
+        };
+        const candidateMatch = matchPancakeOrderByCode(
+          apiJson.data || [],
+          candidates
+        );
+        if (candidateMatch && candidateMatch.items.length > 0) {
+          matched = candidateMatch;
+          break;
+        }
       }
-      const apiJson = (await apiRes.json().catch(() => ({}))) as {
-        data?: unknown[];
-      };
-      const matched = matchPancakeOrderByCode(apiJson.data || [], candidates);
       if (!matched || matched.items.length === 0) {
-        return res.json({ status: 'ok', found: false, items: [], productText: '' });
+        return res.json({
+          status: 'ok',
+          found: false,
+          pancakeConnected: true,
+          reason: 'not_found',
+          items: [],
+          productText: '',
+        });
       }
 
       await withServerScriptLock(() => {
@@ -4202,6 +4231,7 @@ async function startServer() {
       return res.json({
         status: 'ok',
         found: true,
+        pancakeConnected: true,
         source: 'pancake',
         nomorOrder: matched.nomorOrder,
         nomorResi: matched.nomorResi,
@@ -4209,7 +4239,14 @@ async function startServer() {
         items: matched.items,
       });
     } catch {
-      return res.json({ status: 'ok', found: false, items: [], productText: '' });
+      return res.json({
+        status: 'ok',
+        found: false,
+        pancakeConnected: true,
+        reason: 'api_error',
+        items: [],
+        productText: '',
+      });
     }
   });
 
