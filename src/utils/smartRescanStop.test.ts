@@ -86,8 +86,12 @@ test('brief accidental label flash after armed cancels back to armed without sto
   state = evaluateSmartRescanCameraTick(state, true, start + 11_400).nextState;
   assert.equal(state.phase, 'holding');
 
-  // Label menjauh selama 1.5 detik (> 1.2s grace) -> batal holding, kembali ke armed!
-  const afterGone = evaluateSmartRescanCameraTick(state, false, start + 12_900);
+  // Label menjauh melampaui grace period -> batal holding, kembali ke armed!
+  const afterGone = evaluateSmartRescanCameraTick(
+    state,
+    false,
+    start + 11_400 + DEFAULT_SMART_RESCAN_CONFIG.holdDropoutGraceMs + 300
+  );
   assert.equal(afterGone.shouldTriggerStop, false);
   assert.equal(afterGone.nextState.phase, 'armed');
   assert.equal(afterGone.holdRemainingSeconds, null);

@@ -54,7 +54,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   stopByScanEnabled: true,
   driveRootFolderName: DEFAULT_DRIVE_ROOT_FOLDER_NAME,
   driveRootFolderId: DEFAULT_DRIVE_ROOT_FOLDER_ID,
-  videoResolution: '720p',
+  videoResolution: '1080p',
 };
 
 const LOCAL_PWA_SESSION_BACKUP_KEY = 'packbukti_pwa_active_packer_session_v2';
@@ -460,7 +460,12 @@ export function loadSettings(): AppSettings {
         parsed.driveRootFolderId.trim()
           ? parsed.driveRootFolderId.trim()
           : DEFAULT_DRIVE_ROOT_FOLDER_ID,
-      videoResolution: parsed?.videoResolution === '480p' ? '480p' : '720p',
+      videoResolution:
+        parsed?.videoResolution === '480p'
+          ? '480p'
+          : parsed?.videoResolution === '720p'
+          ? '720p'
+          : '1080p',
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -532,13 +537,59 @@ export async function getVideoBlobFromIdb(
   }
 }
 
+/**
+ * Membersihkan hasil Data URL / string base64 sebelum dikirim ke server & Google Apps Script.
+ * Penting untuk Safari iOS: MIME seperti `video/mp4;codecs="avc1.42E01E,mp4a.40.2"` mengandung
+ * karakter KOMA (`,`) di dalam header data URL — memecah dengan `split(',')[1]` akan merusak
+ * payload menjadi `mp4a.40.2;base64` dan memicu `Exception: Could not decode string.` di GAS.
+ */
+export function sanitizeBase64Payload(raw: string): string {
+  const input = String(raw || '').trim();
+  if (!input) return '';
+
+  let payload = input;
+  const base64MarkerIdx = payload.toLowerCase().indexOf(';base64,');
+  if (base64MarkerIdx !== -1) {
+    payload = payload.slice(base64MarkerIdx + ';base64,'.length);
+  } else if (payload.toLowerCase().startsWith('data:')) {
+    const lastCommaIdx = payload.lastIndexOf(',');
+    if (lastCommaIdx !== -1) {
+      payload = payload.slice(lastCommaIdx + 1);
+    }
+  }
+
+  // Hapus spasi/newline dan normalisasi URL-safe base64
+  payload = payload
+    .replace(/\s+/g, '')
+    .replace(/-/g, '+')
+    .replace(/_/g, '/');
+
+  // Validasi hanya berisi karakter base64 yang sah
+  if (!payload || /[^A-Za-z0-9+/=]/.test(payload)) {
+    return '';
+  }
+
+  // Pastikan panjang kelipatan 4 dengan padding '='
+  const remainder = payload.length % 4;
+  if (remainder === 1) {
+    return '';
+  }
+  if (remainder > 0) {
+    payload += '='.repeat(4 - remainder);
+  }
+  return payload;
+}
+
 export function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
+    if (!blob || blob.size === 0) {
+      resolve('');
+      return;
+    }
     const reader = new FileReader();
     reader.onloadend = () => {
-      const res = reader.result as string;
-      const base64 = res.includes(',') ? res.split(',')[1] : res;
-      resolve(base64);
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      resolve(sanitizeBase64Payload(res));
     };
     reader.onerror = reject;
     reader.readAsDataURL(blob);

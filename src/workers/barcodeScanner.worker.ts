@@ -33,6 +33,7 @@ export interface ScanFrameWorkerRequest {
 export interface ScanFrameWorkerResponse {
   id: number;
   code: string | null;
+  codes?: string[];
   format?: string;
   engine: 'worker-wasm' | 'worker-js';
 }
@@ -56,7 +57,7 @@ const WASM_READER_OPTIONS: ReaderOptions = {
   tryRotate: true,
   tryInvert: true,
   tryDownscale: true,
-  maxNumberOfSymbols: 2,
+  maxNumberOfSymbols: 4,
 };
 
 let wasmDisabled = false;
@@ -137,12 +138,44 @@ function decodeWithJsFallback(
   return null;
 }
 
+function scoreShippingBarcodeCandidate(text: string, format?: string): number {
+  const clean = text.trim();
+  if (!clean) return -100;
+  let score = 0;
+  const fmt = String(format || '').toLowerCase();
+  // Prioritaskan barcode 1D pengiriman (Code128/Code39/Code93/ITF) dibanding QR kecil
+  if (
+    fmt.includes('code128') ||
+    fmt.includes('code_128') ||
+    fmt.includes('code39') ||
+    fmt.includes('code93') ||
+    fmt.includes('itf') ||
+    fmt.includes('codabar')
+  ) {
+    score += 40;
+  }
+  // Hindari URL web acak atau kode sortir super pendek (<= 5 karakter) bila ada kode resi/order
+  if (/^https?:\/\//i.test(clean)) {
+    score -= 35;
+  }
+  if (clean.length >= 8 && clean.length <= 32 && /^[A-Za-z0-9._#-]+$/.test(clean)) {
+    score += 30;
+  } else if (clean.length < 6) {
+    score -= 20;
+  }
+  if (/^(SPXID|JX|JP|JT|ID|JN|SCP|RTN|RET|2[0-9]{5}[A-Z0-9]{6,}|5[0-9]{14,})/i.test(clean)) {
+    score += 25;
+  }
+  return score;
+}
+
 self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
   const { id, width, height, buffer } = event.data;
   if (!buffer || width <= 0 || height <= 0) {
     self.postMessage({
       id,
       code: null,
+      codes: [],
       engine: wasmDisabled ? 'worker-js' : 'worker-wasm',
     } satisfies ScanFrameWorkerResponse);
     return;
@@ -156,18 +189,28 @@ self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
       const imageData = new ImageData(rgba, width, height);
       const results = await readBarcodes(imageData, WASM_READER_OPTIONS);
       if (results && results.length > 0) {
-        const firstValid = results.find(
+        const validResults = results.filter(
           (r) =>
             r &&
             r.isValid !== false &&
             typeof r.text === 'string' &&
-            r.text.trim()
+            r.text.trim().length > 0
         );
-        if (firstValid) {
+        if (validResults.length > 0) {
+          const sorted = [...validResults].sort(
+            (a, b) =>
+              scoreShippingBarcodeCandidate(b.text, b.format) -
+              scoreShippingBarcodeCandidate(a.text, a.format)
+          );
+          const uniqueCodes = Array.from(
+            new Set(sorted.map((r) => r.text.trim()).filter(Boolean))
+          );
+          const primary = sorted[0];
           self.postMessage({
             id,
-            code: firstValid.text.trim(),
-            format: firstValid.format,
+            code: primary.text.trim(),
+            codes: uniqueCodes,
+            format: primary.format,
             engine: 'worker-wasm',
           } satisfies ScanFrameWorkerResponse);
           return;
@@ -176,6 +219,7 @@ self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
       self.postMessage({
         id,
         code: null,
+        codes: [],
         engine: 'worker-wasm',
       } satisfies ScanFrameWorkerResponse);
       return;
@@ -188,6 +232,7 @@ self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
   self.postMessage({
     id,
     code: jsMatch ? jsMatch.code : null,
+    codes: jsMatch ? [jsMatch.code] : [],
     format: jsMatch?.format,
     engine: 'worker-js',
   } satisfies ScanFrameWorkerResponse);

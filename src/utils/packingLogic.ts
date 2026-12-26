@@ -1063,7 +1063,7 @@ export const SHEET_COLUMNS_LOG_KEJADIAN = [
   'Keterangan',
 ] as const;
 
-export type VideoResolutionOption = '480p' | '720p';
+export type VideoResolutionOption = '480p' | '720p' | '1080p';
 
 export interface AppSettings {
   packerName: string;
@@ -2660,14 +2660,75 @@ export function detectPickupFallbackCategory(
   return 'nomorResi';
 }
 
+export interface DetectPickupJenisOptions {
+  detectedType?: PickupDetectedType;
+  scannedCode?: string;
+  canonicalOrder?: string;
+  courierHint?: string;
+}
+
+const INSTANT_COURIER_PATTERN =
+  /\b(instant|instan|sameday|same\s*day|gosend|go-?send|gojek|grab|grabexpress|lalamove|spx\s*instant|paxel\s*instant)\b/i;
+
+const INSTANT_RESI_PREFIX_PATTERN =
+  /^(GK-|GRAB|GOSEND|GOJEK|LALA|INSTANT|SAMEDAY|SPXINST)/i;
+
+const REGULER_RESI_PREFIX_PATTERN =
+  /^(SPXID|JX|JP|JT|JNAP|JNE|JN|SCP|ID\d|ANT|ANTERAJA|TIKI|POS|LZD|NINJA|NVID|LXAD|CM\d|TL\d|1000|00)/i;
+
 /**
  * Menentukan jenis jalur pickup berdasarkan paket:
- * - Jika memiliki Nomor Resi ekspedisi -> 'Reguler' (Jalur A, tanpa video)
- * - Jika tidak memiliki Nomor Resi ekspedisi (hanya Nomor Order/ID) -> 'Instant' (Jalur B, dengan video)
+ * - 'Instant' (Jalur B, wajib video sampai diserahkan ke kurir) jika:
+ *   1. Tidak memiliki Nomor Resi ekspedisi (kosong / '-'), ATAU
+ *   2. Nomor Resi berupa ID booking Shopee Instant/Sameday 16-22 digit angka murni (mis. 340354865998080088), ATAU
+ *   3. Nomor Resi / keterangan kurir berawalan atau menyebut Instant/Sameday/GoSend/Grab/Lalamove.
+ * - 'Reguler' (Jalur A, scan biasa tanpa video) untuk ekspedisi reguler (SPXID, J&T, JNE, SiCepat, AnterAja, dll).
  */
-export function detectPickupPackageJenis(canonicalResi: string): PickupJenis {
+export function detectPickupPackageJenis(
+  canonicalResi: string,
+  options?: DetectPickupJenisOptions
+): PickupJenis {
   const clean = String(canonicalResi || '').trim();
-  return Boolean(clean) && clean !== '-' ? 'Reguler' : 'Instant';
+  if (!clean || clean === '-') {
+    return 'Instant';
+  }
+
+  if (options?.courierHint && INSTANT_COURIER_PATTERN.test(options.courierHint)) {
+    return 'Instant';
+  }
+
+  const tokens = clean
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => Boolean(t) && t !== '-');
+
+  if (tokens.length === 0) {
+    return 'Instant';
+  }
+
+  // Jika ada token yang jelas merupakan kode Instant/Sameday
+  if (tokens.some((t) => INSTANT_RESI_PREFIX_PATTERN.test(t) || INSTANT_COURIER_PATTERN.test(t))) {
+    return 'Instant';
+  }
+
+  // Jika semua token adalah ID booking numerik panjang 16-22 digit (khas Shopee Instant/Sameday di POS Pancake, mis. 340354865998080088)
+  if (
+    tokens.every(
+      (t) => /^\d{16,22}$/.test(t) && !REGULER_RESI_PREFIX_PATTERN.test(t)
+    )
+  ) {
+    return 'Instant';
+  }
+
+  // Jika packer menscan barcode Nomor Order di label (bukan barcode resi ekspedisi) dan resi bukan ekspedisi reguler standar
+  if (
+    options?.detectedType === 'nomorOrder' &&
+    tokens.every((t) => !REGULER_RESI_PREFIX_PATTERN.test(t))
+  ) {
+    return 'Instant';
+  }
+
+  return 'Reguler';
 }
 
 /**
@@ -2944,7 +3005,11 @@ export function evaluatePickupScan(
     };
   }
 
-  const jenisPickup = detectPickupPackageJenis(canonicalResi);
+  const jenisPickup = detectPickupPackageJenis(canonicalResi, {
+    detectedType,
+    scannedCode: displayScannedCode,
+    canonicalOrder,
+  });
   if (jenisPickup === 'Instant') {
     return {
       outcome: 'ready_for_instant_recording',

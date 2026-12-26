@@ -447,6 +447,9 @@ function doPost(e) {
     if (action === "finalizeUploadedDriveFile") {
       const metaFin = payload.metadata || {};
       const finalFileId = String(payload.fileId || "").trim();
+      if (finalFileId) {
+        ensureDriveFileAccessibleInGas(finalFileId, ss);
+      }
       const finalFileUrl = String(payload.fileUrl || (finalFileId ? ("https://drive.google.com/file/d/" + finalFileId + "/view?usp=drivesdk") : "")).trim();
       const finalFolderPath = String(payload.folderPath || metaFin.driveFolderPath || "");
 
@@ -545,12 +548,17 @@ function doPost(e) {
     const orderFolder = getOrCreateSubFolder(dateFolder, orderFolderName);
 
     if (base64Video && base64Video.length > 0) {
-      const decodedBytes = Utilities.base64Decode(base64Video);
-      const defaultPackingFileName = sanitizeOrderCodeForFileInGas(meta.nomorOrder || meta.nomorResi || meta.scannedCode, "TANPA-ORDER") + "_PACKING_" + sanitizePicForFileInGas(meta.namaPacker, "Packer") + ".mp4";
-      const blob = Utilities.newBlob(decodedBytes, mimeType, meta.fileName || defaultPackingFileName);
-      const driveFile = orderFolder.createFile(blob);
-      fileId = driveFile.getId();
-      fileUrl = driveFile.getUrl();
+      const decodedBytes = safeBase64DecodeInGas(base64Video);
+      if (decodedBytes && decodedBytes.length > 0) {
+        const defaultPackingFileName = sanitizeOrderCodeForFileInGas(meta.nomorOrder || meta.nomorResi || meta.scannedCode, "TANPA-ORDER") + "_PACKING_" + sanitizePicForFileInGas(meta.namaPacker, "Packer") + ".mp4";
+        const blob = Utilities.newBlob(decodedBytes, mimeType, meta.fileName || defaultPackingFileName);
+        const driveFile = orderFolder.createFile(blob);
+        ensureDriveFileAccessibleInGas(driveFile, ss);
+        fileId = driveFile.getId();
+        fileUrl = driveFile.getUrl();
+      } else if (!fileUrl) {
+        fileUrl = orderFolder.getUrl();
+      }
     } else if (!fileUrl) {
       fileUrl = orderFolder.getUrl();
     }
@@ -732,6 +740,38 @@ function ensureSheetsExist(ss) {
         .setBackground("#0f172a")
         .setFontColor("#ffffff");
     }
+    // Bersihkan kolom header duplikat kosong (mis. Product / Ceklis Produk yang sempat terduplikasi di H:K)
+    try {
+      const refreshedHeaders = sheetPacking.getRange(1, 1, 1, Math.max(9, sheetPacking.getLastColumn())).getDisplayValues()[0];
+      const seenHeaders = {};
+      const dupColsToDelete = [];
+      for (let hi = 0; hi < refreshedHeaders.length; hi++) {
+        const keyH = String(refreshedHeaders[hi] || "").trim().toLowerCase();
+        if (!keyH) continue;
+        if (seenHeaders[keyH]) {
+          dupColsToDelete.push(hi + 1);
+        } else {
+          seenHeaders[keyH] = hi + 1;
+        }
+      }
+      for (let di = dupColsToDelete.length - 1; di >= 0; di--) {
+        const colIdxDel = dupColsToDelete[di];
+        const lastRowCheck = sheetPacking.getLastRow();
+        let hasAnyData = false;
+        if (lastRowCheck > 1) {
+          const colVals = sheetPacking.getRange(2, colIdxDel, lastRowCheck - 1, 1).getDisplayValues();
+          for (let ri = 0; ri < colVals.length; ri++) {
+            if (String(colVals[ri][0] || "").trim() !== "") {
+              hasAnyData = true;
+              break;
+            }
+          }
+        }
+        if (!hasAnyData) {
+          sheetPacking.deleteColumn(colIdxDel);
+        }
+      }
+    } catch (e) {}
     const lastActiveHeaderCol = Math.max(9, findLastNonEmptyHeaderColumnInGas(sheetPacking, 9));
     sheetPacking.getRange(1, 1, 1, lastActiveHeaderCol)
       .setFontWeight("bold")
@@ -1121,14 +1161,17 @@ function recordPickupToSheetAndDrive(ss, pData) {
       var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
       var orderFolderName = sanitizeFolderName(String(pData.orderFolderName || buildDriveOrderFolderNameInGas(nomorOrder, nomorResi)));
       var orderFolder = getOrCreateSubFolder(dateFolder, orderFolderName);
-      var decodedBytes = Utilities.base64Decode(String(pData.videoBase64));
-      var mimeType = String(pData.mimeType || "video/mp4");
+      var decodedBytes = safeBase64DecodeInGas(String(pData.videoBase64));
+      var mimeType = String(pData.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
       var defaultPickupFileName = sanitizeOrderCodeForFileInGas(nomorOrder || nomorResi, "INSTANT") + "_PICKUP_" + sanitizePicForFileInGas(namaPetugas, "Petugas") + (mimeType.toLowerCase().indexOf("mp4") !== -1 ? ".mp4" : ".webm");
       var fileName = String(pData.fileName || defaultPickupFileName);
-      var blob = Utilities.newBlob(decodedBytes, mimeType, fileName);
-      var driveFile = orderFolder.createFile(blob);
-      fileId = driveFile.getId();
-      fileUrl = driveFile.getUrl();
+      if (decodedBytes && decodedBytes.length > 0) {
+        var blob = Utilities.newBlob(decodedBytes, mimeType, fileName);
+        var driveFile = orderFolder.createFile(blob);
+        ensureDriveFileAccessibleInGas(driveFile, ss);
+        fileId = driveFile.getId();
+        fileUrl = driveFile.getUrl();
+      }
     }
 
     var headers = sheetPickup.getRange(1, 1, 1, Math.max(8, sheetPickup.getLastColumn())).getDisplayValues()[0];
@@ -1213,12 +1256,15 @@ function recordReturToSheetAndDrive(ss, rData) {
     for (var pi = 0; pi < incomingPhotos.length; pi++) {
       var ph = incomingPhotos[pi] || {};
       if (ph.base64 && String(ph.base64).length > 0) {
-        var phBytes = Utilities.base64Decode(String(ph.base64));
-        var phMime = String(ph.mimeType || "image/jpeg");
-        var phName = String(ph.fileName || ("Retur_Foto_" + (pi + 1) + ".jpg"));
-        var phBlob = Utilities.newBlob(phBytes, phMime, phName);
-        var phFile = itemFolder.createFile(phBlob);
-        uploadedPhotoUrls.push(phFile.getUrl());
+        var phBytes = safeBase64DecodeInGas(String(ph.base64));
+        if (phBytes && phBytes.length > 0) {
+          var phMime = String(ph.mimeType || "image/jpeg").split(";")[0].trim() || "image/jpeg";
+          var phName = String(ph.fileName || ("Retur_Foto_" + (pi + 1) + ".jpg"));
+          var phBlob = Utilities.newBlob(phBytes, phMime, phName);
+          var phFile = itemFolder.createFile(phBlob);
+          ensureDriveFileAccessibleInGas(phFile, ss);
+          uploadedPhotoUrls.push(phFile.getUrl());
+        }
       } else if (ph.url && String(ph.url).indexOf("http") === 0) {
         uploadedPhotoUrls.push(String(ph.url));
       }
@@ -1226,12 +1272,15 @@ function recordReturToSheetAndDrive(ss, rData) {
 
     var videoUrl = String(rData.videoUrl || "").trim();
     if (rData.videoBase64 && String(rData.videoBase64).length > 0) {
-      var vidBytes = Utilities.base64Decode(String(rData.videoBase64));
-      var vidMime = String(rData.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
-      var vidName = String(rData.videoFileName || ("Retur_Video_" + sanitizeOrderCodeForFileInGas(nomorOrder || nomorResi, "RETUR") + ".mp4"));
-      var vidBlob = Utilities.newBlob(vidBytes, vidMime, vidName);
-      var vidFile = itemFolder.createFile(vidBlob);
-      videoUrl = vidFile.getUrl();
+      var vidBytes = safeBase64DecodeInGas(String(rData.videoBase64));
+      if (vidBytes && vidBytes.length > 0) {
+        var vidMime = String(rData.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
+        var vidName = String(rData.videoFileName || ("Retur_Video_" + sanitizeOrderCodeForFileInGas(nomorOrder || nomorResi, "RETUR") + ".mp4"));
+        var vidBlob = Utilities.newBlob(vidBytes, vidMime, vidName);
+        var vidFile = itemFolder.createFile(vidBlob);
+        ensureDriveFileAccessibleInGas(vidFile, ss);
+        videoUrl = vidFile.getUrl();
+      }
     }
 
     // Cari apakah Nomor Order / Resi sudah ada di tab Data Retur agar 1 order/resi = 1 baris gabungan
@@ -2261,9 +2310,10 @@ function updateOwnProfilePhotoInDriveAndSheet(ss, actorNameRaw, rawImageDataUrl,
       }
     } catch (e) {}
 
-    var decodedBytes = Utilities.base64Decode(base64Part);
+    var decodedBytes = safeBase64DecodeInGas(base64Part);
     var blob = Utilities.newBlob(decodedBytes, "image/jpeg", fileName);
     var newFile = profileFolder.createFile(blob);
+    ensureDriveFileAccessibleInGas(newFile, ss);
     var newFileId = newFile.getId();
 
     sheetPacker.getRange(targetRowIndex, cols.fotoProfil).setNumberFormat("@").setValue(newFileId);
@@ -2677,20 +2727,85 @@ function extractDriveFolderIdInGas(rawInput) {
   return "";
 }
 
+function safeBase64DecodeInGas(rawInput) {
+  var str = String(rawInput || "").trim();
+  if (!str) return [];
+  var markerIdx = str.toLowerCase().indexOf(";base64,");
+  if (markerIdx !== -1) {
+    str = str.slice(markerIdx + 8);
+  } else if (str.toLowerCase().indexOf("data:") === 0) {
+    var lastComma = str.lastIndexOf(",");
+    if (lastComma !== -1) str = str.slice(lastComma + 1);
+  }
+  str = str.replace(/\\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  var rem = str.length % 4;
+  if (rem === 1) {
+    throw new Error("Format video base64 rusak atau terpotong. Coba rekam ulang.");
+  }
+  if (rem > 0) {
+    str += Array(5 - rem).join("=");
+  }
+  return Utilities.base64Decode(str);
+}
+
+function ensureDriveFileAccessibleInGas(fileOrId, ss) {
+  try {
+    var targetFile = typeof fileOrId === "string" ? DriveApp.getFileById(fileOrId) : fileOrId;
+    if (!targetFile) return;
+    try {
+      targetFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    } catch (e1) {}
+    try {
+      var ownerEmail = ss && ss.getOwner ? String(ss.getOwner().getEmail() || "").trim() : "";
+      var runnerEmail = "";
+      try { runnerEmail = String(Session.getEffectiveUser().getEmail() || "").trim(); } catch (eRun) {}
+      if (ownerEmail && ownerEmail.toLowerCase() !== runnerEmail.toLowerCase()) {
+        try {
+          targetFile.addEditor(ownerEmail);
+        } catch (eAddEd) {
+          try { targetFile.addViewer(ownerEmail); } catch (eAddVw) {}
+        }
+      }
+    } catch (e2) {}
+  } catch (e) {}
+}
+
 function getOrCreateRootFolder(optRootFolderName, optRootFolderId) {
   var dynamicId = extractDriveFolderIdInGas(optRootFolderId || "");
   if (!dynamicId && optRootFolderName && (String(optRootFolderName).indexOf("/folders/") !== -1 || String(optRootFolderName).indexOf("id=") !== -1)) {
     dynamicId = extractDriveFolderIdInGas(optRootFolderName);
   }
-  if (dynamicId) {
+  var configuredId = dynamicId || extractDriveFolderIdInGas(ROOT_DRIVE_FOLDER_ID || "") || String(ROOT_DRIVE_FOLDER_ID || "").trim();
+  if (configuredId) {
     try {
-      return DriveApp.getFolderById(dynamicId);
-    } catch (e) {}
-  }
-  if (ROOT_DRIVE_FOLDER_ID && ROOT_DRIVE_FOLDER_ID.trim() !== "") {
-    try {
-      return DriveApp.getFolderById(extractDriveFolderIdInGas(ROOT_DRIVE_FOLDER_ID) || ROOT_DRIVE_FOLDER_ID.trim());
-    } catch (e) {}
+      var targetFolder = DriveApp.getFolderById(configuredId);
+      // Pastikan folder bukan hanya Viewer-only agar tidak diam-diam gagal / tersimpan ke akun lain
+      var runnerEmail = "";
+      try { runnerEmail = String(Session.getEffectiveUser().getEmail() || "").trim(); } catch (eRun) {}
+      if (runnerEmail) {
+        var perm = null;
+        try { perm = targetFolder.getAccess(runnerEmail); } catch (ePerm) {}
+        if (perm && perm !== DriveApp.Permission.OWNER && perm !== DriveApp.Permission.EDIT) {
+          throw new Error(
+            "Akun Apps Script (" + runnerEmail + ") belum punya izin Editor pada folder Drive " + configuredId + ". " +
+            "Buka folder Drive di livougallery@gmail.com lalu ubah aksesnya menjadi Editor atau deploy ulang Apps Script langsung dari akun livougallery@gmail.com."
+          );
+        }
+      }
+      return targetFolder;
+    } catch (e) {
+      if (e && String(e.message || "").indexOf("izin Editor") !== -1) {
+        throw e;
+      }
+      // Jika folder ID tujuan sudah diatur secara eksplisit namun tidak bisa diakses oleh akun script
+      var activeEmail = "";
+      try { activeEmail = String(Session.getEffectiveUser().getEmail() || "").trim(); } catch (eRun2) {}
+      throw new Error(
+        "Folder Google Drive tujuan (" + configuredId + ") tidak dapat diakses oleh akun Apps Script" +
+        (activeEmail ? " (" + activeEmail + ")" : "") +
+        ". Pastikan Apps Script di-deploy dari akun livougallery@gmail.com atau beri izin Editor ke akun tersebut."
+      );
+    }
   }
   const cleanCustom = sanitizeFolderName(optRootFolderName || "");
   const targetName = (optRootFolderName && String(optRootFolderName).trim() !== "" && cleanCustom)

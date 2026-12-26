@@ -482,3 +482,108 @@ export async function verifyPackedItemsWithGemini(params: {
     throw wrapped;
   }
 }
+
+export interface CourierHandoffCheckResult {
+  handoffDetected: boolean;
+  confidence: 'high' | 'medium' | 'low';
+  reason: string;
+}
+
+/**
+ * Mendeteksi secara visual apakah paket Instant sudah diserahkan / diterima oleh kurir
+ * (ojek online / GoSend / Grab / Shopee Instant / Lalamove) agar video bukti pickup
+ * dapat berhenti dan tersimpan otomatis.
+ */
+export async function detectCourierHandoffWithGemini(
+  mimeType: string,
+  base64Data: string
+): Promise<CourierHandoffCheckResult> {
+  const ai = getGeminiClient();
+
+  try {
+    const interaction = await generateWithRetry(() =>
+      ai.interactions.create({
+        model: GEMINI_VISION_MODEL,
+        system_instruction:
+          'Anda adalah sistem pemantau serah-terima paket gudang ke kurir Instant/Sameday di Indonesia (GoSend, GrabExpress, SPX Instant, Lalamove). ' +
+          'Tugas Anda menentukan apakah pada frame kamera ini paket SUDAH diserahkan atau sedang diterima oleh kurir. ' +
+          'Jangan beri false positive saat petugas masih berjalan di dalam gudang, masih memegang paket sendiri, atau hanya memfilmkan label/lantai/pintu kosong. ' +
+          'Jawab HANYA dalam JSON sesuai skema.',
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType,
+            data: base64Data,
+          },
+          {
+            type: 'text',
+            text:
+              'Perhatikan gambar kamera dari petugas gudang yang sedang merekam penyerahan paket Instant ke kurir. ' +
+              'Set handoffDetected=true (dengan confidence="high" atau "medium") HANYA jika terlihat jelas tanda serah terima ke kurir, misalnya: ' +
+              '1) Tangan kurir / orang penerima di luar sedang menerima atau memegang paket, ATAU ' +
+              '2) Kurir berjaket/berhelm (Gojek, Grab, Shopee, Lalamove, atau pengendara motor) sedang menerima/memasukkan paket ke tas/motor, ATAU ' +
+              '3) Paket sudah berada di tangan kurir / diletakkan di atas motor/tas kurir. ' +
+              'Jika belum bertemu kurir, hanya melihat jalan/meja/paket di tangan petugas sendiri, atau gambar terlalu buram, set handoffDetected=false dan confidence="low".',
+          },
+        ],
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              handoffDetected: {
+                type: 'boolean',
+                description:
+                  'True hanya jika paket jelas sedang diserahkan ke atau sudah diterima oleh kurir.',
+              },
+              confidence: {
+                type: 'string',
+                enum: ['high', 'medium', 'low'],
+                description: 'Tingkat keyakinan deteksi serah terima kurir.',
+              },
+              reason: {
+                type: 'string',
+                description:
+                  'Penjelasan sangat singkat (maks 1 kalimat) dalam Bahasa Indonesia.',
+              },
+            },
+            required: ['handoffDetected', 'confidence', 'reason'],
+          },
+        },
+        store: false,
+      })
+    );
+
+    const parsed = parseJsonResponseText<{
+      handoffDetected?: boolean;
+      confidence?: string;
+      reason?: string;
+    }>(interaction.output_text);
+
+    const conf: 'high' | 'medium' | 'low' =
+      parsed.confidence === 'high'
+        ? 'high'
+        : parsed.confidence === 'medium'
+        ? 'medium'
+        : 'low';
+
+    return {
+      handoffDetected: Boolean(parsed.handoffDetected) && conf !== 'low',
+      confidence: conf,
+      reason:
+        String(parsed.reason || '').trim() ||
+        (parsed.handoffDetected
+          ? 'Penyerahan paket ke kurir terdeteksi.'
+          : 'Menunggu penyerahan paket ke kurir.'),
+    };
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    const wrapped = new Error(mapped.message);
+    (wrapped as { statusCode?: number }).statusCode = mapped.statusCode;
+    throw wrapped;
+  }
+}

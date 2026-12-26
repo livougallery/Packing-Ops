@@ -106,9 +106,11 @@ import {
   type PackingItemSpec,
 } from './src/utils/packingVerification.ts';
 import {
+  detectCourierHandoffWithGemini,
   readShippingLabelWithGemini,
   verifyPackedItemsWithGemini,
 } from './src/server/geminiPackingVerifier.ts';
+import { sanitizeBase64Payload } from './src/utils/storage.ts';
 import {
   buildPancakeApiUrl,
   mapPancakeOrderToPackBuktiRow,
@@ -595,6 +597,66 @@ const serverReturRecords: ReturRecord[] = [];
 const PICKUP_VIDEO_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_pickup_videos');
 const RETUR_MEDIA_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_retur_media');
 const PERSISTENT_DB_PATH = path.join(os.tmpdir(), 'packbukti_realtime_db_v1.json');
+const PERSISTENT_VAULT_KEY_PATH = path.join(os.tmpdir(), '.packbukti_vault_v1.key');
+
+function getVaultEncryptionKey(): Buffer {
+  const envSecret = String(process.env.SESSION_SECRET || '').trim();
+  if (envSecret && envSecret.length >= 16) {
+    return crypto.createHash('sha256').update(`packbukti-vault:${envSecret}`).digest();
+  }
+  try {
+    if (fs.existsSync(PERSISTENT_VAULT_KEY_PATH)) {
+      const hex = fs.readFileSync(PERSISTENT_VAULT_KEY_PATH, 'utf-8').trim();
+      if (/^[a-f0-9]{64}$/i.test(hex)) {
+        return Buffer.from(hex, 'hex');
+      }
+    }
+    const generated = crypto.randomBytes(32);
+    fs.writeFileSync(PERSISTENT_VAULT_KEY_PATH, generated.toString('hex'), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+    return generated;
+  } catch {
+    return crypto
+      .createHash('sha256')
+      .update(typeof SERVER_SESSION_SECRET === 'string' ? SERVER_SESSION_SECRET : SERVER_SESSION_SECRET)
+      .digest();
+  }
+}
+
+function encryptSecretAtRest(plainText: string): string {
+  const clean = String(plainText || '').trim();
+  if (!clean) return '';
+  try {
+    const key = getVaultEncryptionKey();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const enc = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `v1:${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`;
+  } catch {
+    return '';
+  }
+}
+
+function decryptSecretAtRest(payload: string): string {
+  const raw = String(payload || '').trim();
+  if (!raw || !raw.startsWith('v1:')) return '';
+  try {
+    const parts = raw.split(':');
+    if (parts.length !== 4) return '';
+    const iv = Buffer.from(parts[1], 'base64');
+    const tag = Buffer.from(parts[2], 'base64');
+    const enc = Buffer.from(parts[3], 'base64');
+    const key = getVaultEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8').trim();
+  } catch {
+    return '';
+  }
+}
 
 // Akun yang sudah ada sebelumnya dianggap sudah menyelesaikan panduan awal
 const PRE_EXISTING_ONBOARDED_ACCOUNTS = [
@@ -1556,6 +1618,38 @@ function loadPersistedDb(): void {
         serverDriveFolderConfig.source = 'saved';
       }
     }
+    if (parsed.pancake && typeof parsed.pancake === 'object') {
+      const pk = parsed.pancake;
+      const envKey = String(process.env.PANCAKE_API_KEY || '').trim();
+      const envShop = String(process.env.PANCAKE_SHOP_ID || '').trim();
+      const savedShopId = String(pk.shopId || '').trim();
+      const decryptedKey =
+        typeof pk.encryptedApiKey === 'string'
+          ? decryptSecretAtRest(pk.encryptedApiKey)
+          : '';
+      if (!envShop && savedShopId) {
+        serverPancakeConfig.shopId = savedShopId;
+        serverPancakeConfig.shopName =
+          String(pk.shopName || '').trim() || `Shop ${savedShopId}`;
+      }
+      if (!envKey && decryptedKey) {
+        activePancakeApiKey = decryptedKey;
+      }
+      if (typeof pk.autoLookupOnScan === 'boolean') {
+        serverPancakeConfig.autoLookupOnScan = pk.autoLookupOnScan;
+      }
+      if (typeof pk.lastSyncedAt === 'string') {
+        serverPancakeConfig.lastSyncedAt = pk.lastSyncedAt;
+      }
+      if (typeof pk.syncedOrdersCount === 'number' && Number.isFinite(pk.syncedOrdersCount)) {
+        serverPancakeConfig.syncedOrdersCount = pk.syncedOrdersCount;
+      }
+      const effectiveKey = activePancakeApiKey || envKey;
+      const effectiveShop = serverPancakeConfig.shopId || envShop;
+      if (pk.connected && effectiveShop && effectiveKey) {
+        serverPancakeConfig.connected = true;
+      }
+    }
     if (Array.isArray(parsed.sessions)) {
       const now = Date.now();
       for (const s of parsed.sessions) {
@@ -1600,9 +1694,23 @@ function persistDbToDisk(): void {
         driveRootFolderName: serverDriveFolderConfig.driveRootFolderName,
         driveRootFolderId: serverDriveFolderConfig.driveRootFolderId,
       },
+      pancake: {
+        connected: serverPancakeConfig.connected,
+        shopId: serverPancakeConfig.shopId,
+        shopName: serverPancakeConfig.shopName,
+        autoLookupOnScan: serverPancakeConfig.autoLookupOnScan,
+        lastSyncedAt: serverPancakeConfig.lastSyncedAt,
+        syncedOrdersCount: serverPancakeConfig.syncedOrdersCount,
+        encryptedApiKey: activePancakeApiKey
+          ? encryptSecretAtRest(activePancakeApiKey)
+          : '',
+      },
       sessions: activeSessions,
     };
-    fs.writeFileSync(PERSISTENT_DB_PATH, JSON.stringify(payload), 'utf-8');
+    fs.writeFileSync(PERSISTENT_DB_PATH, JSON.stringify(payload), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
   } catch {
     // ignore disk errors
   }
@@ -3723,6 +3831,41 @@ async function startServer() {
     }
   });
 
+  app.post('/api/pickup-verify/check-handoff', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const imgCheck = parseAndValidateImageDataUrl(req.body?.imageDataUrl);
+    if (!imgCheck.valid) {
+      return res.status(400).json({
+        status: 'error',
+        message: imgCheck.error,
+      });
+    }
+
+    try {
+      const result = await detectCourierHandoffWithGemini(
+        imgCheck.mimeType,
+        imgCheck.base64Data
+      );
+      return res.json({
+        status: 'ok',
+        ...result,
+      });
+    } catch (err) {
+      const status = (err as { statusCode?: number })?.statusCode || 502;
+      return res.status(status).json({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal mendeteksi penyerahan paket ke kurir.',
+      });
+    }
+  });
+
   /**
    * Endpoint membaca Data Packing (wajib membawa token sesi aktif; Packer hanya menerima baris miliknya sendiri)
    */
@@ -4133,10 +4276,11 @@ async function startServer() {
       serverPancakeConfig.autoLookupOnScan = req.body?.autoLookupOnScan !== false;
       serverPancakeConfig.lastError = null;
       activePancakeApiKey = keyCheck.apiKey;
+      persistDbToDisk();
 
       return res.json({
         status: 'ok',
-        message: 'POS Pancake berhasil terhubung!',
+        message: 'POS Pancake berhasil terhubung & tersimpan permanen!',
         pancake: getPublicPancakeConfig(),
       });
     } catch (err) {
@@ -4159,6 +4303,7 @@ async function startServer() {
     serverPancakeConfig.shopName = '';
     serverPancakeConfig.lastError = null;
     activePancakeApiKey = '';
+    persistDbToDisk();
     return res.json({
       status: 'ok',
       pancake: getPublicPancakeConfig(),
@@ -4222,6 +4367,7 @@ async function startServer() {
         serverPancakeConfig.syncedOrdersCount = importedCount;
         serverPancakeConfig.lastSyncedAt = formatWibDateTimeShort(new Date());
         serverPancakeConfig.lastError = null;
+        persistDbToDisk();
         broadcastRealtimeSync('pancake_synced');
       });
 
@@ -4900,7 +5046,8 @@ async function startServer() {
           await fs.promises.writeFile(savedVideoPath, merged);
         }
       } else if (typeof videoBase64 === 'string' && videoBase64.length > 0) {
-        const videoBuf = Buffer.from(videoBase64, 'base64');
+        const cleanBase64 = sanitizeBase64Payload(videoBase64);
+        const videoBuf = cleanBase64 ? Buffer.from(cleanBase64, 'base64') : Buffer.alloc(0);
         if (videoBuf.length > 0) {
           fs.mkdirSync(PICKUP_VIDEO_TMP_ROOT, { recursive: true });
           savedVideoPath = path.join(PICKUP_VIDEO_TMP_ROOT, `${recordId}.${ext}`);
@@ -5322,7 +5469,8 @@ async function startServer() {
           resolvedVideoUrl = `/api/returs/media/${diskVideoName}`;
         }
       } else if (hasInlineVideo) {
-        const vidBuf = Buffer.from(String(videoBase64), 'base64');
+        const cleanReturBase64 = sanitizeBase64Payload(String(videoBase64));
+        const vidBuf = cleanReturBase64 ? Buffer.from(cleanReturBase64, 'base64') : Buffer.alloc(0);
         if (vidBuf.length > 0) {
           const diskVideoName = `${recordId}_vid.${videoExt}`;
           savedVideoPath = path.join(RETUR_MEDIA_TMP_ROOT, diskVideoName);
@@ -6091,9 +6239,16 @@ async function startServer() {
         });
       }
 
+      const cleanChunkBase64 = sanitizeBase64Payload(chunkBase64);
+      if (!cleanChunkBase64) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Format base64 bagian video tidak valid.',
+        });
+      }
       const chunkDir = getSafeChunkDir(uploadId);
       fs.mkdirSync(chunkDir, { recursive: true });
-      const buffer = Buffer.from(chunkBase64, 'base64');
+      const buffer = Buffer.from(cleanChunkBase64, 'base64');
       const chunkPath = path.join(chunkDir, `chunk_${idx}.bin`);
       await fs.promises.writeFile(chunkPath, buffer);
 
@@ -6156,8 +6311,13 @@ async function startServer() {
           err instanceof Error ? err.message : 'Gagal memeriksa bagian video bertahap.';
         return res.status(400).json({ status: 'error', message });
       }
-    } else if (typeof videoBase64 === 'string' && videoBase64.length > 0) {
-      totalUploadedBytes = Buffer.byteLength(videoBase64, 'base64');
+    }
+    const cleanInlineVideoBase64 =
+      typeof videoBase64 === 'string' && videoBase64.length > 0
+        ? sanitizeBase64Payload(videoBase64)
+        : '';
+    if (!hasChunkedUpload && cleanInlineVideoBase64.length > 0) {
+      totalUploadedBytes = Buffer.byteLength(cleanInlineVideoBase64, 'base64');
     }
 
     const effectiveGasUrl = getServerGasScriptUrl(scriptUrl);
@@ -6552,7 +6712,7 @@ async function startServer() {
         body: JSON.stringify({
           action: 'uploadRecording',
           metadata: normalizedMeta,
-          videoBase64,
+          videoBase64: cleanInlineVideoBase64,
           mimeType: targetMimeType,
         }),
       });

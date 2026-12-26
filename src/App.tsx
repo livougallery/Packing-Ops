@@ -90,6 +90,7 @@ import {
   buildScanStartedPayload,
   parseUploadHttpResponse,
   recoverStuckRecordings,
+  sanitizeVideoMimeType,
   selectRetryableRecordings,
   upsertOrderRowRealtime,
 } from './utils/gasSync';
@@ -555,9 +556,43 @@ export function App() {
           syncIncomingDevicesList(data.devices);
         }
         if (Array.isArray(data.orders)) {
+          const currentRecs = loadRecordings();
+          let reconciledAny = false;
+          const syncedOrders = data.orders as OrderRow[];
+          const reconciledRecs = currentRecs.map((rec) => {
+            if (rec.uploadStatus === 'uploaded') return rec;
+            const recOrder = String(rec.nomorOrder || '').trim().toLowerCase();
+            const recResi = String(rec.nomorResi || '').trim().toLowerCase();
+            if (!recOrder && !recResi) return rec;
+            const matchedOrder = syncedOrders.find((row) => {
+              const rowVideo = String(row.linkVideo || '').trim();
+              if (!/^https?:\/\//i.test(rowVideo)) return false;
+              const rOrd = String(row.nomorOrder || '').trim().toLowerCase();
+              const rResi = String(row.nomorResi || '').trim().toLowerCase();
+              return (
+                (recOrder && rOrd && rOrd === recOrder) ||
+                (recResi && rResi && rResi === recResi)
+              );
+            });
+            if (matchedOrder) {
+              reconciledAny = true;
+              return {
+                ...rec,
+                uploadStatus: 'uploaded' as const,
+                driveFileUrl: String(matchedOrder.linkVideo || '').trim(),
+                errorMessage: undefined,
+              };
+            }
+            return rec;
+          });
+          if (reconciledAny) {
+            saveRecordings(reconciledRecs);
+            setRecordings(reconciledRecs);
+          }
+
           const enriched = enrichOrderRowsWithRecordings(
             data.orders,
-            loadRecordings()
+            reconciledAny ? reconciledRecs : currentRecs
           );
           setOrderRows(enriched);
           saveOrderRows(enriched);
@@ -734,7 +769,10 @@ export function App() {
                   ),
                 driveRootFolderName: settings.driveRootFolderName,
                 driveRootFolderId: settings.driveRootFolderId || '',
-                mimeType: item.mimeType || 'video/webm',
+                mimeType: sanitizeVideoMimeType(
+                  item.mimeType || 'video/webm',
+                  item.pickupRecord.fileName || ''
+                ),
                 videoBase64,
                 startedAtIso: new Date(item.queuedAtMs).toISOString(),
               }),
@@ -1298,7 +1336,7 @@ export function App() {
         let response: Response;
 
         if (blob && blob.size > 3 * 1024 * 1024) {
-          mimeType = blob.type || mimeType;
+          mimeType = sanitizeVideoMimeType(blob.type || mimeType, latestBeforeFetch.fileName);
           const chunkSize = DEFAULT_UPLOAD_CHUNK_BYTES;
           const totalChunks = computeUploadChunksCount(blob.size, chunkSize);
           const uploadId = `up_${rec.id
@@ -1351,7 +1389,7 @@ export function App() {
           });
         } else {
           if (blob) {
-            mimeType = blob.type || mimeType;
+            mimeType = sanitizeVideoMimeType(blob.type || mimeType, latestBeforeFetch.fileName);
             base64Video = await blobToBase64(blob);
           }
 
@@ -2273,8 +2311,9 @@ export function App() {
       const recordId = `pkp_${Date.now()}_${Math.random()
         .toString(36)
         .slice(2, 6)}`;
-      const mimeType =
-        params.videoBlob?.type || params.mimeType || 'video/webm';
+      const mimeType = sanitizeVideoMimeType(
+        params.videoBlob?.type || params.mimeType || 'video/webm'
+      );
       const wibStarted = getWibDateTimeParts(params.startedAtDate);
       const dateFolder = wibStarted.dateFolderDDMMYYYY;
       const orderFolderName = buildDriveOrderFolderName(
@@ -2518,7 +2557,10 @@ export function App() {
                   totalChunks,
                   chunkBase64,
                   fileName: payload.videoFileName || 'retur.mp4',
-                  mimeType: payload.videoMimeType || 'video/webm',
+                  mimeType: sanitizeVideoMimeType(
+                    payload.videoMimeType || 'video/webm',
+                    payload.videoFileName || 'retur.mp4'
+                  ),
                 }),
               });
               if (!chunkResp.ok) {
@@ -2562,7 +2604,10 @@ export function App() {
             totalChunks: uploadId ? totalChunks : undefined,
             videoFileName: payload.videoFileName,
             videoDurationSeconds: payload.videoDurationSeconds,
-            mimeType: payload.videoMimeType,
+            mimeType: sanitizeVideoMimeType(
+              payload.videoMimeType || 'video/webm',
+              payload.videoFileName || 'retur.mp4'
+            ),
           });
 
           const sendReturPost = async (authToken: string) => {
@@ -2960,6 +3005,7 @@ export function App() {
             <PickupView
               activePackerName={activePackerName}
               activePackerRole={activePackerRole}
+              sessionToken={sessionToken}
               settings={settings}
               pickupRecords={pickupRecords}
               onPickupScan={handlePickupScan}

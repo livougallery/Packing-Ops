@@ -42,6 +42,9 @@ import {
   createSafeMediaRecorder,
   startKeepAwake,
   stopKeepAwake,
+  applyContinuousAutofocus,
+  getTargetCameraDimensions,
+  getTargetVideoBitrate,
 } from '../utils/hardware';
 import { getVideoBlobFromIdb } from '../utils/storage';
 import { SourceBadge } from './SourceBadge';
@@ -64,6 +67,7 @@ export interface InstantPickupCompletionPayload {
 interface PickupViewProps {
   activePackerName: string;
   activePackerRole: PackerRole;
+  sessionToken?: string | null;
   settings: AppSettings;
   pickupRecords: PickupRecord[];
   onPickupScan: (rawResi: string) => Promise<PickupScanEvaluation>;
@@ -90,6 +94,7 @@ const PICKUP_SUCCESS_DURATION_MS = 2200;
 const PICKUP_REMINDER_DURATION_MS = 4500;
 
 export const PickupView: React.FC<PickupViewProps> = ({
+  sessionToken = null,
   settings,
   pickupRecords,
   onPickupScan,
@@ -104,6 +109,13 @@ export const PickupView: React.FC<PickupViewProps> = ({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraErrorGuidance, setCameraErrorGuidance] =
     useState<CameraErrorGuidance | null>(null);
+  const [courierHandoffDetectedBanner, setCourierHandoffDetectedBanner] =
+    useState<string | null>(null);
+  const handoffCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const isCheckingHandoffRef = useRef(false);
+  const handoffStopTriggeredRef = useRef(false);
+  const handoffAiUnavailableRef = useRef(false);
+  const handoffRateLimitUntilMsRef = useRef(0);
   const [cameraRetryCounter, setCameraRetryCounter] = useState(0);
   const [scannerEngine, setScannerEngine] = useState<
     'init' | 'native' | 'worker-wasm' | 'worker-js'
@@ -262,78 +274,13 @@ export const PickupView: React.FC<PickupViewProps> = ({
   }, []);
 
   /**
-   * Pastikan video pickup Instant direkam pada kualitas 720p landscape (1280x720)
-   * baik pada HP yang kamera utamanya berorientasi landscape maupun portrait.
+   * Rekam langsung dari native camera MediaStream (HQ 1080p/720p) tanpa
+   * canvas crop/downscale agar teks label & penyerahan kurir tajam.
    */
   const prepareLandscapeRecordingStream = useCallback(
     (sourceStream: MediaStream): MediaStream => {
       stopRotatedCanvasPipeline();
-
-      const targetWidth = 1280;
-      const targetHeight = 720;
-
-      const videoTrack = sourceStream.getVideoTracks()[0];
-      const trackSettings = videoTrack?.getSettings
-        ? videoTrack.getSettings()
-        : {};
-      const rawW = Number(trackSettings.width || 0);
-      const rawH = Number(trackSettings.height || 0);
-
-      if (rawW > rawH && rawW >= 640) {
-        return sourceStream;
-      }
-
-      const videoEl = videoPreviewRef.current;
-      const canvas =
-        rotationCanvasRef.current || document.createElement('canvas');
-      rotationCanvasRef.current = canvas;
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
-
-      const ctx = canvas.getContext('2d');
-      if (!ctx || typeof canvas.captureStream !== 'function') {
-        return sourceStream;
-      }
-
-      const drawSingleFrame = () => {
-        const v = videoEl;
-        if (v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
-          const vw = v.videoWidth;
-          const vh = v.videoHeight;
-
-          ctx.fillStyle = '#020617';
-          ctx.fillRect(0, 0, targetWidth, targetHeight);
-
-          const scale = Math.max(targetWidth / vw, targetHeight / vh);
-          const drawW = vw * scale;
-          const drawH = vh * scale;
-          const offsetX = (targetWidth - drawW) / 2;
-          const offsetY = (targetHeight - drawH) / 2;
-          ctx.drawImage(v, offsetX, offsetY, drawW, drawH);
-        } else {
-          ctx.fillStyle = '#0f172a';
-          ctx.fillRect(0, 0, targetWidth, targetHeight);
-        }
-      };
-
-      try {
-        drawSingleFrame();
-        const captureFps = 20;
-        const canvasStream = canvas.captureStream(captureFps);
-        sourceStream.getAudioTracks().forEach((audioTrack) => {
-          canvasStream.addTrack(audioTrack);
-        });
-        rotatedCanvasStreamRef.current = canvasStream;
-        rotationTimerRef.current = window.setInterval(() => {
-          if (!isRecordingRef.current) return;
-          drawSingleFrame();
-        }, Math.round(1000 / captureFps));
-
-        return canvasStream;
-      } catch {
-        stopRotatedCanvasPipeline();
-        return sourceStream;
-      }
+      return sourceStream;
     },
     [stopRotatedCanvasPipeline]
   );
@@ -401,10 +348,11 @@ export const PickupView: React.FC<PickupViewProps> = ({
    * simpan video & data pickup ke daftar pickup berhasil, dan kembalikan scanner ke kondisi siap scan.
    */
   const finishInstantRecordingAndSave = useCallback(
-    async (reason: 'manual_stop' | 'timeout') => {
+    async (reason: 'manual_stop' | 'timeout' | 'courier_handoff') => {
       if (!isRecordingRef.current || isFinishingRecordingRef.current) return;
       isFinishingRecordingRef.current = true;
       setIsSavingInstant(true);
+      setCourierHandoffDetectedBanner(null);
 
       const currentPkg = activeInstantPackageRef.current;
       const finalDuration = Math.max(1, elapsedSecondsRef.current);
@@ -486,7 +434,9 @@ export const PickupView: React.FC<PickupViewProps> = ({
             key: Date.now(),
             outcome: 'success',
             message:
-              reason === 'timeout'
+              reason === 'courier_handoff'
+                ? 'Paket diterima kurir · Video tersimpan'
+                : reason === 'timeout'
                 ? 'Batas 10 menit tercapai · Berhasil'
                 : 'Berhasil',
             scannedCode:
@@ -519,6 +469,119 @@ export const PickupView: React.FC<PickupViewProps> = ({
     ]
   );
 
+  // Deteksi otomatis serah terima paket Instant ke kurir agar video berhenti & tersimpan otomatis
+  useEffect(() => {
+    if (!isRecording || !sessionToken) return;
+    handoffStopTriggeredRef.current = false;
+    handoffAiUnavailableRef.current = false;
+    handoffRateLimitUntilMsRef.current = 0;
+    setCourierHandoffDetectedBanner(null);
+
+    const captureFrameForHandoff = (): string | null => {
+      const video = videoPreviewRef.current;
+      if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+        return null;
+      }
+      try {
+        const maxDim = 960;
+        let width = video.videoWidth;
+        let height = video.videoHeight;
+        if (width > maxDim || height > maxDim) {
+          const ratio = Math.min(maxDim / width, maxDim / height);
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+        const canvas = handoffCanvasRef.current || document.createElement('canvas');
+        handoffCanvasRef.current = canvas;
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(video, 0, 0, width, height);
+        return canvas.toDataURL('image/jpeg', 0.8);
+      } catch {
+        return null;
+      }
+    };
+
+    let autoStopTimer: number | null = null;
+    const pollCourierHandoff = async () => {
+      if (
+        !isRecordingRef.current ||
+        isFinishingRecordingRef.current ||
+        handoffStopTriggeredRef.current ||
+        handoffAiUnavailableRef.current ||
+        isCheckingHandoffRef.current ||
+        elapsedSecondsRef.current < 4 ||
+        Date.now() < handoffRateLimitUntilMsRef.current
+      ) {
+        return;
+      }
+      const frame = captureFrameForHandoff();
+      if (!frame) return;
+
+      isCheckingHandoffRef.current = true;
+      try {
+        const res = await fetch('/api/pickup-verify/check-handoff', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+            'x-packbukti-token': sessionToken,
+          },
+          body: JSON.stringify({ imageDataUrl: frame }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          if (res.status === 429) {
+            handoffRateLimitUntilMsRef.current = Date.now() + 10_000;
+          } else if (res.status === 503 || res.status === 403) {
+            handoffAiUnavailableRef.current = true;
+          }
+          return;
+        }
+        if (
+          data?.handoffDetected &&
+          isRecordingRef.current &&
+          !handoffStopTriggeredRef.current
+        ) {
+          handoffStopTriggeredRef.current = true;
+          setCourierHandoffDetectedBanner(
+            'Paket diterima kurir · Menyimpan video otomatis...'
+          );
+          playSoundFeedback('pickup_ok', isSoundActive);
+          triggerFlash('green');
+          autoStopTimer = window.setTimeout(() => {
+            if (isRecordingRef.current) {
+              void finishInstantRecordingAndSave('courier_handoff');
+            }
+          }, 1200);
+        }
+      } catch {
+        // Abaikan error jaringan sesekali, lanjutkan rekam normal
+      } finally {
+        isCheckingHandoffRef.current = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void pollCourierHandoff();
+    }, 2600);
+
+    return () => {
+      window.clearInterval(intervalId);
+      if (autoStopTimer !== null) {
+        window.clearTimeout(autoStopTimer);
+      }
+    };
+  }, [
+    isRecording,
+    sessionToken,
+    isSoundActive,
+    triggerFlash,
+    finishInstantRecordingAndSave,
+  ]);
+
   const startMediaRecorderWithStream = useCallback(
     (stream: MediaStream) => {
       if (mediaRecorderRef.current || typeof MediaRecorder === 'undefined') {
@@ -527,7 +590,10 @@ export const PickupView: React.FC<PickupViewProps> = ({
       try {
         const recordingStream = prepareLandscapeRecordingStream(stream);
         const onIos = isIOSDevice();
-        const targetBitrate = onIos ? 1_800_000 : 2_500_000;
+        const targetBitrate = getTargetVideoBitrate(
+          settings.videoResolution,
+          onIos
+        );
 
         const { recorder, mimeType: chosenMime } = createSafeMediaRecorder(
           recordingStream,
@@ -549,7 +615,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
         // Tetap jalankan timer jika codec kamera tidak tersedia
       }
     },
-    [prepareLandscapeRecordingStream]
+    [prepareLandscapeRecordingStream, settings.videoResolution]
   );
 
   const startMediaRecorderWithStreamRef = useRef(startMediaRecorderWithStream);
@@ -764,9 +830,8 @@ export const PickupView: React.FC<PickupViewProps> = ({
     let scanIntervalTimer: number | null = null;
     let frameRequestCounter = 0;
 
-    const onIos = isIOSDevice();
-    const targetWidth = 1280;
-    const targetHeight = 720;
+    const { width: targetWidth, height: targetHeight } =
+      getTargetCameraDimensions(settings.videoResolution);
 
     const handleVisibilityOrTrackRecovery = () => {
       if (!isMounted || document.visibilityState !== 'visible') return;
@@ -805,9 +870,9 @@ export const PickupView: React.FC<PickupViewProps> = ({
 
         const videoConstraints: MediaTrackConstraints = {
           facingMode: { ideal: 'environment' },
-          width: { ideal: targetWidth },
-          height: { ideal: targetHeight },
-          frameRate: onIos ? { ideal: 24, max: 30 } : { ideal: 30 },
+          width: { ideal: targetWidth, min: Math.min(1280, targetWidth) },
+          height: { ideal: targetHeight, min: Math.min(720, targetHeight) },
+          frameRate: { ideal: 30, max: 30 },
         };
 
         let stream: MediaStream;
@@ -817,10 +882,21 @@ export const PickupView: React.FC<PickupViewProps> = ({
             audio: true,
           });
         } catch {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: videoConstraints,
-            audio: false,
-          });
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: { ideal: 'environment' },
+                width: { ideal: targetWidth },
+                height: { ideal: targetHeight },
+              },
+              audio: false,
+            });
+          } catch {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: 'environment' } },
+              audio: false,
+            });
+          }
         }
 
         if (!isMounted) {
@@ -828,6 +904,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
           return;
         }
 
+        void applyContinuousAutofocus(stream);
         mediaStreamRef.current = stream;
         if (videoPreviewRef.current) {
           const videoEl = videoPreviewRef.current;
@@ -1483,10 +1560,10 @@ export const PickupView: React.FC<PickupViewProps> = ({
               data-testid="pickup-active-scan-panel"
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
-              {/* Scrim Atas: Status Scan + Tombol Tutup */}
-              <div className="w-full bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pt-4 pb-8 pointer-events-auto">
+              {/* Scrim Atas: Status Scan + Tombol Tutup (aman di bawah Dynamic Island iPhone) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 pointer-events-auto">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-3">
-                  <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-1.5 rounded-full text-xs font-semibold text-white">
+                  <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white">
                     <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />
                     <span>
                       {cameraReady
@@ -1500,7 +1577,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
                     data-testid="pickup-close-fullscreen-scanner-btn"
                     aria-label="Tutup kamera"
                     onClick={handleCloseFullscreenScan}
-                    className="h-9 px-3.5 rounded-xl bg-neutral-950/80 hover:bg-neutral-900 backdrop-blur-md border border-white/20 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    className="h-11 px-4 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 active:bg-neutral-800 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
                   >
                     <X className="w-4 h-4" />
                     <span>Tutup</span>
@@ -1527,7 +1604,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               </div>
 
               {/* Scrim Bawah: Keterangan Jalur Reguler/Instant + Fallback Input Manual */}
-              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-7 pointer-events-auto">
+              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] pointer-events-auto">
                 <div className="max-w-md mx-auto w-full flex flex-col items-center gap-3">
                   <p className="text-xs text-neutral-200 text-center font-medium">
                     Resi reguler langsung tercatat, paket instant otomatis direkam
@@ -1606,8 +1683,8 @@ export const PickupView: React.FC<PickupViewProps> = ({
               data-testid="pickup-recording-panel"
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
-              {/* Scrim Atas: REC + Timer & Label Perangkat + Pengingat 2 Menit */}
-              <div className="w-full bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pt-4 pb-8 space-y-2.5">
+              {/* Scrim Atas: REC + Timer & Label Perangkat + Status Auto-Stop Kurir (aman di bawah Dynamic Island iPhone) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div
                     data-testid="pickup-rec-timer-badge"
@@ -1631,6 +1708,25 @@ export const PickupView: React.FC<PickupViewProps> = ({
                   </span>
                 </div>
 
+                {courierHandoffDetectedBanner ? (
+                  <div
+                    data-testid="pickup-courier-handoff-banner"
+                    role="status"
+                    aria-live="assertive"
+                    className="max-w-md mx-auto w-full rounded-xl bg-emerald-700/95 backdrop-blur-md border border-emerald-300 text-white px-3.5 py-2 shadow-xl flex items-center gap-2 text-xs font-bold"
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{courierHandoffDetectedBanner}</span>
+                  </div>
+                ) : (
+                  <div
+                    data-testid="pickup-instant-autostop-hint"
+                    className="max-w-md mx-auto w-fit rounded-full bg-neutral-950/75 backdrop-blur-md border border-white/15 text-neutral-100 px-3 py-1 text-[11px] font-medium shadow"
+                  >
+                    Rekam sampai kurir · Berhenti otomatis saat diterima kurir
+                  </div>
+                )}
+
                 {reminderBanner && (
                   <div
                     key={reminderBanner.key}
@@ -1646,7 +1742,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               </div>
 
               {/* Scrim Bawah: 1 Baris Ringkas (Kotak Transparan Abu-Abu + Tombol Stop Sebaris) */}
-              <div className="w-full bg-gradient-to-t from-black/45 via-black/15 to-transparent px-3 pt-6 pb-4 pointer-events-auto">
+              <div className="w-full bg-gradient-to-t from-black/55 via-black/20 to-transparent px-3 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+16px),1.25rem)] pointer-events-auto">
                 <div className="max-w-md mx-auto w-full flex items-center gap-2">
                   <div
                     data-testid="pickup-fullscreen-order-card"
@@ -1709,7 +1805,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               data-outcome={scanFeedbackBanner.outcome}
               role="status"
               aria-live="assertive"
-              className={`absolute top-16 inset-x-4 z-30 max-w-md mx-auto pointer-events-none rounded-xl px-3 py-2 border-2 shadow-2xl ${
+              className={`absolute top-[max(calc(env(safe-area-inset-top)+4.75rem),7.5rem)] sm:top-20 inset-x-4 z-30 max-w-md mx-auto pointer-events-none rounded-xl px-3 py-2 border-2 shadow-2xl ${
                 scanFeedbackBanner.outcome === 'success'
                   ? 'bg-emerald-950/95 border-emerald-400 text-emerald-50'
                   : scanFeedbackBanner.outcome === 'not_found'

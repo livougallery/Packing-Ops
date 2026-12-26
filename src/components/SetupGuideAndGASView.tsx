@@ -2114,7 +2114,11 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               data-testid="value-video-resolution"
               className="text-sm text-slate-400 font-medium shrink-0"
             >
-              {settings.videoResolution === '720p' ? '720p HD' : '480p SD'}
+              {settings.videoResolution === '1080p'
+                ? '1080p Full HD (HQ)'
+                : settings.videoResolution === '720p'
+                ? '720p HD'
+                : '480p SD'}
             </span>
           </button>
 
@@ -2582,8 +2586,9 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
             <div className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden divide-y divide-slate-800">
               {(
                 [
+                  { value: '1080p', label: '1080p Full HD (HQ · Disarankan)' },
                   { value: '720p', label: '720p HD' },
-                  { value: '480p', label: '480p SD' },
+                  { value: '480p', label: '480p SD (Hemat data)' },
                 ] as const
               ).map((opt) => {
                 const isSelected = settings.videoResolution === opt.value;

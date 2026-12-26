@@ -25,8 +25,10 @@ import {
   AppSettings,
   OrderRow,
   PolaNomorRow,
+  REQUIRED_BARCODE_FORMATS,
   formatDurationMMSS,
   getPrimaryRecordingIdentifier,
+  hasRequiredNativeBarcodeFormats,
   isDirectPlayableVideoUrl,
 } from '../utils/packingLogic';
 import {
@@ -44,7 +46,13 @@ import {
   resolveReturOrderIdentity,
   validateReturSubmission,
 } from '../utils/returLogic';
-import { createSafeMediaRecorder } from '../utils/hardware';
+import {
+  applyContinuousAutofocus,
+  createSafeMediaRecorder,
+  getTargetCameraDimensions,
+  getTargetVideoBitrate,
+  isIOSDevice,
+} from '../utils/hardware';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
 import { SourceBadge } from './SourceBadge';
 import type {
@@ -305,18 +313,34 @@ export const ReturView: React.FC<ReturViewProps> = ({
         return;
       }
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-          audio: false,
-        });
+        const { width: targetWidth, height: targetHeight } =
+          getTargetCameraDimensions(settings.videoResolution);
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: targetWidth, min: Math.min(1280, targetWidth) },
+              height: { ideal: targetHeight, min: Math.min(720, targetHeight) },
+              frameRate: { ideal: 30, max: 30 },
+            },
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+        }
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
+        await applyContinuousAutofocus(stream);
         captureStreamRef.current = stream;
         if (captureVideoRef.current) {
           captureVideoRef.current.srcObject = stream;
@@ -337,7 +361,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
       cancelled = true;
       stopCaptureCamera();
     };
-  }, [viewMode, captureStage, cameraRetryKey, stopCaptureCamera]);
+  }, [viewMode, captureStage, cameraRetryKey, settings.videoResolution, stopCaptureCamera]);
 
   const openCaptureForCode = useCallback(
     (rawCode: string, existingRecord?: ReturRecord) => {
@@ -485,20 +509,38 @@ export const ReturView: React.FC<ReturViewProps> = ({
         return;
       }
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-          audio: false,
-        });
+        const { width: targetWidth, height: targetHeight } =
+          getTargetCameraDimensions(settings.videoResolution);
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: targetWidth, min: Math.min(1280, targetWidth) },
+              height: { ideal: targetHeight, min: Math.min(720, targetHeight) },
+              frameRate: { ideal: 30, max: 30 },
+            },
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+        }
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
+        void applyContinuousAutofocus(stream);
         barcodeStreamRef.current = stream;
         if (barcodeVideoRef.current) {
+          barcodeVideoRef.current.setAttribute('playsinline', 'true');
+          barcodeVideoRef.current.setAttribute('webkit-playsinline', 'true');
           barcodeVideoRef.current.srcObject = stream;
           await barcodeVideoRef.current.play().catch(() => {});
         }
@@ -506,38 +548,89 @@ export const ReturView: React.FC<ReturViewProps> = ({
           setBarcodeCameraReady(true);
         }
 
+        type NativeBarcodeDetectorCtor = {
+          new (opts?: { formats?: string[] }): {
+            detect: (src: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>>;
+          };
+          getSupportedFormats?: () => Promise<string[]>;
+        };
         const BarcodeDetectorCtor = (
           window as unknown as {
-            BarcodeDetector?: new (opts?: { formats?: string[] }) => {
-              detect: (src: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>>;
-            };
+            BarcodeDetector?: NativeBarcodeDetectorCtor;
           }
         ).BarcodeDetector;
 
-        const onFound = (val: string) => {
-          const clean = val.trim();
-          if (clean.length < 4 || cancelled) return;
+        const pickBestReturBarcode = (candidates: string[]): string | null => {
+          const valid = candidates
+            .map((c) => String(c || '').trim())
+            .filter((c) => c.length >= 5 && !/^https?:\/\//i.test(c));
+          if (valid.length === 0) return null;
+          // Prioritaskan kode resi / order retur (SPXID, RTN, RET, JX, JP, JN, ID, Shopee 14+ char)
+          const scored = [...valid].sort((a, b) => {
+            const score = (v: string) => {
+              let s = 0;
+              if (/^(SPXID|RTN|RET|JX|JP|JT|JN|ID\d|SCP|ANT|2[0-9]{5}[A-Z0-9]{6,}|5[0-9]{14,})/i.test(v)) s += 50;
+              if (v.length >= 8 && v.length <= 32) s += 20;
+              if (/^[A-Za-z0-9._#-]+$/.test(v)) s += 10;
+              return s;
+            };
+            return score(b) - score(a);
+          });
+          return scored[0];
+        };
+
+        const onFound = (vals: string[]) => {
+          if (cancelled) return;
+          const best = pickBestReturBarcode(vals);
+          if (!best) return;
           cancelled = true;
           playSoundFeedback('start', settings.enableSound);
           setCameraBoxMode('idle');
-          openCaptureForCodeRef.current(clean);
+          openCaptureForCodeRef.current(best);
         };
 
-        if (BarcodeDetectorCtor) {
+        let useNativeFastPath = false;
+        if (
+          BarcodeDetectorCtor &&
+          typeof BarcodeDetectorCtor.getSupportedFormats === 'function'
+        ) {
+          try {
+            const supported = await BarcodeDetectorCtor.getSupportedFormats();
+            useNativeFastPath = hasRequiredNativeBarcodeFormats(supported);
+          } catch {
+            useNativeFastPath = false;
+          }
+        }
+
+        if (useNativeFastPath && BarcodeDetectorCtor) {
           const detector = new BarcodeDetectorCtor({
-            formats: ['code_128', 'code_39', 'qr_code', 'ean_13'],
+            formats: [...REQUIRED_BARCODE_FORMATS],
           });
+          let nativeBusy = false;
           scanTimer = window.setInterval(async () => {
-            if (cancelled || !barcodeVideoRef.current) return;
+            if (
+              cancelled ||
+              nativeBusy ||
+              !barcodeVideoRef.current ||
+              barcodeVideoRef.current.readyState < 2
+            ) {
+              return;
+            }
+            nativeBusy = true;
             try {
               const hits = await detector.detect(barcodeVideoRef.current);
-              if (hits[0]?.rawValue) {
-                onFound(hits[0].rawValue);
+              const rawList = (hits || [])
+                .map((h) => String(h.rawValue || '').trim())
+                .filter(Boolean);
+              if (rawList.length > 0) {
+                onFound(rawList);
               }
             } catch {
               // ignore frame error
+            } finally {
+              nativeBusy = false;
             }
-          }, 180);
+          }, 120);
         } else {
           worker = new Worker(
             new URL('../workers/barcodeScanner.worker.ts', import.meta.url),
@@ -545,9 +638,20 @@ export const ReturView: React.FC<ReturViewProps> = ({
           );
           worker.onmessage = (ev: MessageEvent<ScanFrameWorkerResponse>) => {
             workerBusy = false;
-            if (ev.data?.code) {
-              onFound(ev.data.code);
+            const resp = ev.data;
+            if (!resp) return;
+            const list =
+              Array.isArray(resp.codes) && resp.codes.length > 0
+                ? resp.codes
+                : resp.code
+                ? [resp.code]
+                : [];
+            if (list.length > 0) {
+              onFound(list);
             }
+          };
+          worker.onerror = () => {
+            workerBusy = false;
           };
           const canvas = document.createElement('canvas');
           const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -555,9 +659,14 @@ export const ReturView: React.FC<ReturViewProps> = ({
           scanTimer = window.setInterval(() => {
             const v = barcodeVideoRef.current;
             if (cancelled || !v || !ctx || !worker || workerBusy || v.readyState < 2) return;
-            const w = Math.min(800, v.videoWidth || 640);
-            const h = Math.min(600, v.videoHeight || 480);
-            if (!w || !h) return;
+            const srcW = v.videoWidth || 0;
+            const srcH = v.videoHeight || 0;
+            if (!srcW || !srcH) return;
+            // Jaga rasio aspek asli kamera agar garis barcode 1D tidak terdistorsi/gepeng!
+            const maxScanDim = 960;
+            const scale = Math.min(1, maxScanDim / Math.max(srcW, srcH));
+            const w = Math.max(1, Math.round(srcW * scale));
+            const h = Math.max(1, Math.round(srcH * scale));
             canvas.width = w;
             canvas.height = h;
             ctx.drawImage(v, 0, 0, w, h);
@@ -571,7 +680,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
               buffer: imgData.data.buffer,
             };
             worker.postMessage(req, [imgData.data.buffer]);
-          }, 180);
+          }, 130);
         }
       } catch {
         if (!cancelled) {
@@ -781,7 +890,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
     try {
       const { recorder, mimeType: preferredMime } = createSafeMediaRecorder(
         captureStreamRef.current,
-        1_200_000
+        getTargetVideoBitrate(settings.videoResolution, isIOSDevice())
       );
       recordedChunksRef.current = [];
       recorder.ondataavailable = (ev: BlobEvent) => {
@@ -1900,10 +2009,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
 
           {!barcodeCameraError ? (
             <div className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none">
-              {/* Scrim Atas */}
-              <div className="w-full bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pt-4 pb-8 pointer-events-auto">
+              {/* Scrim Atas (aman di bawah Dynamic Island iPhone) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 pointer-events-auto">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-3">
-                  <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-1.5 rounded-full text-xs font-semibold text-white">
+                  <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white">
                     <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />
                     <span>
                       {barcodeCameraReady
@@ -1917,7 +2026,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
                     data-testid="retur-close-fullscreen-scanner-btn"
                     aria-label="Tutup kamera"
                     onClick={handleCloseFullscreenScan}
-                    className="h-9 px-3.5 rounded-xl bg-neutral-950/80 hover:bg-neutral-900 backdrop-blur-md border border-white/20 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    className="h-11 px-4 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 active:bg-neutral-800 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
                   >
                     <X className="w-4 h-4" />
                     <span>Tutup</span>
@@ -1936,7 +2045,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
               </div>
 
               {/* Scrim Bawah */}
-              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-7 pointer-events-auto">
+              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] pointer-events-auto">
                 <div className="max-w-md mx-auto w-full flex flex-col items-center gap-3">
                   <p className="text-xs text-neutral-200 text-center font-medium">
                     Nomor order atau resi retur akan langsung terbuka untuk foto &amp; video

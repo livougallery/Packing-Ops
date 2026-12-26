@@ -11,10 +11,66 @@
 
 import { selectPreferredVideoMimeType } from './packingLogic';
 
-export const CAMERA_IDEAL_WIDTH = 1280;
-export const CAMERA_IDEAL_HEIGHT = 720;
+export const CAMERA_IDEAL_WIDTH = 1920;
+export const CAMERA_IDEAL_HEIGHT = 1080;
 export const CAMERA_ASPECT_RATIO = 16 / 9;
 export const CAMERA_IDEAL_FPS = 30;
+
+export function getTargetCameraDimensions(
+  resolution: '480p' | '720p' | '1080p' = '1080p'
+): { width: number; height: number } {
+  if (resolution === '480p') return { width: 854, height: 480 };
+  if (resolution === '720p') return { width: 1280, height: 720 };
+  return { width: 1920, height: 1080 };
+}
+
+export function getTargetVideoBitrate(
+  resolution: '480p' | '720p' | '1080p' = '1080p',
+  onIos: boolean = false
+): number {
+  if (resolution === '480p') return onIos ? 1_200_000 : 1_500_000;
+  if (resolution === '720p') return onIos ? 2_400_000 : 3_000_000;
+  // 1080p Full HD HQ — teks resi & stiker produk tajam terbaca jelas
+  return onIos ? 3_800_000 : 4_800_000;
+}
+
+/**
+ * Mengaktifkan autofocus berkelanjutan pada track video jika didukung perangkat
+ * agar teks label pengiriman & stiker produk tetap tajam dan tidak buram.
+ */
+export async function applyContinuousAutofocus(
+  stream: MediaStream | null | undefined
+): Promise<void> {
+  if (!stream) return;
+  const videoTrack = stream.getVideoTracks()[0];
+  if (!videoTrack || typeof videoTrack.applyConstraints !== 'function') return;
+  try {
+    const capabilities =
+      typeof videoTrack.getCapabilities === 'function'
+        ? (videoTrack.getCapabilities() as Record<string, unknown>)
+        : {};
+    const focusModes = Array.isArray(capabilities.focusMode)
+      ? (capabilities.focusMode as string[])
+      : [];
+    const advanced: Record<string, unknown> = {};
+    if (focusModes.includes('continuous')) {
+      advanced.focusMode = 'continuous';
+    }
+    const exposureModes = Array.isArray(capabilities.exposureMode)
+      ? (capabilities.exposureMode as string[])
+      : [];
+    if (exposureModes.includes('continuous')) {
+      advanced.exposureMode = 'continuous';
+    }
+    if (Object.keys(advanced).length > 0) {
+      await videoTrack.applyConstraints({
+        advanced: [advanced as MediaTrackConstraintSet],
+      });
+    }
+  } catch {
+    // Beberapa browser/perangkat tidak mendukung constraint focusMode secara eksplisit
+  }
+}
 
 export function isIOSDevice(): boolean {
   if (typeof navigator === 'undefined') return false;

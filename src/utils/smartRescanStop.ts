@@ -35,8 +35,8 @@ export interface SmartRescanConfig {
 export const DEFAULT_SMART_RESCAN_CONFIG: SmartRescanConfig = {
   minRecordingMsBeforeArm: 6000,
   absenceMsToArm: 3500,
-  holdToStopMs: 2000,
-  holdDropoutGraceMs: 1200,
+  holdToStopMs: 1800,
+  holdDropoutGraceMs: 1800,
   usbMinRecordingMs: 4000,
 };
 
@@ -61,6 +61,14 @@ export function createInitialSmartRescanState(nowMs: number): SmartRescanState {
   };
 }
 
+function normalizeBarcodeTokenForStop(raw: string | null | undefined): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^#+/, '')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
+
 /**
  * Mengecek apakah kode barcode yang terbaca kamera termasuk barcode label order yang sedang direkam.
  */
@@ -68,9 +76,25 @@ export function isCodeMatchingActiveLabel(
   scannedCode: string | null | undefined,
   activeCodes: string[]
 ): boolean {
-  const cleaned = String(scannedCode || '').trim().toLowerCase();
+  const cleaned = normalizeBarcodeTokenForStop(scannedCode);
   if (!cleaned) return false;
-  return activeCodes.some((c) => c.trim().toLowerCase() === cleaned);
+  return activeCodes.some((c) => {
+    const normActive = normalizeBarcodeTokenForStop(c);
+    if (!normActive) return false;
+    return normActive === cleaned;
+  });
+}
+
+/**
+ * Mengecek apakah SALAH SATU barcode yang terdeteksi dalam 1 frame (mis. label Instant yang memuat
+ * barcode 1D Order + QR Code sekaligus) cocok dengan label order yang sedang direkam.
+ */
+export function isAnyCodeMatchingActiveLabel(
+  scannedCodes: Array<string | null | undefined>,
+  activeCodes: string[]
+): boolean {
+  if (!Array.isArray(scannedCodes) || scannedCodes.length === 0) return false;
+  return scannedCodes.some((code) => isCodeMatchingActiveLabel(code, activeCodes));
 }
 
 /**

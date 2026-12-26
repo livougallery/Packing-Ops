@@ -82,6 +82,9 @@ import {
   createSafeMediaRecorder,
   startKeepAwake,
   stopKeepAwake,
+  applyContinuousAutofocus,
+  getTargetCameraDimensions,
+  getTargetVideoBitrate,
 } from '../utils/hardware';
 import { SourceBadge } from './SourceBadge';
 import { PackingQualityCheckModal } from './PackingQualityCheckModal';
@@ -100,7 +103,7 @@ import {
   createInitialSmartRescanState,
   evaluateSmartRescanCameraTick,
   evaluateSmartRescanUsbScan,
-  isCodeMatchingActiveLabel,
+  isAnyCodeMatchingActiveLabel,
 } from '../utils/smartRescanStop';
 import { isSessionExpiredHttpError } from '../utils/sessionHttp';
 import type {
@@ -563,83 +566,15 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   }, []);
 
   /**
-   * Membuat stream rekaman video yang dijamin berorientasi LANDSCAPE (width > height)
-   * sesuai resolusi pilihan (720p HD = 1280x720 atau 480p SD = 854x480).
-   * Di-throttle ~20 fps agar penggunaan CPU/GPU tetap ringan dan iPhone tidak panas selama 10 menit.
+   * Menggunakan stream kamera asli beresolusi penuh (HQ 1080p/720p) tanpa crop/re-encode
+   * lewat canvas 20fps yang menurunkan ketajaman teks resi & stiker produk di iPhone/Android.
    */
   const prepareLandscapeRecordingStream = useCallback(
     (sourceStream: MediaStream): MediaStream => {
       stopRotatedCanvasPipeline();
-
-      const targetWidth = settings.videoResolution === '480p' ? 854 : 1280;
-      const targetHeight = settings.videoResolution === '480p' ? 480 : 720;
-
-      const videoTrack = sourceStream.getVideoTracks()[0];
-      const trackSettings = videoTrack?.getSettings
-        ? videoTrack.getSettings()
-        : {};
-      const rawW = Number(trackSettings.width || 0);
-      const rawH = Number(trackSettings.height || 0);
-
-      // Jika stream asli dari kamera sudah landscape (width > height), gunakan langsung
-      if (rawW > rawH && rawW >= 640) {
-        return sourceStream;
-      }
-
-      // Gunakan canvas landscape (1280x720 atau 854x480) agar file video tersimpan 100% landscape
-      const videoEl = videoPreviewRef.current;
-      const canvas =
-        rotationCanvasRef.current || document.createElement('canvas');
-      rotationCanvasRef.current = canvas;
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
-
-      const ctx = canvas.getContext('2d');
-      if (!ctx || typeof canvas.captureStream !== 'function') {
-        return sourceStream;
-      }
-
-      const drawSingleFrame = () => {
-        const v = videoEl;
-        if (v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
-          const vw = v.videoWidth;
-          const vh = v.videoHeight;
-
-          ctx.fillStyle = '#020617';
-          ctx.fillRect(0, 0, targetWidth, targetHeight);
-
-          const scale = Math.max(targetWidth / vw, targetHeight / vh);
-          const drawW = vw * scale;
-          const drawH = vh * scale;
-          const offsetX = (targetWidth - drawW) / 2;
-          const offsetY = (targetHeight - drawH) / 2;
-          ctx.drawImage(v, offsetX, offsetY, drawW, drawH);
-        } else {
-          ctx.fillStyle = '#0f172a';
-          ctx.fillRect(0, 0, targetWidth, targetHeight);
-        }
-      };
-
-      try {
-        drawSingleFrame();
-        const captureFps = 20;
-        const canvasStream = canvas.captureStream(captureFps);
-        sourceStream.getAudioTracks().forEach((audioTrack) => {
-          canvasStream.addTrack(audioTrack);
-        });
-        rotatedCanvasStreamRef.current = canvasStream;
-        rotationTimerRef.current = window.setInterval(() => {
-          if (!isRecordingRef.current) return;
-          drawSingleFrame();
-        }, Math.round(1000 / captureFps));
-
-        return canvasStream;
-      } catch {
-        stopRotatedCanvasPipeline();
-        return sourceStream;
-      }
+      return sourceStream;
     },
-    [settings.videoResolution, stopRotatedCanvasPipeline]
+    [stopRotatedCanvasPipeline]
   );
 
   /**
@@ -842,7 +777,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       return null;
     }
     try {
-      const maxDim = 1080;
+      const maxDim = 1280;
       let width = video.videoWidth;
       let height = video.videoHeight;
       if (width > maxDim || height > maxDim) {
@@ -857,7 +792,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
       ctx.drawImage(video, 0, 0, width, height);
-      return canvas.toDataURL('image/jpeg', 0.82);
+      return canvas.toDataURL('image/jpeg', 0.88);
     } catch {
       return null;
     }
@@ -1045,6 +980,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             )
           ) {
             aiServiceUnavailableRef.current = true;
+            setQcLiveStatusNote('AI pencocokan belum aktif');
           }
           if (!isAuto) {
             setQcLiveStatusNote(
@@ -1071,6 +1007,23 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               triggerQcFeedback('mismatch');
             }
           } else if (result.status === 'match') {
+            // Tandai otomatis semua item produk yang cocok pada daftar Product di bawah
+            const matchedIndices = getMatchedLabelItemIndices(
+              activeLabelItems,
+              result
+            );
+            const allIndices =
+              matchedIndices.length > 0
+                ? matchedIndices
+                : activeLabelItems.map((_, i) => i);
+            const mergedMatchSet = new Set([
+              ...verifiedProductIndicesRef.current,
+              ...allIndices,
+            ]);
+            const mergedMatchArr = Array.from(mergedMatchSet);
+            verifiedProductIndicesRef.current = mergedMatchArr;
+            setVerifiedProductIndices(mergedMatchArr);
+
             setQcResult(result);
             setQcLiveStatusNote(result.summary);
             lastAlertSignatureRef.current = '';
@@ -1172,8 +1125,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       void handleCheckItemsFromLiveCamera({ autoCheck: true });
     };
 
-    const initialTimer = window.setTimeout(runAutoCheck, 1800);
-    const intervalId = window.setInterval(runAutoCheck, 3500);
+    const initialTimer = window.setTimeout(runAutoCheck, 1100);
+    const intervalId = window.setInterval(runAutoCheck, 2600);
     return () => {
       window.clearTimeout(initialTimer);
       window.clearInterval(intervalId);
@@ -1439,14 +1392,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         try {
           const recordingStream = prepareLandscapeRecordingStream(stream);
           const onIos = isIOSDevice();
-          const targetBitrate =
-            settings.videoResolution === '480p'
-              ? onIos
-                ? 1_000_000
-                : 1_200_000
-              : onIos
-              ? 1_800_000
-              : 2_500_000;
+          const targetBitrate = getTargetVideoBitrate(
+            settings.videoResolution,
+            onIos
+          );
 
           const { recorder, mimeType: chosenMime } = createSafeMediaRecorder(
             recordingStream,
@@ -1738,7 +1687,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
    *   label yang sama selama 2 detik otomatis menyimpan & mengakhiri rekaman.
    */
   const processCameraFrameForSmartStop = useCallback(
-    (rawCode: string | null) => {
+    (rawInput: string | string[] | null) => {
       if (
         !isRecordingRef.current ||
         !stopByScanEnabledRef.current ||
@@ -1760,7 +1709,15 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         .map((s) => s.trim())
         .filter(Boolean);
 
-      const sawActiveLabel = isCodeMatchingActiveLabel(rawCode, activeCodes);
+      const detectedList = Array.isArray(rawInput)
+        ? rawInput
+        : rawInput
+        ? [rawInput]
+        : [];
+      const sawActiveLabel = isAnyCodeMatchingActiveLabel(
+        detectedList,
+        activeCodes
+      );
       const nowMs = Date.now();
       const prevPhase = smartRescanRef.current.phase;
       const evalRes = evaluateSmartRescanCameraTick(
@@ -1911,10 +1868,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     let scanIntervalTimer: number | null = null;
     let frameRequestCounter = 0;
 
-    // Di iPhone batasi maks 720p (atau 480p jika dipilih) agar hemat memori untuk 10 menit rekaman
     const onIos = isIOSDevice();
-    const targetWidth = settings.videoResolution === '480p' ? 854 : 1280;
-    const targetHeight = settings.videoResolution === '480p' ? 480 : 720;
+    const { width: targetWidth, height: targetHeight } =
+      getTargetCameraDimensions(settings.videoResolution);
 
     const handleVisibilityOrTrackRecovery = () => {
       if (!isMounted || document.visibilityState !== 'visible') return;
@@ -1953,9 +1909,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
 
         const videoConstraints: MediaTrackConstraints = {
           facingMode: { ideal: 'environment' },
-          width: { ideal: targetWidth },
-          height: { ideal: targetHeight },
-          frameRate: onIos ? { ideal: 24, max: 30 } : { ideal: 30 },
+          width: { ideal: targetWidth, min: Math.min(1280, targetWidth) },
+          height: { ideal: targetHeight, min: Math.min(720, targetHeight) },
+          frameRate: { ideal: 30, max: 30 },
         };
 
         let stream: MediaStream;
@@ -1965,10 +1921,21 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             audio: true,
           });
         } catch {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: videoConstraints,
-            audio: false,
-          });
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: { ideal: 'environment' },
+                width: { ideal: targetWidth },
+                height: { ideal: targetHeight },
+              },
+              audio: false,
+            });
+          } catch {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: 'environment' } },
+              audio: false,
+            });
+          }
         }
 
         if (!isMounted) {
@@ -1976,6 +1943,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           return;
         }
 
+        void applyContinuousAutofocus(stream);
         mediaStreamRef.current = stream;
         if (videoPreviewRef.current) {
           const videoEl = videoPreviewRef.current;
@@ -1986,6 +1954,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           void videoEl.play().catch(() => {});
         }
         setCameraReady(true);
+        void onIos;
 
         // 1. Deteksi fitur BarcodeDetector bawaan browser (verifikasi getSupportedFormats)
         type NativeBarcodeDetectorCtor = {
@@ -2038,12 +2007,12 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             nativeBusy = true;
             try {
               const results = await detector.detect(videoPreviewRef.current);
-              const detectedRaw =
-                results && results.length > 0 && results[0].rawValue
-                  ? results[0].rawValue
-                  : null;
+              const allDetected = (results || [])
+                .map((r) => String(r.rawValue || '').trim())
+                .filter(Boolean);
+              const detectedRaw = allDetected[0] || null;
               if (isRecordingRef.current) {
-                processCameraFrameForSmartStopRef.current(detectedRaw);
+                processCameraFrameForSmartStopRef.current(allDetected);
               }
               if (detectedRaw) {
                 const evalRes = evaluateConsecutiveBarcodeRead(
@@ -2084,8 +2053,14 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             if (resp.engine) {
               setScannerEngine(resp.engine);
             }
+            const frameCodes =
+              Array.isArray(resp.codes) && resp.codes.length > 0
+                ? resp.codes
+                : resp.code
+                ? [resp.code]
+                : [];
             if (isRecordingRef.current) {
-              processCameraFrameForSmartStopRef.current(resp.code || null);
+              processCameraFrameForSmartStopRef.current(frameCodes);
             }
             if (resp.code) {
               const evalRes = evaluateConsecutiveBarcodeRead(
@@ -2660,10 +2635,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               data-testid="camera-active-scan-panel"
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
-              {/* Scrim Atas: Status Scan + Tombol Tutup */}
-              <div className="w-full bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pt-4 pb-8 pointer-events-auto">
+              {/* Scrim Atas: Status Scan + Tombol Tutup (aman di bawah Dynamic Island / notch iPhone) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 pointer-events-auto">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-3">
-                  <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-1.5 rounded-full text-xs font-semibold text-white">
+                  <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white">
                     <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />
                     <span>
                       {cameraReady
@@ -2677,7 +2652,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     data-testid="close-fullscreen-scanner-btn"
                     aria-label="Tutup kamera"
                     onClick={handleCloseFullscreenScan}
-                    className="h-9 px-3.5 rounded-xl bg-neutral-950/80 hover:bg-neutral-900 backdrop-blur-md border border-white/20 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    className="h-11 px-4 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 active:bg-neutral-800 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
                   >
                     <X className="w-4 h-4" />
                     <span>Tutup</span>
@@ -2696,7 +2671,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               </div>
 
               {/* Scrim Bawah: Keterangan Otomatis + Fallback Input Manual */}
-              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-7 pointer-events-auto">
+              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] pointer-events-auto">
                 <div className="max-w-md mx-auto w-full flex flex-col items-center gap-3">
                   <p className="text-xs text-neutral-200 text-center font-medium">
                     Resi, nomor order, dan produk dari POS Pancake dimuat otomatis
@@ -2816,8 +2791,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               data-testid="camera-recording-panel"
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
-              {/* Scrim Atas: Timer REC + Label Perangkat + Pengingat + Alert Ketidaksesuaian */}
-              <div className="w-full bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pt-4 pb-8 space-y-2.5">
+              {/* Scrim Atas: Timer REC + Label Perangkat + Pengingat + Alert Ketidaksesuaian (aman di bawah Dynamic Island iPhone) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div
                     data-testid="rec-timer-badge"
@@ -2983,12 +2958,18 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               </div>
 
               {/* Scrim Bawah: 1 Baris Ringkas (Kotak Transparan Abu-Abu + Tombol Stop Sebaris) */}
-              <div className="w-full bg-gradient-to-t from-black/45 via-black/15 to-transparent px-3 pt-6 pb-4 pointer-events-auto">
+              <div className="w-full bg-gradient-to-t from-black/55 via-black/20 to-transparent px-3 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+16px),1.25rem)] pointer-events-auto">
                 <div className="max-w-md mx-auto w-full flex items-center gap-2">
-                  {/* Kotak Gabungan Nomor (hanya yang terisi) & Daftar Product dengan Centang Bulat */}
+                  {/* Kotak Gabungan Nomor (hanya yang terisi) & Daftar Product dengan Verifikasi Otomatis Kamera */}
                   <div
                     data-testid="active-order-resi-card"
-                    className="flex-1 min-w-0 bg-neutral-500/35 backdrop-blur-md border border-white/25 rounded-xl px-3 py-2 space-y-1.5 shadow-sm"
+                    className={`flex-1 min-w-0 backdrop-blur-md rounded-xl px-3 py-2 space-y-1.5 shadow-sm transition-colors ${
+                      qcResult?.status === 'mismatch'
+                        ? 'bg-red-900/65 border-2 border-red-400'
+                        : qcResult?.status === 'match'
+                        ? 'bg-emerald-950/55 border border-emerald-400/70'
+                        : 'bg-neutral-500/35 border border-white/25'
+                    }`}
                   >
                     {(() => {
                       const primaryId = getPrimaryRecordingIdentifier({
@@ -3103,42 +3084,49 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                         >
                           {qcLabelItems.map((item, idx) => {
                             const isChecked = verifiedProductIndexSet.has(idx);
+                            const isMismatchItem =
+                              !isChecked && qcResult?.status === 'mismatch';
                             return (
                               <div
                                 key={`rec-prod-${idx}-${item.productName}`}
                                 data-testid="active-product-item-row"
                                 data-checked={isChecked ? 'true' : 'false'}
+                                data-mismatch={isMismatchItem ? 'true' : 'false'}
                                 className="flex items-center gap-1.5 text-xs"
                               >
-                                <button
-                                  type="button"
-                                  data-testid={`toggle-product-check-${idx}`}
+                                <span
+                                  data-testid={`product-auto-status-${idx}`}
                                   aria-label={
                                     isChecked
-                                      ? `Batal ceklis ${item.productName}`
-                                      : `Tandai ${item.productName} sesuai`
+                                      ? `${item.productName} cocok otomatis`
+                                      : isMismatchItem
+                                      ? `${item.productName} tidak sesuai`
+                                      : `Menunggu scan stiker ${item.productName}`
                                   }
-                                  onClick={() => {
-                                    setVerifiedProductIndices((prev) => {
-                                      const next = prev.includes(idx)
-                                        ? prev.filter((i) => i !== idx)
-                                        : [...prev, idx];
-                                      verifiedProductIndicesRef.current = next;
-                                      return next;
-                                    });
-                                  }}
-                                  className={`w-5 h-5 rounded-full inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                                  className={`w-5 h-5 rounded-full inline-flex items-center justify-center shrink-0 transition-colors ${
                                     isChecked
                                       ? 'bg-emerald-500 text-white shadow-xs'
-                                      : 'border border-white/60 bg-white/15 hover:bg-white/25 text-transparent'
+                                      : isMismatchItem
+                                      ? 'bg-red-500 text-white animate-pulse shadow-xs'
+                                      : 'border border-white/60 bg-white/10 text-transparent'
                                   }`}
                                 >
-                                  <Check className="w-3 h-3 stroke-[3]" />
-                                </button>
+                                  {isMismatchItem ? (
+                                    <X className="w-3 h-3 stroke-[3]" />
+                                  ) : (
+                                    <Check className="w-3 h-3 stroke-[3]" />
+                                  )}
+                                </span>
                                 <button
                                   type="button"
                                   onClick={() => setQcModalOpen(true)}
-                                  className="min-w-0 text-left font-medium text-white leading-snug truncate hover:text-orange-200 transition-colors cursor-pointer"
+                                  className={`min-w-0 text-left font-medium leading-snug truncate transition-colors cursor-pointer ${
+                                    isChecked
+                                      ? 'text-emerald-200'
+                                      : isMismatchItem
+                                      ? 'text-red-200 font-semibold'
+                                      : 'text-white hover:text-orange-200'
+                                  }`}
                                 >
                                   {formatSingleLabelItem(item)}
                                 </button>
