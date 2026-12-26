@@ -22,50 +22,50 @@ test('holding shipping label continuously on camera for 30s NEVER arms or stops 
   }
 });
 
-test('arms only after min recording duration AND absence from camera, then stops after 2s steady hold', () => {
+test('arms only after min recording duration AND absence from camera, then stops quickly after ~0.9s steady hold', () => {
   const start = 2_000_000;
   let state = createInitialSmartRescanState(start);
 
-  // Detik 0..4: label tampil penuh di layar
-  for (let ms = 200; ms <= 4000; ms += 200) {
+  // Detik 0..3: label tampil penuh di layar
+  for (let ms = 200; ms <= 3000; ms += 200) {
     const res = evaluateSmartRescanCameraTick(state, true, start + ms);
     state = res.nextState;
     assert.equal(state.phase, 'initial_show');
   }
 
-  // Detik 4.2..7.2: label hilang 3.2 detik (< 3.5s) -> belum armed
-  let res = evaluateSmartRescanCameraTick(state, false, start + 7200);
+  // Detik 4.5: label baru hilang 1.5 detik (< 2.0s) -> belum armed
+  let res = evaluateSmartRescanCameraTick(state, false, start + 4500);
   state = res.nextState;
   assert.equal(state.phase, 'initial_show');
   assert.equal(res.justArmed, false);
 
-  // Detik 7.6: sudah > 6s durasi DAN > 3.5s hilang -> transisi ke armed!
-  res = evaluateSmartRescanCameraTick(state, false, start + 7600);
+  // Detik 5.1: sudah > 4s durasi DAN > 2.0s hilang -> transisi ke armed!
+  res = evaluateSmartRescanCameraTick(state, false, start + 5100);
   state = res.nextState;
   assert.equal(state.phase, 'armed');
   assert.equal(res.justArmed, true);
 
-  // Detik 15.0: label diarahkan kembali ke kamera -> masuk fase holding
-  res = evaluateSmartRescanCameraTick(state, true, start + 15_000);
+  // Detik 10.0: label diarahkan kembali ke kamera -> masuk fase holding
+  res = evaluateSmartRescanCameraTick(state, true, start + 10_000);
   state = res.nextState;
   assert.equal(state.phase, 'holding');
   assert.equal(res.shouldTriggerStop, false);
-  assert.equal(res.holdRemainingSeconds, 2);
+  assert.equal(res.holdRemainingSeconds, 1);
 
-  // Detik 15.8: baru 0.8 detik ditahan -> masih holding
-  res = evaluateSmartRescanCameraTick(state, true, start + 15_800);
-  state = res.nextState;
-  assert.equal(state.phase, 'holding');
-  assert.equal(res.shouldTriggerStop, false);
-
-  // Detik 16.4: jeda fokus singkat 0.6s (< 1.2s grace) -> tetap holding
-  res = evaluateSmartRescanCameraTick(state, false, start + 16_400);
+  // Detik 10.4: baru 0.4 detik ditahan -> masih holding
+  res = evaluateSmartRescanCameraTick(state, true, start + 10_400);
   state = res.nextState;
   assert.equal(state.phase, 'holding');
   assert.equal(res.shouldTriggerStop, false);
 
-  // Detik 17.1: sudah ditahan >= 2.0s -> trigger stop!
-  res = evaluateSmartRescanCameraTick(state, true, start + 17_100);
+  // Detik 10.8: jeda fokus singkat 0.4s (< 2.2s grace) -> tetap holding
+  res = evaluateSmartRescanCameraTick(state, false, start + 10_800);
+  state = res.nextState;
+  assert.equal(state.phase, 'holding');
+  assert.equal(res.shouldTriggerStop, false);
+
+  // Detik 11.0: sudah ditahan >= 0.9s -> trigger stop cepat!
+  res = evaluateSmartRescanCameraTick(state, true, start + 11_000);
   state = res.nextState;
   assert.equal(state.phase, 'triggered');
   assert.equal(res.shouldTriggerStop, true);
@@ -76,21 +76,21 @@ test('brief accidental label flash after armed cancels back to armed without sto
   const start = 3_000_000;
   let state = createInitialSmartRescanState(start);
 
-  // Arm setelah 10 detik tanpa label
-  state = evaluateSmartRescanCameraTick(state, false, start + 10_000).nextState;
+  // Arm setelah 6 detik tanpa label
+  state = evaluateSmartRescanCameraTick(state, false, start + 6_000).nextState;
   assert.equal(state.phase, 'armed');
 
-  // Label melintas sekilas selama 400ms
-  state = evaluateSmartRescanCameraTick(state, true, start + 11_000).nextState;
+  // Label melintas sekilas selama 350ms
+  state = evaluateSmartRescanCameraTick(state, true, start + 7_000).nextState;
   assert.equal(state.phase, 'holding');
-  state = evaluateSmartRescanCameraTick(state, true, start + 11_400).nextState;
+  state = evaluateSmartRescanCameraTick(state, true, start + 7_350).nextState;
   assert.equal(state.phase, 'holding');
 
   // Label menjauh melampaui grace period -> batal holding, kembali ke armed!
   const afterGone = evaluateSmartRescanCameraTick(
     state,
     false,
-    start + 11_400 + DEFAULT_SMART_RESCAN_CONFIG.holdDropoutGraceMs + 300
+    start + 7_350 + DEFAULT_SMART_RESCAN_CONFIG.holdDropoutGraceMs + 300
   );
   assert.equal(afterGone.shouldTriggerStop, false);
   assert.equal(afterGone.nextState.phase, 'armed');
@@ -101,11 +101,11 @@ test('USB scanner rescan respects minimum duration and triggers stop cleanly', (
   const start = 4_000_000;
   const state = createInitialSmartRescanState(start);
 
-  // Terlalu cepat (2s < 4s) -> abaikan
+  // Terlalu cepat (2s < 3s) -> abaikan
   const tooEarly = evaluateSmartRescanUsbScan(state, start + 2000);
   assert.equal(tooEarly.shouldTriggerStop, false);
 
-  // Setelah 4.5s -> langsung stop
+  // Setelah 3.5s -> langsung stop
   const validUsb = evaluateSmartRescanUsbScan(
     state,
     start + DEFAULT_SMART_RESCAN_CONFIG.usbMinRecordingMs + 500

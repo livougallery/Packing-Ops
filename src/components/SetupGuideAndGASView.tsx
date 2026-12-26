@@ -1068,13 +1068,13 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               type="button"
               data-testid="member-detail-back-btn"
               onClick={closeMemberDetailScreen}
-              className="min-h-[48px] px-1 -ml-1 inline-flex items-center text-amber-400 hover:text-amber-300 font-bold text-sm cursor-pointer"
+              className="min-h-[48px] px-1 -ml-1 inline-flex items-center text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300 font-bold text-sm cursor-pointer"
             >
               <span>‹ Kelola peran &amp; kunci akun</span>
             </button>
             <h1
               data-testid="member-detail-title"
-              className="text-xl sm:text-2xl font-black text-white tracking-tight"
+              className="text-xl sm:text-2xl font-black text-neutral-900 dark:text-white tracking-tight"
             >
               {currentDetailMember.nama}
             </h1>
@@ -1294,7 +1294,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
                             setChangePinError(null);
                           }}
                           placeholder="6 digit angka"
-                          className="flex-1 h-12 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3.5 font-mono text-base font-bold tracking-widest text-white focus:outline-none"
+                          className="flex-1 min-w-0 w-full h-12 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3 font-mono text-sm sm:text-base font-bold tracking-widest text-white focus:outline-none"
                         />
                         <button
                           type="button"
@@ -1430,7 +1430,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               setRoleRejectionError(null);
               setSubPage('main');
             }}
-            className="min-h-[48px] px-1 -ml-1 inline-flex items-center text-amber-400 hover:text-amber-300 font-bold text-sm cursor-pointer"
+            className="min-h-[48px] px-1 -ml-1 inline-flex items-center text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300 font-bold text-sm cursor-pointer"
           >
             <span>‹ Pengaturan</span>
           </button>
@@ -1673,7 +1673,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
                           setAddMemberError(null);
                         }}
                         placeholder="6 digit angka"
-                        className="flex-1 h-12 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3.5 font-mono text-base font-bold tracking-widest text-white focus:outline-none"
+                        className="flex-1 min-w-0 w-full h-12 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3 font-mono text-sm sm:text-base font-bold tracking-widest text-white focus:outline-none"
                       />
                       <button
                         type="button"
@@ -2050,7 +2050,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
             onClick={onBackToApp}
             aria-label="Kembali"
             title="Kembali"
-            className="min-w-[48px] min-h-[48px] -ml-2 px-2.5 rounded-xl inline-flex items-center justify-center text-amber-400 hover:text-amber-300 hover:bg-slate-900 font-black text-2xl leading-none cursor-pointer transition-colors"
+            className="min-w-[48px] min-h-[48px] -ml-2 px-2.5 rounded-xl inline-flex items-center justify-center text-amber-600 hover:text-amber-700 hover:bg-neutral-200/70 dark:text-amber-400 dark:hover:text-amber-300 dark:hover:bg-slate-900 font-black text-2xl leading-none cursor-pointer transition-colors"
           >
             <span>‹</span>
           </button>

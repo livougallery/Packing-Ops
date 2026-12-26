@@ -291,6 +291,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const [isCheckingItemsLive, setIsCheckingItemsLive] = useState(false);
   const isCheckingItemsLiveRef = useRef(false);
   const [qcLiveStatusNote, setQcLiveStatusNote] = useState<string | null>(null);
+  const [qcAiErrorMessage, setQcAiErrorMessage] = useState<string | null>(null);
   const [showMismatchStopConfirm, setShowMismatchStopConfirm] = useState(false);
   const qcCaptureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const firstCandidateFrameRef = useRef<string | null>(null);
@@ -810,32 +811,34 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   /**
    * Tangkap 1 frame JPEG dari kamera preview aktif tanpa mengganggu perekaman video
    */
-  const captureLiveCameraFrame = useCallback((): string | null => {
-    const video = videoPreviewRef.current;
-    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
-      return null;
-    }
-    try {
-      const maxDim = 1280;
-      let width = video.videoWidth;
-      let height = video.videoHeight;
-      if (width > maxDim || height > maxDim) {
-        const ratio = Math.min(maxDim / width, maxDim / height);
-        width = Math.max(1, Math.round(width * ratio));
-        height = Math.max(1, Math.round(height * ratio));
+  const captureLiveCameraFrame = useCallback(
+    (maxDim = 1280, quality = 0.88): string | null => {
+      const video = videoPreviewRef.current;
+      if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+        return null;
       }
-      const canvas = qcCaptureCanvasRef.current || document.createElement('canvas');
-      qcCaptureCanvasRef.current = canvas;
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      ctx.drawImage(video, 0, 0, width, height);
-      return canvas.toDataURL('image/jpeg', 0.88);
-    } catch {
-      return null;
-    }
-  }, []);
+      try {
+        let width = video.videoWidth;
+        let height = video.videoHeight;
+        if (width > maxDim || height > maxDim) {
+          const ratio = Math.min(maxDim / width, maxDim / height);
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+        const canvas = qcCaptureCanvasRef.current || document.createElement('canvas');
+        qcCaptureCanvasRef.current = canvas;
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.drawImage(video, 0, 0, width, height);
+        return canvas.toDataURL('image/jpeg', quality);
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
 
   const triggerQcFeedback = useCallback(
     (status: 'match' | 'mismatch' | 'unclear') => {
@@ -964,7 +967,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     async (options?: { autoCheck?: boolean }) => {
       const isAuto = Boolean(options?.autoCheck);
       if (!sessionToken || isCheckingItemsLiveRef.current) return;
-      const frame = captureLiveCameraFrame();
+      const frame = isAuto
+        ? captureLiveCameraFrame(1024, 0.82)
+        : captureLiveCameraFrame(1280, 0.88);
       if (!frame) {
         if (!isAuto) {
           setQcModalOpen(true);
@@ -974,6 +979,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       isCheckingItemsLiveRef.current = true;
       setIsCheckingItemsLive(true);
       if (!isAuto) {
+        setQcAiErrorMessage(null);
         setQcLiveStatusNote('Mencocokkan produk, warna & pcs barang...');
       }
       try {
@@ -1003,7 +1009,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             return;
           }
           if (res.status === 429) {
-            aiRateLimitUntilMsRef.current = Date.now() + 12_000;
+            aiRateLimitUntilMsRef.current = Date.now() + 10_000;
+            setQcAiErrorMessage('Batas AI penuh · Tunggu...');
             if (!isAuto) {
               setQcLiveStatusNote(
                 'Batas cek AI sementara penuh — tunggu beberapa detik.'
@@ -1020,7 +1027,13 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           ) {
             // Cooldown sementara 10 detik agar otomatis pulih jika layanan AI kembali aktif
             aiRateLimitUntilMsRef.current = Date.now() + 10_000;
-            setQcLiveStatusNote('Layanan cek AI sementara sibuk — coba lagi otomatis...');
+            setQcAiErrorMessage('Cek AI tidak aktif · Cek Secrets');
+            setQcLiveStatusNote(
+              data?.message ||
+                'Layanan AI verifikasi produk belum aktif (periksa GEMINI_API_KEY di Settings > Secrets).'
+            );
+          } else {
+            setQcAiErrorMessage('Cek AI gagal · Mencoba ulang...');
           }
           if (!isAuto) {
             setQcLiveStatusNote(
@@ -1030,6 +1043,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           }
           return;
         }
+        setQcAiErrorMessage(null);
         if (data?.verification) {
           const result = data.verification as PackingVerificationResult;
           const activeLabelItems =
@@ -1124,6 +1138,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           }
         }
       } catch {
+        setQcAiErrorMessage('Koneksi cek AI terputus');
         if (!isAuto) {
           setQcLiveStatusNote('Gagal memeriksa barang. Periksa koneksi internet.');
         }
@@ -1265,6 +1280,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       aiRateLimitUntilMsRef.current = 0;
       setQcMismatchBannerDismissed(false);
       setQcLiveStatusNote(null);
+      setQcAiErrorMessage(null);
       lastAlertSignatureRef.current = '';
       hasPlayedMatchChimeRef.current = false;
 
@@ -2189,14 +2205,42 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             if (!vw || !vh) return;
 
             const isScanningStart = !isRecordingRef.current;
-            const useCenterCrop =
-              isScanningStart && frameRequestCounter % 2 === 1;
-            const srcX = useCenterCrop ? Math.round(vw * 0.08) : 0;
-            const srcY = useCenterCrop ? Math.round(vh * 0.19) : 0;
-            const srcW = useCenterCrop ? Math.round(vw * 0.84) : vw;
-            const srcH = useCenterCrop ? Math.round(vh * 0.62) : vh;
+            const recCropSlot = frameRequestCounter % 3;
+            let srcX = 0;
+            let srcY = 0;
+            let srcW = vw;
+            let srcH = vh;
+            let maxDim = 720;
 
-            const maxDim = isScanningStart ? 720 : 880;
+            if (isScanningStart) {
+              const useCenterCrop = frameRequestCounter % 2 === 1;
+              if (useCenterCrop) {
+                srcX = Math.round(vw * 0.08);
+                srcY = Math.round(vh * 0.19);
+                srcW = Math.round(vw * 0.84);
+                srcH = Math.round(vh * 0.62);
+              }
+              maxDim = 760;
+            } else {
+              // Saat merekam: bergantian Full-Frame 1120px, Center ROI 960px, & Upper-Wide ROI 960px
+              // agar barcode 1D pada label penuh (Shopee/GrabExpress/SPX) terbaca cepat & tajam saat scan ulang selesai!
+              if (recCropSlot === 1) {
+                srcX = Math.round(vw * 0.08);
+                srcY = Math.round(vh * 0.18);
+                srcW = Math.round(vw * 0.84);
+                srcH = Math.round(vh * 0.64);
+                maxDim = 960;
+              } else if (recCropSlot === 2) {
+                srcX = Math.round(vw * 0.04);
+                srcY = Math.round(vh * 0.06);
+                srcW = Math.round(vw * 0.92);
+                srcH = Math.round(vh * 0.58);
+                maxDim = 960;
+              } else {
+                maxDim = 1120;
+              }
+            }
+
             const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
             const scanW = Math.max(160, Math.round(srcW * scale));
             const scanH = Math.max(160, Math.round(srcH * scale));
@@ -2892,7 +2936,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div
                     data-testid="rec-timer-badge"
-                    className="inline-flex items-center gap-2 bg-neutral-950/85 backdrop-blur-md border border-red-500/80 px-3 py-1.5 rounded-full text-sm text-white shadow-lg"
+                    className="inline-flex items-center gap-2 bg-neutral-950/85 backdrop-blur-md border border-red-500/80 px-3 py-1.5 rounded-full text-sm text-white shadow-lg shrink-0 whitespace-nowrap"
                   >
                     <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse shrink-0" />
                     <span className="font-bold tracking-wide">REC</span>
@@ -2904,7 +2948,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex flex-col items-end gap-1 min-w-0">
+                  <div className="flex flex-col items-end gap-1 min-w-0 shrink-0">
                     <span
                       data-testid="recording-device-label"
                       className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
@@ -2913,7 +2957,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     </span>
                     <span
                       data-testid="recording-live-wib-timestamp"
-                      className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums"
+                      className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
                     >
                       {liveWibClock}
                     </span>
@@ -2946,8 +2990,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                   </div>
                 )}
 
-                {/* Panduan singkat 5 detik pertama agar packer tahu label resi aman tampil full di layar */}
-                {elapsedSeconds <= 5 &&
+                {/* Panduan singkat 4 detik pertama agar packer tahu label resi aman tampil full di layar */}
+                {elapsedSeconds <= 4 &&
                   !durationReminderText &&
                   smartRescanUi?.phase !== 'holding' && (
                     <div
@@ -2955,8 +2999,23 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                       className="max-w-md mx-auto w-fit rounded-full bg-neutral-950/75 backdrop-blur-md border border-white/15 text-neutral-100 px-3 py-1 text-[11px] font-medium shadow"
                     >
                       {settings.stopByScanEnabled !== false
-                        ? 'Tunjukkan resi penuh · Scan ulang 2d saat selesai'
+                        ? 'Tunjukkan resi penuh · Scan ulang 1d saat selesai'
                         : 'Tunjukkan resi penuh · Tekan Stop saat selesai'}
+                    </div>
+                  )}
+
+                {/* Indikator halus ketika Smart Re-Scan Stop sudah siap (armed) */}
+                {elapsedSeconds > 4 &&
+                  settings.stopByScanEnabled !== false &&
+                  smartRescanUi?.phase === 'armed' &&
+                  !durationReminderText &&
+                  !(qcResult?.status === 'mismatch' && !qcMismatchBannerDismissed) && (
+                    <div
+                      data-testid="smart-rescan-armed-hint"
+                      className="max-w-md mx-auto w-fit rounded-full bg-emerald-950/75 backdrop-blur-md border border-emerald-400/40 text-emerald-200 px-3 py-1 text-[11px] font-medium shadow inline-flex items-center gap-1.5"
+                    >
+                      <ScanBarcode className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>Siap scan ulang label untuk selesai</span>
                     </div>
                   )}
 
@@ -3143,7 +3202,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                                       verifiedProductIndexSet.size >=
                                         qcLabelItems.length)
                                   ? 'text-emerald-300'
-                                  : 'text-white/75'
+                                  : qcAiErrorMessage
+                                    ? 'text-amber-300'
+                                    : 'text-white/75'
                             }`}
                           >
                             {qcResult?.status === 'mismatch' ? (
@@ -3163,6 +3224,11 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                               <>
                                 <Loader2 className="w-3 h-3 animate-spin shrink-0 text-orange-300" />
                                 <span>Mencocokkan...</span>
+                              </>
+                            ) : qcAiErrorMessage ? (
+                              <>
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{qcAiErrorMessage}</span>
                               </>
                             ) : (
                               <span>

@@ -5,13 +5,12 @@
  * 1. Saat mulai merekam dari scan label resi, packer BEBAS menampilkan label resi penuh
  *    di depan kamera selama apa pun (5 detik, 15 detik, 1 menit) TANPA pernah berhenti mendadak.
  * 2. Fitur stop lewat scan ulang baru "siap" (armed) setelah:
- *    - Rekaman sudah berjalan minimal MIN_RECORDING_MS_BEFORE_ARM (6 detik), DAN
- *    - Barcode label aktif sempat HILANG / tidak terbaca kamera minimal ABSENCE_MS_TO_ARM (3.5 detik)
+ *    - Rekaman sudah berjalan minimal MIN_RECORDING_MS_BEFORE_ARM (4 detik), DAN
+ *    - Barcode label aktif sempat HILANG / tidak terbaca kamera minimal ABSENCE_MS_TO_ARM (2 detik)
  *      (artinya packer sudah selesai menunjukkan label awal dan sedang membungkus/cek barang).
  * 3. Setelah paket selesai dilakban dan label resi yang sama diarahkan kembali ke kamera,
- *    muncul hitung mundur tahan singkat HOLD_TO_STOP_MS (2 detik) agar lintasan sekilas
- *    tidak memotong video. Jika label ditahan 2 detik -> otomatis simpan & selesai.
- *    Jika label digeser sebelum 2 detik -> batal stop, video terus lanjut normal.
+ *    tahan singkat HOLD_TO_STOP_MS (0.9 detik) agar lintasan sekilas tidak memotong video,
+ *    lalu otomatis simpan & selesai dengan cepat.
  */
 
 export type SmartRescanPhase = 'initial_show' | 'armed' | 'holding' | 'triggered';
@@ -33,11 +32,11 @@ export interface SmartRescanConfig {
 }
 
 export const DEFAULT_SMART_RESCAN_CONFIG: SmartRescanConfig = {
-  minRecordingMsBeforeArm: 6000,
-  absenceMsToArm: 3500,
-  holdToStopMs: 1800,
-  holdDropoutGraceMs: 1800,
-  usbMinRecordingMs: 4000,
+  minRecordingMsBeforeArm: 4000,
+  absenceMsToArm: 2000,
+  holdToStopMs: 900,
+  holdDropoutGraceMs: 2200,
+  usbMinRecordingMs: 3000,
 };
 
 export interface SmartRescanEvaluation {

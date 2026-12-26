@@ -5244,29 +5244,55 @@ async function startServer() {
         const safeStartedDate = Number.isNaN(nowDate.getTime())
           ? new Date()
           : nowDate;
+        // Lengkapi nomorOrder & tanggal packing asal dari serverDataPackingRows agar folder Drive menyatu
+        const matchedPackingForPickup = serverDataPackingRows.find((r) => {
+          const rOrd = String(r.nomorOrder || '').trim().toLowerCase();
+          const rResiTokens = extractNormalizedCodeTokens(r.nomorResi).map((t) =>
+            t.toLowerCase()
+          );
+          if (targetOrdersLower.length > 0 && rOrd && targetOrdersLower.includes(rOrd)) {
+            return true;
+          }
+          if (
+            targetResisLower.length > 0 &&
+            rResiTokens.some((t) => targetResisLower.includes(t))
+          ) {
+            return true;
+          }
+          if (targetScanLower && (rOrd === targetScanLower || rResiTokens.includes(targetScanLower))) {
+            return true;
+          }
+          return false;
+        });
+        const finalPickupOrder =
+          cleanOrder || String(matchedPackingForPickup?.nomorOrder || '').trim();
+        const finalPickupResi =
+          cleanResi || String(matchedPackingForPickup?.nomorResi || '').trim();
         const resolvedFileName =
           typeof requestedFileName === 'string' && requestedFileName.trim()
             ? requestedFileName.trim()
             : buildPickupVideoFileName(
                 safeStartedDate,
-                cleanOrder || cleanResi || cleanScan,
+                finalPickupOrder || finalPickupResi || cleanScan,
                 mimeType || 'video/webm',
                 auth.session.nama
               );
         const resolvedDateFolder =
-          typeof requestedDateFolder === 'string' && requestedDateFolder.trim()
+          String(matchedPackingForPickup?.tanggalPacking || '').trim() ||
+          (typeof requestedDateFolder === 'string' && requestedDateFolder.trim()
             ? requestedDateFolder.trim()
-            : getWibDateTimeParts(safeStartedDate).dateFolderDDMMYYYY;
+            : getWibDateTimeParts(safeStartedDate).dateFolderDDMMYYYY);
         const resolvedOrderFolderName =
-          typeof requestedOrderFolderName === 'string' && requestedOrderFolderName.trim()
-            ? requestedOrderFolderName.trim()
-            : buildDriveOrderFolderName(cleanOrder, cleanResi || cleanScan);
+          buildDriveOrderFolderName(
+            finalPickupOrder,
+            finalPickupResi || cleanScan
+          );
 
         const pickupRecord: ServerPickupRecord = {
           ...buildInstantPickupRecord({
             id: recordId,
-            nomorOrder: cleanOrder,
-            nomorResi: cleanResi,
+            nomorOrder: finalPickupOrder,
+            nomorResi: finalPickupResi,
             namaPetugas: auth.session.nama,
             perangkat: String(perangkat ?? '').trim() || '-',
             nowDate: new Date(),
@@ -5443,7 +5469,7 @@ async function startServer() {
     } = req.body || {};
 
     const rawOrder = String(nomorOrder || '').trim();
-    const cleanResi = String(nomorResi || '').trim();
+    let cleanResi = String(nomorResi || '').trim();
     const cleanScan = String(scannedCode || rawOrder || cleanResi).trim();
     if (!rawOrder && !cleanResi && !cleanScan) {
       return res.status(400).json({
@@ -5451,17 +5477,32 @@ async function startServer() {
         message: 'Nomor Order atau Nomor Resi retur wajib diisi.',
       });
     }
-    // Jika hanya resi yang discan, cari Nomor Order pasangannya di Data Packing agar folder Drive tergabung di #<nomorOrder>
+    // Cari Nomor Order & tanggal packing asal dari serverDataPackingRows agar folder Drive Retur langsung menyatu ke #<NomorOrder>
     let cleanOrder = rawOrder;
-    if (!cleanOrder && (cleanResi || cleanScan)) {
-      const lookupLower = (cleanResi || cleanScan).toLowerCase();
-      const matchedPacking = serverDataPackingRows.find(
-        (r) =>
-          (r.nomorResi && r.nomorResi.trim().toLowerCase() === lookupLower) ||
-          (r.nomorOrder && r.nomorOrder.trim().toLowerCase() === lookupLower)
-      );
-      if (matchedPacking && matchedPacking.nomorOrder) {
-        cleanOrder = matchedPacking.nomorOrder.trim();
+    let matchedPackingDateForRetur = '';
+    const lookupLower = (cleanOrder || cleanResi || cleanScan).toLowerCase();
+    if (lookupLower) {
+      const matchedPacking = serverDataPackingRows.find((r) => {
+        const rOrd = String(r.nomorOrder || '').trim().toLowerCase();
+        const rResiTokens = extractNormalizedCodeTokens(r.nomorResi).map((t) =>
+          t.toLowerCase()
+        );
+        return (
+          (rOrd && rOrd === lookupLower) ||
+          (cleanResi && rResiTokens.includes(cleanResi.toLowerCase())) ||
+          rResiTokens.includes(lookupLower)
+        );
+      });
+      if (matchedPacking) {
+        if (!cleanOrder && matchedPacking.nomorOrder) {
+          cleanOrder = matchedPacking.nomorOrder.trim();
+        }
+        if (!cleanResi && matchedPacking.nomorResi) {
+          cleanResi = matchedPacking.nomorResi.trim();
+        }
+        if (matchedPacking.tanggalPacking) {
+          matchedPackingDateForRetur = matchedPacking.tanggalPacking.trim();
+        }
       }
     }
 
@@ -5645,7 +5686,9 @@ async function startServer() {
                 namaPetugas: auth.session.nama,
                 tanggalRetur,
                 jamRetur,
-                dateFolder: getWibDateTimeParts(now).dateFolderDDMMYYYY,
+                dateFolder:
+                  matchedPackingDateForRetur ||
+                  getWibDateTimeParts(now).dateFolderDDMMYYYY,
                 orderFolderName: buildDriveOrderFolderName(
                   cleanOrder,
                   cleanResi || cleanScan

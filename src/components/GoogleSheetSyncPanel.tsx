@@ -785,7 +785,7 @@ export const GoogleSheetSyncPanel: React.FC<GoogleSheetSyncPanelProps> = ({
                     value={newSheetTitle}
                     onChange={(e) => setNewSheetTitle(e.target.value)}
                     placeholder="PackBukti - Data Gudang"
-                    className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                    className="flex-1 min-w-0 w-full min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
                   />
                   <button
                     type="button"
@@ -820,7 +820,7 @@ export const GoogleSheetSyncPanel: React.FC<GoogleSheetSyncPanelProps> = ({
                     value={sheetUrlInput}
                     onChange={(e) => setSheetUrlInput(e.target.value)}
                     placeholder="https://docs.google.com/spreadsheets/d/..."
-                    className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                    className="flex-1 min-w-0 w-full min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
                   />
                   <button
                     type="button"

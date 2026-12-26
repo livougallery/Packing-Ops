@@ -76,10 +76,11 @@ const WASM_DEEP_OPTIONS: ReaderOptions = {
 };
 
 // Mode multi-barcode (untuk Smart Re-Scan Stop pada label Shopee Instant yang punya 1D + QR sekaligus)
+// Pass 1 tanpa rotasi (~25ms) agar tetap ringan saat rekaman berjalan; Pass 2 (WASM_DEEP_OPTIONS) otomatis menangani rotasi bila perlu.
 const WASM_MULTI_FAST_OPTIONS: ReaderOptions = {
   formats: SUPPORTED_WASM_FORMATS,
   tryHarder: false,
-  tryRotate: true,
+  tryRotate: false,
   tryInvert: false,
   tryDownscale: true,
   maxNumberOfSymbols: 4,

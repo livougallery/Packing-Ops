@@ -407,7 +407,9 @@ export function evaluatePackingComparison(
     .map((item) => sanitizePackingItem(item))
     .filter((i): i is PackingItemSpec => i !== null);
 
-  if (options?.isUnclear || labelItems.length === 0) {
+  // Jika AI sudah berhasil membaca stiker/barang di kamera (detectedItems.length > 0),
+  // tetap lanjutkan evaluasi perbandingan walau AI menandai isUnclear (mis. karena ada plastik lain buram di background).
+  if (labelItems.length === 0 || (options?.isUnclear && detectedItems.length === 0)) {
     return {
       status: 'unclear',
       summary:
@@ -853,8 +855,11 @@ export function getMatchedLabelItemIndices(
 export function buildMismatchSignature(
   result: PackingVerificationResult | null | undefined
 ): string {
-  if (!result || result.status !== 'mismatch' || !result.mismatches.length) {
+  if (!result || result.status !== 'mismatch') {
     return '';
+  }
+  if (!result.mismatches.length) {
+    return normalizeTextToken(result.summary) || 'mismatch';
   }
   return result.mismatches
     .map((m) => `${m.field}:${normalizeTextToken(m.labelValue)}=>${normalizeTextToken(m.detectedValue)}`)

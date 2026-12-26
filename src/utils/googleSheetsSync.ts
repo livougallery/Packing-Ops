@@ -181,7 +181,7 @@ export interface GoogleSheetConnectionInfo {
   syncedTabs: string[];
 }
 
-export const EXPECTED_GAS_SCHEMA_VERSION = '2026-12-v9';
+export const EXPECTED_GAS_SCHEMA_VERSION = '2026-12-v10';
 
 export interface GasSchemaStatus {
   checked: boolean;

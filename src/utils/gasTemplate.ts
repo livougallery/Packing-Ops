@@ -22,7 +22,7 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * PACKBUKTI - GOOGLE APPS SCRIPT BACKEND (WEB APP)
  * Sistem Rekam Video Bukti Packing E-Commerce Berbasis Scan Barcode
  * ============================================================================
- * [PENANDA PERUBAHAN UTAMA - v2026-12-v9]:
+ * [PENANDA PERUBAHAN UTAMA - v2026-12-v10]:
  * 1. Tab Google Sheet (8 Tab):
  *    - "Data Packing" (9 Kolom: Nomor Order, Nomor Resi, Nama Packer, Tanggal Packing, Jam Packing, Link Video, Perangkat, Product, Ceklis Produk)
  *    - "Data Pickup" (9 Kolom: Nomor Order, Nomor Resi, Jenis Pickup, Waktu Pickup, Tanggal Pickup, Jam Pickup, Nama Petugas, Perangkat, Link Bukti Pickup)
@@ -32,15 +32,16 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  *    - "Log Kejadian" (6 Kolom)
  *    - "Pola Nomor" (6 Kolom: Jenis, Nama Pola, Awalan, Panjang, Format, Aktif)
  *    - "Daftar Perangkat" (3 Kolom)
- * 2. Struktur Folder Google Drive:
- *    - Root/DD-MM-YYYY/No. Order #xxxx/[No_Order]_PACKING_[PIC] & [No_Order]_PICKUP_[PIC]
+ * 2. Struktur Folder Google Drive Terpadu (Tanpa Folder Retur Terpisah):
+ *    - Root/DD/MM/YYYY/#<NomorOrder>/ (menyatu untuk Video Packing, Video Pickup Instant, Foto Retur & Video Retur)
+ *    - Otomatis mencari folder #<NomorOrder> yang sudah ada (walau beda tanggal) agar file Pickup & Retur langsung masuk ke folder order yang sama.
  * 3. Penulisan Data Packing & Pickup: kolom yang tidak diketahui dibiarkan KOSONG ("") dan
  *    Kolom A & B selalu diformat sebagai teks biasa (@) agar angka diawali 0 atau
  *    15+ digit tersimpan utuh.
  * ============================================================================
  */
 
-const GAS_SCHEMA_VERSION = "2026-12-v9";
+const GAS_SCHEMA_VERSION = "2026-12-v10";
 const ROOT_DRIVE_FOLDER_ID = "1YBW-p8zSw0J8BpaWIY_1r8AvpqqC0ygl"; // Folder Google Drive Rekaman_Packing_ECommerce
 const DEFAULT_ROOT_FOLDER_NAME = "Rekaman_Packing_ECommerce";
 
@@ -406,10 +407,16 @@ function doPost(e) {
         metaInit.driveRootFolderName || "",
         metaInit.driveRootFolderId || ""
       );
-      const dateFolderNameInit = normalizeDateFolderDDMMYYYYInGas(metaInit.dateFolder || "");
-      const dateFolderInit = getOrCreateSubFolder(rootFolderInit, dateFolderNameInit);
-      const orderFolderNameInit = sanitizeFolderName(String(metaInit.orderFolderName || buildDriveOrderFolderNameInGas(metaInit.nomorOrder, metaInit.nomorResi || metaInit.scannedCode)));
-      const orderFolderInit = getOrCreateSubFolder(dateFolderInit, orderFolderNameInit);
+      const resolvedInitFolder = resolveUnifiedOrderFolderInGas(
+        rootFolderInit,
+        metaInit.dateFolder || "",
+        metaInit.nomorOrder || "",
+        metaInit.nomorResi || metaInit.scannedCode || "",
+        metaInit.orderFolderName || ""
+      );
+      const dateFolderNameInit = resolvedInitFolder.dateFolderName;
+      const orderFolderNameInit = resolvedInitFolder.orderFolderName;
+      const orderFolderInit = resolvedInitFolder.orderFolder;
 
       const driveInitResp = UrlFetchApp.fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable", {
         method: "post",
@@ -580,10 +587,16 @@ function doPost(e) {
       meta.driveRootFolderName || "",
       meta.driveRootFolderId || ""
     );
-    const dateFolderName = normalizeDateFolderDDMMYYYYInGas(meta.dateFolder || "");
-    const dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
-    const orderFolderName = sanitizeFolderName(String(meta.orderFolderName || buildDriveOrderFolderNameInGas(meta.nomorOrder, meta.nomorResi || meta.scannedCode)));
-    const orderFolder = getOrCreateSubFolder(dateFolder, orderFolderName);
+    const resolvedPackFolder = resolveUnifiedOrderFolderInGas(
+      rootFolder,
+      meta.dateFolder || "",
+      meta.nomorOrder || "",
+      meta.nomorResi || meta.scannedCode || "",
+      meta.orderFolderName || ""
+    );
+    const dateFolderName = resolvedPackFolder.dateFolderName;
+    const orderFolderName = resolvedPackFolder.orderFolderName;
+    const orderFolder = resolvedPackFolder.orderFolder;
 
     if (base64Video && base64Video.length > 0) {
       const decodedBytes = safeBase64DecodeInGas(base64Video);
@@ -1198,15 +1211,25 @@ function recordPickupToSheetAndDrive(ss, pData) {
     var fileUrl = String(pData.linkVideo || "").trim();
     var fileId = "";
 
+    // Lengkapi Nomor Order & tanggal packing asal dari tab Data Packing bila pickup discan via Resi
+    var pickupLookup = lookupOrderAndPackingDateInGas(ss, nomorOrder, nomorResi);
+    if (!nomorOrder && pickupLookup.nomorOrder) {
+      nomorOrder = pickupLookup.nomorOrder;
+    }
+
     if (pData.videoBase64 && String(pData.videoBase64).length > 0) {
       var rootFolder = getOrCreateRootFolder(
         pData.driveRootFolderName || "",
         pData.driveRootFolderId || ""
       );
-      var dateFolderName = normalizeDateFolderDDMMYYYYInGas(pData.dateFolder || "");
-      var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
-      var orderFolderName = sanitizeFolderName(String(pData.orderFolderName || buildDriveOrderFolderNameInGas(nomorOrder, nomorResi)));
-      var orderFolder = getOrCreateSubFolder(dateFolder, orderFolderName);
+      var resolvedPickupFolder = resolveUnifiedOrderFolderInGas(
+        rootFolder,
+        pickupLookup.tanggalPacking || pData.dateFolder || "",
+        nomorOrder,
+        nomorResi,
+        pData.orderFolderName || ""
+      );
+      var orderFolder = resolvedPickupFolder.orderFolder;
       var decodedBytes = safeBase64DecodeInGas(String(pData.videoBase64));
       var mimeType = String(pData.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
       var defaultPickupFileName = sanitizeOrderCodeForFileInGas(nomorOrder || nomorResi, "INSTANT") + "_PICKUP_" + sanitizePicForFileInGas(namaPetugas, "Petugas") + (mimeType.toLowerCase().indexOf("mp4") !== -1 ? ".mp4" : ".webm");
@@ -1287,34 +1310,28 @@ function recordReturToSheetAndDrive(ss, rData) {
     var jamRetur = String(rData.jamRetur || Utilities.formatDate(now, "Asia/Jakarta", "HH:mm")).trim();
     var perangkat = String(rData.perangkat || "").trim();
 
-    // Jika nomorOrder kosong (scan lewat Resi), cari Nomor Order di tab Data Packing agar folder Drive menyatu dengan Video Packing
-    if (!nomorOrder && nomorResi) {
-      var sheetPackingLookup = ss.getSheetByName(TAB_DATA_PACKING);
-      if (sheetPackingLookup && sheetPackingLookup.getLastRow() > 1) {
-        var packRows = sheetPackingLookup.getRange(2, 1, sheetPackingLookup.getLastRow() - 1, 2).getDisplayValues();
-        var lowerTargetResi = nomorResi.toLowerCase();
-        for (var li = 0; li < packRows.length; li++) {
-          var rowResiVals = String(packRows[li][1] || "").split(",").map(function(s) { return s.trim().toLowerCase(); });
-          if (rowResiVals.indexOf(lowerTargetResi) !== -1) {
-            var foundOrd = String(packRows[li][0] || "").trim();
-            if (foundOrd && foundOrd !== "-") {
-              nomorOrder = foundOrd;
-              break;
-            }
-          }
-        }
-      }
+    // Cari Nomor Order & tanggal packing asal di Data Packing / Data Pickup agar file Retur
+    // langsung masuk ke folder #<NomorOrder> yang sudah ada (tanpa membuat folder Retur terpisah)
+    var returLookup = lookupOrderAndPackingDateInGas(ss, nomorOrder, nomorResi);
+    if (!nomorOrder && returLookup.nomorOrder) {
+      nomorOrder = returLookup.nomorOrder;
+    }
+    if (!nomorResi && returLookup.nomorResi) {
+      nomorResi = returLookup.nomorResi;
     }
 
     var rootFolder = getOrCreateRootFolder(
       rData.driveRootFolderName || "",
       rData.driveRootFolderId || ""
     );
-    var dateFolderName = normalizeDateFolderDDMMYYYYInGas(rData.dateFolder || "");
-    var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
-    // Simpan langsung ke folder tanggal (dd/mm/yyyy) -> folder nomor order (#xxxxx) menyatu dengan Video Packing & Pickup Instant
-    var itemFolderName = sanitizeFolderName(String(rData.orderFolderName || buildDriveOrderFolderNameInGas(nomorOrder, nomorResi)));
-    var itemFolder = getOrCreateSubFolder(dateFolder, itemFolderName);
+    var resolvedReturFolder = resolveUnifiedOrderFolderInGas(
+      rootFolder,
+      returLookup.tanggalPacking || rData.dateFolder || "",
+      nomorOrder,
+      nomorResi,
+      rData.orderFolderName || ""
+    );
+    var itemFolder = resolvedReturFolder.orderFolder;
 
     var uploadedPhotoUrls = [];
     var incomingPhotos = Array.isArray(rData.photos) ? rData.photos : [];
@@ -2914,6 +2931,19 @@ function buildDriveOrderFolderNameInGas(nomorOrder, fallbackCode) {
   return "#" + resolved;
 }
 
+function sanitizeOrderFolderNameInGas(rawFolderName, nomorOrder, fallbackCode) {
+  var cleanRaw = String(rawFolderName || "").trim();
+  // Hapus awalan lama "No. Order " agar nama folder selalu seragam "#<NomorOrder>"
+  cleanRaw = cleanRaw.replace(/^no\\.?\\s*order\\s+/i, "").trim();
+  if (cleanRaw && cleanRaw !== "#" && cleanRaw !== "#TANPA-ORDER" && cleanRaw !== "TANPA-ORDER") {
+    var codeOnly = sanitizeOrderCodeForFileInGas(cleanRaw, "");
+    if (codeOnly && codeOnly !== "TANPA-ORDER") {
+      return "#" + codeOnly;
+    }
+  }
+  return buildDriveOrderFolderNameInGas(nomorOrder, fallbackCode);
+}
+
 function normalizeDateFolderDDMMYYYYInGas(rawDateFolder) {
   var clean = String(rawDateFolder || "").trim();
   if (/^\\d{2}\\/\\d{2}\\/\\d{4}$/.test(clean)) return clean;
@@ -2922,6 +2952,141 @@ function normalizeDateFolderDDMMYYYYInGas(rawDateFolder) {
   var iso = clean.match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);
   if (iso) return iso[3] + "/" + iso[2] + "/" + iso[1];
   return Utilities.formatDate(new Date(), "Asia/Jakarta", "dd/MM/yyyy");
+}
+
+function lookupOrderAndPackingDateInGas(ss, nomorOrder, nomorResi) {
+  var result = {
+    nomorOrder: String(nomorOrder || "").trim(),
+    nomorResi: String(nomorResi || "").trim(),
+    tanggalPacking: ""
+  };
+  if (result.nomorOrder === "-") result.nomorOrder = "";
+  if (result.nomorResi === "-") result.nomorResi = "";
+  var targetOrderLower = result.nomorOrder.replace(/^#+/, "").toLowerCase();
+  var targetResiLower = result.nomorResi.replace(/^#+/, "").toLowerCase();
+  if (!targetOrderLower && !targetResiLower) return result;
+
+  var sheetPacking = ss.getSheetByName(TAB_DATA_PACKING);
+  if (sheetPacking && sheetPacking.getLastRow() > 1) {
+    var lastCol = Math.max(4, sheetPacking.getLastColumn());
+    var headers = sheetPacking.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
+    var colOrder = findColumnIndexByHeader(headers, ["nomor order", "no order", "order"]) || 1;
+    var colResi = findColumnIndexByHeader(headers, ["nomor resi", "no resi", "resi"]) || 2;
+    var colTanggal = findColumnIndexByHeader(headers, ["tanggal packing", "tgl packing", "tanggal"]) || 4;
+    var rows = sheetPacking.getRange(2, 1, sheetPacking.getLastRow() - 1, lastCol).getDisplayValues();
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var rOrd = String(rows[i][colOrder - 1] || "").trim();
+      var rResi = String(rows[i][colResi - 1] || "").trim();
+      var rTgl = String(rows[i][colTanggal - 1] || "").trim();
+      var ordMatch = targetOrderLower && rOrd && rOrd.replace(/^#+/, "").toLowerCase() === targetOrderLower;
+      var resiTokens = rResi ? rResi.split(",").map(function(s) { return s.trim().replace(/^#+/, "").toLowerCase(); }) : [];
+      var resiMatch = targetResiLower && resiTokens.indexOf(targetResiLower) !== -1;
+      if (ordMatch || resiMatch) {
+        if (!result.nomorOrder && rOrd && rOrd !== "-") result.nomorOrder = rOrd;
+        if (!result.nomorResi && rResi && rResi !== "-") result.nomorResi = rResi;
+        if (rTgl && rTgl !== "-") result.tanggalPacking = rTgl;
+        return result;
+      }
+    }
+  }
+  return result;
+}
+
+function findMatchingOrderFolderInDateFolderInGas(dateFolder, candidateNames) {
+  for (var c = 0; c < candidateNames.length; c++) {
+    var name = candidateNames[c];
+    if (!name) continue;
+    var iter = dateFolder.getFoldersByName(name);
+    if (iter.hasNext()) {
+      return iter.next();
+    }
+  }
+  return null;
+}
+
+function resolveUnifiedOrderFolderInGas(rootFolder, preferredDateRaw, nomorOrder, nomorResi, explicitOrderFolderName) {
+  var primaryOrderFolderName = sanitizeOrderFolderNameInGas(explicitOrderFolderName, nomorOrder, nomorResi);
+  var candidateNames = [primaryOrderFolderName];
+  var cleanOrdName = nomorOrder ? buildDriveOrderFolderNameInGas(nomorOrder, "") : "";
+  var cleanResiName = nomorResi ? buildDriveOrderFolderNameInGas(nomorResi, "") : "";
+  if (cleanOrdName && candidateNames.indexOf(cleanOrdName) === -1) {
+    candidateNames.push(cleanOrdName);
+  }
+  if (cleanResiName && candidateNames.indexOf(cleanResiName) === -1) {
+    candidateNames.push(cleanResiName);
+  }
+  // Kompatibilitas mundur: jika sebelumnya sempat ada folder "No. Order #<kode>", tetap temukan dan gabungkan
+  if (primaryOrderFolderName && primaryOrderFolderName !== "#TANPA-ORDER") {
+    candidateNames.push("No. Order " + primaryOrderFolderName);
+  }
+
+  var preferredSlash = normalizeDateFolderDDMMYYYYInGas(preferredDateRaw || "");
+  var preferredDash = preferredSlash.replace(/\\//g, "-");
+  var checkedDateIds = {};
+
+  // 1. Cek cepat pada folder tanggal tujuan (format dd/mm/yyyy maupun dd-mm-yyyy yang sudah ada)
+  var preferredDateVariants = [preferredSlash, preferredDash];
+  for (var pv = 0; pv < preferredDateVariants.length; pv++) {
+    var dIter = rootFolder.getFoldersByName(preferredDateVariants[pv]);
+    while (dIter.hasNext()) {
+      var df = dIter.next();
+      checkedDateIds[df.getId()] = true;
+      var foundInPref = findMatchingOrderFolderInDateFolderInGas(df, candidateNames);
+      if (foundInPref) {
+        return {
+          dateFolder: df,
+          orderFolder: foundInPref,
+          dateFolderName: df.getName(),
+          orderFolderName: foundInPref.getName()
+        };
+      }
+    }
+  }
+
+  // 2. Cari di seluruh folder tanggal yang sudah ada di root Drive agar file Retur/Pickup
+  //    langsung masuk ke folder #<NomorOrder> yang sudah dibuat saat Packing (walau beda tanggal)
+  if (primaryOrderFolderName !== "#TANPA-ORDER") {
+    var allChildFolders = rootFolder.getFolders();
+    while (allChildFolders.hasNext()) {
+      var childFolder = allChildFolders.next();
+      var childId = childFolder.getId();
+      if (checkedDateIds[childId]) continue;
+      var childName = String(childFolder.getName() || "").trim();
+      if (!/^\\d{2}[\\/\\-]\\d{2}[\\/\\-]\\d{4}$/.test(childName) && !/^\\d{4}-\\d{2}-\\d{2}$/.test(childName)) {
+        continue;
+      }
+      var foundInOtherDate = findMatchingOrderFolderInDateFolderInGas(childFolder, candidateNames);
+      if (foundInOtherDate) {
+        return {
+          dateFolder: childFolder,
+          orderFolder: foundInOtherDate,
+          dateFolderName: childFolder.getName(),
+          orderFolderName: foundInOtherDate.getName()
+        };
+      }
+    }
+  }
+
+  // 3. Belum ada folder order yang cocok -> gunakan folder tanggal hari ini/tujuan (utamakan yang sudah ada agar tidak ganda)
+  var targetDateFolder = null;
+  var existingSlash = rootFolder.getFoldersByName(preferredSlash);
+  if (existingSlash.hasNext()) {
+    targetDateFolder = existingSlash.next();
+  } else {
+    var existingDash = rootFolder.getFoldersByName(preferredDash);
+    if (existingDash.hasNext()) {
+      targetDateFolder = existingDash.next();
+    } else {
+      targetDateFolder = rootFolder.createFolder(preferredSlash);
+    }
+  }
+  var createdOrderFolder = getOrCreateSubFolder(targetDateFolder, primaryOrderFolderName);
+  return {
+    dateFolder: targetDateFolder,
+    orderFolder: createdOrderFolder,
+    dateFolderName: targetDateFolder.getName(),
+    orderFolderName: createdOrderFolder.getName()
+  };
 }
 
 function jsonResponse(obj) {

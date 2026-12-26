@@ -262,5 +262,17 @@ test('extracts sizes cleanly and flags wrong product or wrong size on printed pr
   );
   assert.equal(partialStickerWrong.status, 'mismatch');
   assert.ok(partialStickerWrong.mismatches.some((m) => m.field === 'product'));
+
+  // Kasus nyata stiker di depan kamera (Ettea T-Shirt / beauty black . one size) vs POS (Elodie Top Black / S)
+  // Walau AI mengirim isUnclear=true karena ada plastik/stiker buram di background, mismatch WAJIB tetap menyala!
+  const stackedBagMismatch = evaluatePackingComparison(
+    [{ productName: 'Elodie Top', color: 'Black / S', qty: 1 }],
+    [{ productName: 'Ettea T-Shirt', color: 'beauty black', size: 'one size', qty: 1 }],
+    { autoCheck: true, isUnclear: true }
+  );
+  assert.equal(stackedBagMismatch.status, 'mismatch');
+  assert.ok(stackedBagMismatch.mismatches.some((m) => m.field === 'product'));
+  assert.ok(stackedBagMismatch.mismatches.some((m) => m.field === 'size'));
+  assert.ok(buildMismatchSignature(stackedBagMismatch).length > 0);
 });
 

@@ -1754,7 +1754,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div
                     data-testid="pickup-rec-timer-badge"
-                    className="inline-flex items-center gap-2 bg-neutral-950/85 backdrop-blur-md border border-red-500/80 px-3 py-1.5 rounded-full text-sm text-white shadow-lg"
+                    className="inline-flex items-center gap-2 bg-neutral-950/85 backdrop-blur-md border border-red-500/80 px-3 py-1.5 rounded-full text-sm text-white shadow-lg shrink-0 whitespace-nowrap"
                   >
                     <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse shrink-0" />
                     <span className="font-bold tracking-wide">REC</span>
@@ -1766,7 +1766,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex flex-col items-end gap-1 min-w-0">
+                  <div className="flex flex-col items-end gap-1 min-w-0 shrink-0">
                     <span
                       data-testid="pickup-device-label"
                       className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
@@ -1775,7 +1775,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
                     </span>
                     <span
                       data-testid="pickup-live-wib-timestamp"
-                      className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums"
+                      className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
                     >
                       {liveWibClock}
                     </span>

@@ -250,12 +250,22 @@ export const ReturView: React.FC<ReturViewProps> = ({
   void onRefreshReturs;
 
   const timestampPipelineRef = useRef<TimestampedRecordingPipeline | null>(null);
+  const stageTransitionTimerRef = useRef<number | null>(null);
   const [liveWibClock, setLiveWibClock] = useState<string>(() =>
     formatVideoTimestampWib(new Date())
   );
 
   useEffect(() => {
-    if (viewMode !== 'capture' || captureStage !== 'unboxing_video') return;
+    return () => {
+      if (stageTransitionTimerRef.current !== null) {
+        window.clearTimeout(stageTransitionTimerRef.current);
+        stageTransitionTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (viewMode !== 'capture' || captureStage === 'summary') return;
     setLiveWibClock(formatVideoTimestampWib(new Date()));
     const id = window.setInterval(() => {
       setLiveWibClock(formatVideoTimestampWib(new Date()));
@@ -278,10 +288,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
     }, 3400);
   }, []);
 
-  // Pastikan parent tahu bila sedang merekam atau di kamera fullscreen video unboxing agar bottom nav tersembunyi
+  // Pastikan parent tahu bila sedang di mode kamera fullscreen retur (foto awal, video unboxing, foto akhir) agar bottom nav tersembunyi
   useEffect(() => {
     onRecordingStateChange?.(
-      isRecordingVideo || (viewMode === 'capture' && captureStage === 'unboxing_video')
+      isRecordingVideo || (viewMode === 'capture' && captureStage !== 'summary')
     );
     return () => {
       onRecordingStateChange?.(false);
@@ -804,8 +814,14 @@ export const ReturView: React.FC<ReturViewProps> = ({
             hasVideo: hasVid,
           });
           if (nextStage !== 'initial_photos') {
-            window.setTimeout(() => {
-              setCaptureStage(nextStage);
+            if (stageTransitionTimerRef.current !== null) {
+              window.clearTimeout(stageTransitionTimerRef.current);
+            }
+            stageTransitionTimerRef.current = window.setTimeout(() => {
+              stageTransitionTimerRef.current = null;
+              setCaptureStage((curr) =>
+                curr === 'initial_photos' ? nextStage : curr
+              );
               setCaptureMode(nextStage === 'unboxing_video' ? 'video' : 'photo');
               showToast(
                 'success',
@@ -1036,8 +1052,17 @@ export const ReturView: React.FC<ReturViewProps> = ({
     );
     setDraftVideoDuration(1);
 
-    if (captureStageRef.current === 'unboxing_video') {
-      window.setTimeout(() => {
+    if (stageTransitionTimerRef.current !== null) {
+      window.clearTimeout(stageTransitionTimerRef.current);
+      stageTransitionTimerRef.current = null;
+    }
+    if (
+      captureStageRef.current === 'unboxing_video' ||
+      draftPhotos.filter((p) => p.stage === 'before').length >=
+        RETUR_INITIAL_PHOTO_TARGET
+    ) {
+      stageTransitionTimerRef.current = window.setTimeout(() => {
+        stageTransitionTimerRef.current = null;
         setCaptureStage('after_photos');
         setCaptureMode('photo');
         showToast('success', 'Video unboxing siap! Lanjut foto barang setelah unboxing.');
@@ -1222,10 +1247,15 @@ export const ReturView: React.FC<ReturViewProps> = ({
                     type="button"
                     data-testid="retur-back-btn"
                     onClick={() => {
+                      if (stageTransitionTimerRef.current !== null) {
+                        window.clearTimeout(stageTransitionTimerRef.current);
+                        stageTransitionTimerRef.current = null;
+                      }
                       stopCaptureCamera();
-                      setViewMode('list');
+                      setCaptureStage('initial_photos');
+                      setCaptureMode('photo');
                     }}
-                    aria-label="Kembali ke daftar retur"
+                    aria-label="Kembali ke foto awal"
                     className="h-10 px-3 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
                     <ArrowLeft className="w-4 h-4" />
@@ -1318,6 +1348,221 @@ export const ReturView: React.FC<ReturViewProps> = ({
       );
     }
 
+    // =========================================================================
+    // TAHAP 1 & TAHAP 3 — KAMERA FOTO FULLSCREEN (SAMA SEPERTI VIDEO UNBOXING & PACKING)
+    // =========================================================================
+    if (captureStage === 'initial_photos' || captureStage === 'after_photos') {
+      const isInitialPhotoStage = captureStage === 'initial_photos';
+      const stageBadgeLabel = isInitialPhotoStage ? 'Tahap 1 / 4' : 'Tahap 3 / 4';
+      return (
+        <div
+          data-testid="retur-capture-workspace"
+          data-retur-stage={captureStage}
+          className="fixed inset-0 z-50 w-screen h-dvh bg-black overflow-hidden"
+        >
+          <input
+            ref={photoFileInputRef}
+            data-testid="retur-photo-file-input"
+            type="file"
+            accept="image/*"
+            multiple
+            onChange={(e) => void handlePhotoFilesSelected(e)}
+            className="hidden"
+          />
+
+          {/* Kamera Foto Fullscreen Edge-to-Edge */}
+          <video
+            ref={captureVideoRef}
+            autoPlay
+            playsInline
+            muted
+            className={`w-full h-full object-cover ${cameraError ? 'hidden' : 'block'}`}
+          />
+
+          {/* Kilatan shutter singkat saat tombol jepret ditekan */}
+          {shutterFlash && (
+            <div className="absolute inset-0 z-10 bg-white/80 pointer-events-none transition-opacity" />
+          )}
+
+          {/* Fallback jika kamera gagal dibuka */}
+          {cameraError && (
+            <div className="absolute inset-0 z-10 bg-neutral-950 flex flex-col items-center justify-center gap-3 p-6 text-center">
+              <CameraOff className="w-10 h-10 text-neutral-400" />
+              <p className="text-xs sm:text-sm text-neutral-300 max-w-sm leading-relaxed">
+                {cameraError}
+              </p>
+              <button
+                type="button"
+                onClick={() => setCameraRetryKey((k) => k + 1)}
+                className="h-10 px-4 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Coba Kamera Lagi</span>
+              </button>
+            </div>
+          )}
+
+          {/* Overlay Fullscreen Atas + Bawah (aman di bawah Dynamic Island & Home Bar iPhone) */}
+          <div
+            data-testid="retur-fullscreen-photo-overlay"
+            className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
+          >
+            {/* Scrim Atas: Tombol Kembali + Tahap X/4 + Jam WIB */}
+            <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5 pointer-events-auto">
+              <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  data-testid="retur-back-btn"
+                  onClick={() => {
+                    if (stageTransitionTimerRef.current !== null) {
+                      window.clearTimeout(stageTransitionTimerRef.current);
+                      stageTransitionTimerRef.current = null;
+                    }
+                    stopCaptureCamera();
+                    if (isInitialPhotoStage) {
+                      setViewMode('list');
+                    } else {
+                      setCaptureStage('unboxing_video');
+                      setCaptureMode('video');
+                    }
+                  }}
+                  aria-label={
+                    isInitialPhotoStage
+                      ? 'Kembali ke daftar retur'
+                      : 'Kembali ke video unboxing'
+                  }
+                  className="h-10 px-3 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Kembali</span>
+                </button>
+
+                <div className="flex flex-col items-end gap-1 min-w-0 shrink-0">
+                  <span
+                    data-testid="retur-stage-indicator"
+                    className="text-[11px] font-bold text-neutral-100 bg-neutral-950/80 backdrop-blur-md border border-white/20 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
+                  >
+                    {stageBadgeLabel}
+                  </span>
+                  <span
+                    data-testid="retur-live-wib-timestamp"
+                    className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
+                  >
+                    {liveWibClock}
+                  </span>
+                </div>
+              </div>
+
+              {formError && (
+                <div
+                  data-testid="retur-form-error"
+                  role="alert"
+                  className="max-w-md mx-auto w-full px-3 py-2 rounded-xl bg-red-950/90 border border-red-500/70 text-red-100 text-xs font-medium flex items-start gap-2 shadow-xl"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{formError}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Scrim Bawah: Progress Foto + Info Order/Resi + Tombol Jepret & Upload */}
+            <div className="w-full bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+18px),1.5rem)] pointer-events-auto">
+              <div className="max-w-md mx-auto w-full space-y-2.5">
+                {/* Progress 3 Slot Foto Awal (khusus Tahap 1) */}
+                {isInitialPhotoStage && (
+                  <div className="flex items-center gap-2">
+                    {[0, 1, 2].map((slotIdx) => {
+                      const filled = Boolean(beforePhotos[slotIdx]);
+                      return (
+                        <div
+                          key={slotIdx}
+                          data-testid={`retur-initial-slot-${slotIdx + 1}`}
+                          className={`flex-1 h-8 rounded-lg backdrop-blur-md border text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                            filled
+                              ? 'bg-emerald-500/30 border-emerald-400/70 text-emerald-200'
+                              : 'bg-neutral-950/60 border-white/20 text-white/75'
+                          }`}
+                        >
+                          {filled ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <Camera className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span>Foto {slotIdx + 1}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Info Nomor Resi / Order */}
+                <div className="bg-neutral-500/35 backdrop-blur-md border border-white/25 rounded-xl px-3.5 py-2.5 shadow-sm flex items-center justify-between gap-2 text-xs">
+                  <span className="text-white/85 font-medium shrink-0">
+                    {activeDetectedLabel}
+                  </span>
+                  <span
+                    data-testid="retur-active-identifier"
+                    className="font-mono font-bold text-emerald-300 truncate"
+                  >
+                    {activeNomorResi || activeNomorOrder || activeScannedCode}
+                  </span>
+                </div>
+
+                {/* Tombol Selesai & Tampilkan Semua (khusus Tahap 3 setelah >= 1 foto akhir) */}
+                {!isInitialPhotoStage && afterPhotos.length >= 1 && (
+                  <button
+                    type="button"
+                    data-testid="retur-reveal-summary-btn"
+                    onClick={() => {
+                      stopCaptureCamera();
+                      setCaptureStage('summary');
+                    }}
+                    className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-xl cursor-pointer transition-all"
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>Selesai &amp; Tampilkan Semua ({afterPhotos.length} Foto Akhir)</span>
+                  </button>
+                )}
+
+                {/* Tombol Aksi Utama: Jepret Foto & Upload Foto */}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="retur-snap-photo-btn"
+                    onClick={handleSnapPhoto}
+                    disabled={
+                      Boolean(cameraError) ||
+                      (isInitialPhotoStage &&
+                        beforePhotos.length >= RETUR_INITIAL_PHOTO_TARGET)
+                    }
+                    className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 active:scale-[0.99] disabled:opacity-45 text-white font-bold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer shadow-lg transition-all"
+                  >
+                    <Camera className="w-4 h-4 shrink-0" />
+                    <span>
+                      {isInitialPhotoStage
+                        ? `Jepret Foto (${Math.min(beforePhotos.length + 1, RETUR_INITIAL_PHOTO_TARGET)}/${RETUR_INITIAL_PHOTO_TARGET})`
+                        : afterPhotos.length > 0
+                        ? `Tambah Foto (${afterPhotos.length})`
+                        : 'Jepret Foto Akhir'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="retur-upload-photo-btn"
+                    onClick={() => photoFileInputRef.current?.click()}
+                    className="min-h-[48px] px-4 py-2.5 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 border border-white/25 text-white font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    <Upload className="w-4 h-4 shrink-0" />
+                    <span>Upload Foto</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div
         data-testid="retur-capture-workspace"
@@ -1325,7 +1570,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
         className="flex-1 min-h-0 h-full w-full overflow-y-auto overscroll-contain"
       >
         <div className="max-w-5xl mx-auto w-full space-y-4 pb-6">
-          {/* Baris Header Ringkas: Tombol Kembali + Identitas Order/Resi + Tahap X / 4 saja */}
+          {/* Baris Header Ringkas: Tombol Kembali + Identitas Order/Resi + Tahap 4 / 4 */}
           <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
@@ -1369,13 +1614,13 @@ export const ReturView: React.FC<ReturViewProps> = ({
             </div>
           </div>
 
-          {/* Input file tersembunyi untuk foto & video */}
+          {/* Input file tersembunyi untuk foto & video (untuk tombol Tambah Foto / Ganti Video di Tahap 4) */}
           <input
             ref={photoFileInputRef}
             data-testid="retur-photo-file-input"
             type="file"
             accept="image/*"
-            multiple={captureStage !== 'after_photos' ? true : true}
+            multiple
             onChange={(e) => void handlePhotoFilesSelected(e)}
             className="hidden"
           />
@@ -1388,185 +1633,11 @@ export const ReturView: React.FC<ReturViewProps> = ({
             className="hidden"
           />
 
-          {/* TAHAP 1 & 3: FOKUS KAMERA FOTO (TAHAP 2 VIDEO FULLSCREEN, MEDIA LENGKAP DI TAHAP 4) */}
-          {captureStage !== 'summary' ? (
-            <div className="max-w-3xl mx-auto w-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl overflow-hidden shadow-xs">
-              {/* Banner Instruksi Tahap Aktif */}
-              <div className="px-4 py-3.5 border-b border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2">
-                <div className="space-y-0.5">
-                  <div className="text-sm font-bold text-neutral-900 dark:text-white">
-                    {captureStage === 'initial_photos' &&
-                      `Ambil 3 Foto Awal (${beforePhotos.length}/${RETUR_INITIAL_PHOTO_TARGET})`}
-                    {captureStage === 'after_photos' &&
-                      `Ambil Foto Setelah Unboxing (${afterPhotos.length} diambil)`}
-                  </div>
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                    {captureStage === 'initial_photos' &&
-                      'Foto kondisi paket sebelum dibuka sebanyak 3x, setelah lengkap otomatis lanjut ke video unboxing.'}
-                    {captureStage === 'after_photos' &&
-                      'Ambil foto barang setelah paket dibuka, lalu klik Selesai untuk menampilkan semua bukti.'}
-                  </p>
-                </div>
-
-                {cameraError && (
-                  <button
-                    type="button"
-                    onClick={() => setCameraRetryKey((k) => k + 1)}
-                    className="h-9 px-3 rounded-lg text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Coba Kamera</span>
-                  </button>
-                )}
-              </div>
-
-              {/* Progress Slot Khusus Tahap 1 (3x Foto Awal) */}
-              {captureStage === 'initial_photos' && (
-                <div className="px-4 py-2.5 bg-neutral-50 dark:bg-neutral-950/60 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 flex-1">
-                    {[0, 1, 2].map((slotIdx) => {
-                      const filled = Boolean(beforePhotos[slotIdx]);
-                      return (
-                        <div
-                          key={slotIdx}
-                          data-testid={`retur-initial-slot-${slotIdx + 1}`}
-                          className={`flex-1 h-9 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
-                            filled
-                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-400'
-                              : 'bg-white dark:bg-neutral-900 border-neutral-200 dark:border-neutral-800 text-neutral-400'
-                          }`}
-                        >
-                          {filled ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          ) : (
-                            <Camera className="w-3.5 h-3.5 shrink-0" />
-                          )}
-                          <span>Foto {slotIdx + 1}</span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Viewfinder Kamera */}
-              <div className="relative aspect-[4/3] sm:aspect-video bg-neutral-950 flex items-center justify-center overflow-hidden">
-                <video
-                  ref={captureVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className={`w-full h-full object-cover ${cameraError ? 'hidden' : 'block'}`}
-                />
-
-                {shutterFlash && (
-                  <div className="absolute inset-0 bg-white/80 pointer-events-none transition-opacity" />
-                )}
-
-                {cameraError && (
-                  <div className="p-6 text-center max-w-sm space-y-2">
-                    <CameraOff className="w-9 h-9 text-neutral-500 mx-auto" />
-                    <p className="text-xs text-neutral-300 leading-relaxed">
-                      {cameraError}
-                    </p>
-                  </div>
-                )}
-
-                {isRecordingVideo && (
-                  <div
-                    data-testid="retur-rec-timer"
-                    className="absolute top-3 left-3 px-3 py-1.5 rounded-full bg-red-600/90 text-white text-xs font-mono font-bold tabular-nums inline-flex items-center gap-2 shadow-md"
-                  >
-                    <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-                    <span>REC {formatDurationMMSS(recordingSeconds)}</span>
-                  </div>
-                )}
-              </div>
-
-              {formError && (
-                <div
-                  data-testid="retur-form-error"
-                  role="alert"
-                  className="mx-4 mt-3 px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 text-xs font-medium flex items-start gap-2"
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{formError}</span>
-                </div>
-              )}
-
-              {/* Kontrol Aksi Kamera Sesuai Tahap */}
-              <div className="p-4 flex flex-wrap items-center justify-between gap-3 bg-neutral-50 dark:bg-neutral-950/60 border-t border-neutral-200 dark:border-neutral-800">
-                {captureStage === 'initial_photos' && (
-                  <>
-                    <button
-                      type="button"
-                      data-testid="retur-snap-photo-btn"
-                      onClick={handleSnapPhoto}
-                      disabled={Boolean(cameraError) || beforePhotos.length >= RETUR_INITIAL_PHOTO_TARGET}
-                      className="flex-1 min-w-[160px] min-h-[46px] px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 active:scale-[0.99] disabled:opacity-45 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
-                    >
-                      <Camera className="w-4 h-4 shrink-0" />
-                      <span>
-                        Jepret Foto ({Math.min(beforePhotos.length + 1, RETUR_INITIAL_PHOTO_TARGET)}/{RETUR_INITIAL_PHOTO_TARGET})
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="retur-upload-photo-btn"
-                      onClick={() => photoFileInputRef.current?.click()}
-                      className="min-h-[46px] px-4 py-2.5 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
-                    >
-                      <Upload className="w-4 h-4 shrink-0" />
-                      <span>Upload Foto</span>
-                    </button>
-                  </>
-                )}
-
-                {captureStage === 'after_photos' && (
-                  <>
-                    <button
-                      type="button"
-                      data-testid="retur-snap-photo-btn"
-                      onClick={handleSnapPhoto}
-                      disabled={Boolean(cameraError)}
-                      className="flex-1 min-w-[160px] min-h-[46px] px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 active:scale-[0.99] disabled:opacity-45 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
-                    >
-                      <Camera className="w-4 h-4 shrink-0" />
-                      <span>Jepret Foto Setelah Unboxing</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="retur-upload-photo-btn"
-                      onClick={() => photoFileInputRef.current?.click()}
-                      className="min-h-[46px] px-4 py-2.5 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
-                    >
-                      <Upload className="w-4 h-4 shrink-0" />
-                      <span>Upload Foto</span>
-                    </button>
-                    {afterPhotos.length >= 1 && (
-                      <button
-                        type="button"
-                        data-testid="retur-reveal-summary-btn"
-                        onClick={() => {
-                          stopCaptureCamera();
-                          setCaptureStage('summary');
-                        }}
-                        className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-all"
-                      >
-                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                        <span>Selesai &amp; Tampilkan Semua ({afterPhotos.length} Foto Akhir)</span>
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-            </div>
-          ) : (
-            /* TAHAP 4: SEMUA BUKTI MUNCUL BERSAMAAN SETELAH SEMUA TAHAP SELESAI */
-            <div
-              data-testid="retur-summary-panel"
-              className="space-y-4"
-            >
+          {/* TAHAP 4: SEMUA BUKTI MUNCUL BERSAMAAN SETELAH SEMUA TAHAP SELESAI */}
+          <div
+            data-testid="retur-summary-panel"
+            className="space-y-4"
+          >
               {/* Nomor Order & Nomor Resi */}
               <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1934,7 +2005,6 @@ export const ReturView: React.FC<ReturViewProps> = ({
                 </div>
               </div>
             </div>
-          )}
 
         {/* Lightbox Foto Zoom */}
         {lightboxImage && (

@@ -163,6 +163,14 @@ test('GAS template includes safe base64 decode, Drive sharing helper, unified dd
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('getPancakeConfig'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('PACKBUKTI_PANCAKE_CONFIG'));
   assert.ok(
+    GOOGLE_APPS_SCRIPT_CODE.includes('function resolveUnifiedOrderFolderInGas'),
+    'GAS must include resolveUnifiedOrderFolderInGas to merge Packing, Pickup, and Retur inside existing #<orderNumber> folder'
+  );
+  assert.ok(
+    GOOGLE_APPS_SCRIPT_CODE.includes('function lookupOrderAndPackingDateInGas'),
+    'GAS must resolve nomorOrder and original tanggalPacking from Data Packing when scanning Resi'
+  );
+  assert.ok(
     !GOOGLE_APPS_SCRIPT_CODE.includes('getOrCreateSubFolder(dateFolder, "Retur")'),
     'Retur photos & videos must save directly into dd/mm/yyyy/#<nomorOrder> without a separate Retur subfolder'
   );
