@@ -66,6 +66,7 @@ import {
   isWithinDuplicateScanCooldown,
   hasRequiredNativeBarcodeFormats,
   evaluateConsecutiveBarcodeRead,
+  isHighConfidenceShippingBarcode,
   classifyCameraStartupError,
   buildSuccessfulPackagesList,
   detectOrderSource,
@@ -106,6 +107,12 @@ import {
   isAnyCodeMatchingActiveLabel,
 } from '../utils/smartRescanStop';
 import { isSessionExpiredHttpError } from '../utils/sessionHttp';
+import { getConfiguredScriptUrl } from '../config';
+import {
+  createTimestampedRecordingStream,
+  formatVideoTimestampWib,
+  type TimestampedRecordingPipeline,
+} from '../utils/videoTimestampStream';
 import type {
   ScanFrameWorkerRequest,
   ScanFrameWorkerResponse,
@@ -563,18 +570,50 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       rotatedCanvasStreamRef.current.getTracks().forEach((t) => t.stop());
       rotatedCanvasStreamRef.current = null;
     }
+    if (timestampPipelineRef.current) {
+      timestampPipelineRef.current.stop();
+      timestampPipelineRef.current = null;
+    }
   }, []);
 
+  const timestampPipelineRef = useRef<TimestampedRecordingPipeline | null>(null);
+  const [liveWibClock, setLiveWibClock] = useState<string>(() =>
+    formatVideoTimestampWib(new Date())
+  );
+
+  useEffect(() => {
+    if (!isRecording) return;
+    setLiveWibClock(formatVideoTimestampWib(new Date()));
+    const id = window.setInterval(() => {
+      setLiveWibClock(formatVideoTimestampWib(new Date()));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isRecording]);
+
   /**
-   * Menggunakan stream kamera asli beresolusi penuh (HQ 1080p/720p) tanpa crop/re-encode
-   * lewat canvas 20fps yang menurunkan ketajaman teks resi & stiker produk di iPhone/Android.
+   * Merekam stream HQ dengan timestamp WIB hidup (DD/MM/YYYY HH:mm:ss WIB)
+   * + nomor order/resi & nama packer yang dibakar permanen ke dalam file video,
+   * tanpa memotong/crop orientasi kamera asli.
    */
   const prepareLandscapeRecordingStream = useCallback(
     (sourceStream: MediaStream): MediaStream => {
       stopRotatedCanvasPipeline();
-      return sourceStream;
+      const handle = createTimestampedRecordingStream({
+        sourceStream,
+        videoEl: videoPreviewRef.current,
+        modeLabel: 'PACKING',
+        getIdentifier: () =>
+          activeOrderRef.current?.nomorOrder ||
+          activeOrderRef.current?.nomorResi ||
+          activeOrderRef.current?.scannedCode ||
+          '',
+        officerName: activePackerName,
+        deviceName: settings.deviceName,
+      });
+      timestampPipelineRef.current = handle;
+      return handle.stream;
     },
-    [stopRotatedCanvasPipeline]
+    [stopRotatedCanvasPipeline, activePackerName, settings.deviceName]
   );
 
   /**
@@ -979,8 +1018,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               String(data?.message || '')
             )
           ) {
-            aiServiceUnavailableRef.current = true;
-            setQcLiveStatusNote('AI pencocokan belum aktif');
+            // Cooldown sementara 10 detik agar otomatis pulih jika layanan AI kembali aktif
+            aiRateLimitUntilMsRef.current = Date.now() + 10_000;
+            setQcLiveStatusNote('Layanan cek AI sementara sibuk — coba lagi otomatis...');
           }
           if (!isAuto) {
             setQcLiveStatusNote(
@@ -1004,6 +1044,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             const sig = buildMismatchSignature(result);
             if (!isAuto || (sig && sig !== lastAlertSignatureRef.current)) {
               lastAlertSignatureRef.current = sig;
+              setQcMismatchBannerDismissed(false);
               triggerQcFeedback('mismatch');
             }
           } else if (result.status === 'match') {
@@ -1125,8 +1166,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       void handleCheckItemsFromLiveCamera({ autoCheck: true });
     };
 
-    const initialTimer = window.setTimeout(runAutoCheck, 1100);
-    const intervalId = window.setInterval(runAutoCheck, 2600);
+    const initialTimer = window.setTimeout(runAutoCheck, 550);
+    const intervalId = window.setInterval(runAutoCheck, 1800);
     return () => {
       window.clearTimeout(initialTimer);
       window.clearInterval(intervalId);
@@ -1326,6 +1367,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             scannedCode: matched.scannedCode,
             nomorOrder: matched.nomorOrder,
             nomorResi: matched.nomorResi,
+            scriptUrl: getConfiguredScriptUrl(),
           }),
         })
           .then(async (r) => {
@@ -1991,7 +2033,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           });
           let nativeBusy = false;
 
-          // ~9 pembacaan per detik (110ms) di seluruh frame video
+          // ~15 pembacaan per detik (65ms) di seluruh frame video
           scanIntervalTimer = window.setInterval(async () => {
             if (
               nativeBusy ||
@@ -2015,17 +2057,35 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                 processCameraFrameForSmartStopRef.current(allDetected);
               }
               if (detectedRaw) {
-                const evalRes = evaluateConsecutiveBarcodeRead(
-                  detectedRaw,
-                  consecutiveReadRef.current,
-                  Date.now()
-                );
-                consecutiveReadRef.current = evalRes.nextState;
-                if (!isRecordingRef.current && !evalRes.confirmedCode && !firstCandidateFrameRef.current) {
-                  firstCandidateFrameRef.current = captureLiveCameraFrame();
-                }
-                if (evalRes.confirmedCode) {
-                  void handleBarcodeDetectedRef.current(evalRes.confirmedCode, 'camera');
+                if (
+                  !isRecordingRef.current &&
+                  isHighConfidenceShippingBarcode(detectedRaw)
+                ) {
+                  if (!firstCandidateFrameRef.current) {
+                    firstCandidateFrameRef.current = captureLiveCameraFrame();
+                  }
+                  consecutiveReadRef.current = null;
+                  void handleBarcodeDetectedRef.current(detectedRaw, 'camera');
+                } else {
+                  const evalRes = evaluateConsecutiveBarcodeRead(
+                    detectedRaw,
+                    consecutiveReadRef.current,
+                    Date.now()
+                  );
+                  consecutiveReadRef.current = evalRes.nextState;
+                  if (
+                    !isRecordingRef.current &&
+                    !evalRes.confirmedCode &&
+                    !firstCandidateFrameRef.current
+                  ) {
+                    firstCandidateFrameRef.current = captureLiveCameraFrame();
+                  }
+                  if (evalRes.confirmedCode) {
+                    void handleBarcodeDetectedRef.current(
+                      evalRes.confirmedCode,
+                      'camera'
+                    );
+                  }
                 }
               }
             } catch {
@@ -2033,7 +2093,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             } finally {
               nativeBusy = false;
             }
-          }, 110);
+          }, 65);
         } else {
           // 2. Jalur lintas browser untuk Safari iPhone & PWA: Web Worker zxing-wasm (+ fallback @zxing/library JS)
           setScannerEngine('worker-wasm');
@@ -2063,17 +2123,35 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               processCameraFrameForSmartStopRef.current(frameCodes);
             }
             if (resp.code) {
-              const evalRes = evaluateConsecutiveBarcodeRead(
-                resp.code,
-                consecutiveReadRef.current,
-                Date.now()
-              );
-              consecutiveReadRef.current = evalRes.nextState;
-              if (!isRecordingRef.current && !evalRes.confirmedCode && !firstCandidateFrameRef.current) {
-                firstCandidateFrameRef.current = captureLiveCameraFrame();
-              }
-              if (evalRes.confirmedCode) {
-                void handleBarcodeDetectedRef.current(evalRes.confirmedCode, 'camera');
+              if (
+                !isRecordingRef.current &&
+                isHighConfidenceShippingBarcode(resp.code)
+              ) {
+                if (!firstCandidateFrameRef.current) {
+                  firstCandidateFrameRef.current = captureLiveCameraFrame();
+                }
+                consecutiveReadRef.current = null;
+                void handleBarcodeDetectedRef.current(resp.code, 'camera');
+              } else {
+                const evalRes = evaluateConsecutiveBarcodeRead(
+                  resp.code,
+                  consecutiveReadRef.current,
+                  Date.now()
+                );
+                consecutiveReadRef.current = evalRes.nextState;
+                if (
+                  !isRecordingRef.current &&
+                  !evalRes.confirmedCode &&
+                  !firstCandidateFrameRef.current
+                ) {
+                  firstCandidateFrameRef.current = captureLiveCameraFrame();
+                }
+                if (evalRes.confirmedCode) {
+                  void handleBarcodeDetectedRef.current(
+                    evalRes.confirmedCode,
+                    'camera'
+                  );
+                }
               }
             }
           };
@@ -2089,7 +2167,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             willReadFrequently: true,
           });
 
-          // ~8.7 pembacaan per detik (115ms) pada SELURUH frame kamera di luar main thread
+          // ~16 pembacaan per detik (60ms), bergantian center-crop ROI (super cepat untuk barcode di viewfinder) & full-frame
           scanIntervalTimer = window.setInterval(() => {
             if (
               scanWorkerBusyRef.current ||
@@ -2110,11 +2188,18 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             const vh = v.videoHeight;
             if (!vw || !vh) return;
 
-            // Skala seluruh frame ke maks 960px agar barcode Code 128 15-18 digit tetap tajam & ringan
-            const maxDim = 960;
-            const scale = Math.min(1, maxDim / Math.max(vw, vh));
-            const scanW = Math.max(160, Math.round(vw * scale));
-            const scanH = Math.max(160, Math.round(vh * scale));
+            const isScanningStart = !isRecordingRef.current;
+            const useCenterCrop =
+              isScanningStart && frameRequestCounter % 2 === 1;
+            const srcX = useCenterCrop ? Math.round(vw * 0.08) : 0;
+            const srcY = useCenterCrop ? Math.round(vh * 0.19) : 0;
+            const srcW = useCenterCrop ? Math.round(vw * 0.84) : vw;
+            const srcH = useCenterCrop ? Math.round(vh * 0.62) : vh;
+
+            const maxDim = isScanningStart ? 720 : 880;
+            const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+            const scanW = Math.max(160, Math.round(srcW * scale));
+            const scanH = Math.max(160, Math.round(srcH * scale));
 
             if (
               offscreenCanvas.width !== scanW ||
@@ -2125,7 +2210,17 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             }
 
             try {
-              offscreenCtx.drawImage(v, 0, 0, scanW, scanH);
+              offscreenCtx.drawImage(
+                v,
+                srcX,
+                srcY,
+                srcW,
+                srcH,
+                0,
+                0,
+                scanW,
+                scanH
+              );
               const imgData = offscreenCtx.getImageData(0, 0, scanW, scanH);
               frameRequestCounter += 1;
               scanWorkerBusyRef.current = true;
@@ -2134,6 +2229,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                 width: scanW,
                 height: scanH,
                 buffer: imgData.data.buffer,
+                fastMode: isScanningStart,
               };
               scanWorkerRef.current.postMessage(reqPayload, [
                 imgData.data.buffer,
@@ -2141,7 +2237,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             } catch {
               scanWorkerBusyRef.current = false;
             }
-          }, 115);
+          }, 60);
         }
       } catch (err) {
         if (!isMounted) return;
@@ -2808,12 +2904,20 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     </span>
                   </div>
 
-                  <span
-                    data-testid="recording-device-label"
-                    className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
-                  >
-                    {settings.deviceName || 'Perangkat'}
-                  </span>
+                  <div className="flex flex-col items-end gap-1 min-w-0">
+                    <span
+                      data-testid="recording-device-label"
+                      className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
+                    >
+                      {settings.deviceName || 'Perangkat'}
+                    </span>
+                    <span
+                      data-testid="recording-live-wib-timestamp"
+                      className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums"
+                    >
+                      {liveWibClock}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Hitung Mundur Scan Ulang Pintar (Tahan Label 2 Detik untuk Selesai) */}
@@ -2898,6 +3002,15 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                         <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
+
+                    {qcResult.detectedItems.length > 0 && (
+                      <div className="text-[11px] bg-black/45 border border-white/20 rounded-xl px-2.5 py-1.5 text-yellow-100 font-semibold leading-snug">
+                        Terbaca di stiker kamera:{' '}
+                        <span className="text-white font-bold">
+                          {formatLabelItemsCompact(qcResult.detectedItems)}
+                        </span>
+                      </div>
+                    )}
 
                     {qcResult.mismatches.length > 0 && (
                       <ul className="space-y-1 text-[11px] bg-black/35 rounded-xl px-2.5 py-2">

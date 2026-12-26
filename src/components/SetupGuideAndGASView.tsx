@@ -250,7 +250,10 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
 
   useEffect(() => {
     if (!sessionToken) return;
-    fetch('/api/pancake/status', {
+    const statusUrl = configuredUrl
+      ? `/api/pancake/status?scriptUrl=${encodeURIComponent(configuredUrl)}`
+      : '/api/pancake/status';
+    fetch(statusUrl, {
       cache: 'no-store',
       headers: {
         Authorization: `Bearer ${sessionToken}`,
@@ -273,7 +276,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         }
       })
       .catch(() => {});
-  }, [sessionToken]);
+  }, [sessionToken, configuredUrl]);
 
   const effectiveSheetInfo = googleSheetInfo ?? localSheetInfo;
   const handleSheetInfoUpdate = useCallback(

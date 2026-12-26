@@ -45,13 +45,14 @@ function mapGeminiError(err: unknown): { statusCode: number; message: string } {
     500;
 
   if (
+    status === 401 ||
     status === 403 ||
-    /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMsg)
+    /API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED|unauthorized/i.test(rawMsg)
   ) {
     return {
-      statusCode: status === 403 ? 403 : 400,
+      statusCode: 503,
       message:
-        'API key AI tidak valid atau belum memiliki izin. Periksa API key di Settings > Secrets.',
+        'Layanan AI verifikasi produk sementara belum siap (periksa konfigurasi GEMINI_API_KEY di server).',
     };
   }
   if (status === 429 || /RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
@@ -69,7 +70,8 @@ function mapGeminiError(err: unknown): { statusCode: number; message: string } {
     };
   }
   return {
-    statusCode: status >= 400 && status < 600 ? status : 502,
+    statusCode:
+      status >= 400 && status < 600 && status !== 401 ? status : 502,
     message:
       rawMsg || 'Gagal menghubungi layanan analisis gambar. Periksa koneksi lalu coba lagi.',
   };
@@ -338,12 +340,12 @@ export async function verifyPackedItemsWithGemini(params: {
     knownLabelItems.length > 0
       ? `Data pesanan dari LABEL PENGIRIMAN / POS yang harus dicocokkan adalah:\n${JSON.stringify(knownLabelItems, null, 2)}\n` +
         'TUGAS UTAMA ANDA — BACA STIKER LABEL PRODUK / HANGTAG PADA KEMASAN BARANG:\n' +
-        '1. PRIORITAS BACA TEKS STIKER PRODUK: Di gudang fashion/e-commerce, packer sering menunjukkan plastik/kemasan produk yang ditempeli stiker putih bertuliskan Nama Produk, Warna, Ukuran/Size, dan kode SKU (contoh: "Ettea T-Shirt", "beauty black , one size", "LVU-TOP-13"). Baca teks stiker produk itu dengan SANGAT AKURAT!\n' +
+        '1. PRIORITAS BACA TEKS STIKER PRODUK: Di gudang fashion/e-commerce, packer sering menunjukkan plastik/kemasan produk yang ditempeli stiker putih persegi panjang bertuliskan 3 baris: Baris 1 = Nama Produk (misal "Ettea T-Shirt", "Row Pants", "Gena Pants"), Baris 2 = Warna & Ukuran dipisah titik/koma/garis miring (misal "beauty black . one size", "beauty black , S"), Baris 3 = Kode SKU (misal "LVU-TOP-13"). Jika stiker putih produk terlihat jelas di depan kamera, WAJIB set isUnclear=false dan baca ketiga informasi tersebut dengan SANGAT AKURAT!\n' +
         '2. FOKUS HANYA PADA 1 PRODUK / STIKER UTAMA DI DEPAN (FOREGROUND): Jika ada plastik/stiker lain yang buram atau berada di belakang/pinggir (background), ABAIKAN sepenuhnya! Hanya laporkan stiker/barang yang paling dekat, paling fokus, dan sengaja ditunjukkan ke kamera.\n' +
         '3. COCOKKAN 4 HAL SECARA KETAT:\n' +
         '   - NAMA PRODUK: Salin persis nama produk yang tercetak di stiker (misal "Ettea T-Shirt" vs pesanan "Row Pants" -> productMismatch=true!).\n' +
         '   - WARNA: Salin warna yang tercetak di stiker (misal "beauty black", "ivory", "hitam") atau warna fisik barang jika tidak ada stiker.\n' +
-        '   - UKURAN / SIZE: Salin persis ukuran pada stiker (misal "one size", "XL", "S/M", "M/L", "All Size"; tulis "-" jika tidak terlihat). Jika pesanan "XL" tetapi stiker tertulis "one size" atau "S/M" -> sizeMismatch=true!\n' +
+        '   - UKURAN / SIZE: Salin persis ukuran pada stiker (misal "one size", "S", "XL", "S/M", "M/L", "All Size"; tulis "-" jika tidak terlihat). Jika pesanan "S" atau "XL" tetapi stiker tertulis "one size" -> sizeMismatch=true!\n' +
         '   - JUMLAH (PCS): Hitung jumlah barang/stiker utama yang ditunjukkan (default 1 untuk 1 plastik/stiker yang dipegang).\n' +
         '4. PENTING — ABAIKAN RESI PENGIRIMAN SAAT CEK BARANG: Jika kamera saat ini HANYA memperlihatkan kertas label pengiriman/resi (ada barcode ekspedisi SPX/J&T/Shopee/TikTok/alamat penerima), meja kosong, lakban, atau tangan kosong TANPA stiker produk / barang yang ditunjukkan, WAJIB set isUnclear=true dan detectedItems=[]!\n' +
         'Kembalikan labelItems persis sesuai data pesanan di atas, dan detectedItems sesuai teks stiker produk / barang utama yang benar-benar terlihat.'

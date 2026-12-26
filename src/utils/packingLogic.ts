@@ -1161,7 +1161,7 @@ export function getWibDateTimeParts(date: Date = new Date()): {
 
   const tanggal = `${year}-${month}-${day}`;
   const tanggalDDMMYYYY = `${day}/${month}/${year}`;
-  const dateFolderDDMMYYYY = `${day}-${month}-${year}`;
+  const dateFolderDDMMYYYY = `${day}/${month}/${year}`;
   const jam = `${hour}:${minute}:${second}`;
   const jamMenit = `${hour}:${minute}`;
 
@@ -1832,7 +1832,7 @@ export function sanitizeDrivePicName(
 }
 
 /**
- * Format folder order di Google Drive: "No. Order #xxxx"
+ * Format folder order di Google Drive: "#xxxx"
  */
 export function buildDriveOrderFolderName(
   nomorOrder?: string,
@@ -1841,7 +1841,7 @@ export function buildDriveOrderFolderName(
   const cleanOrder = sanitizeDriveOrderCode(nomorOrder, '');
   const cleanFallback = sanitizeDriveOrderCode(fallbackCode, '');
   const resolvedId = cleanOrder || cleanFallback || 'TANPA-ORDER';
-  return `No. Order #${resolvedId}`;
+  return `#${resolvedId}`;
 }
 
 /**
@@ -2158,6 +2158,24 @@ export function evaluateConsecutiveBarcodeRead(
       timestampMs: nowMs,
     },
   };
+}
+
+/**
+ * Mengembalikan true jika barcode yang terbaca jelas merupakan nomor resi/order e-commerce
+ * berkeyakinan tinggi (panjang >= 10 karakter valid, bukan URL/noise pendek), sehingga kamera
+ * dapat langsung mengunci tanpa menunggu 2 frame berturut-turut (scan terasa instan).
+ */
+export function isHighConfidenceShippingBarcode(rawCode: string): boolean {
+  const code = String(rawCode || '').trim();
+  if (!code || code.length < 10 || code.length > 36) return false;
+  if (/^https?:\/\//i.test(code) || /\s/.test(code)) return false;
+  if (!/^[A-Za-z0-9._#-]+$/.test(code)) return false;
+  // Resi reguler (SPXID, JX, JN, ID, JP, JT, TKP, SCP, RTN, dll), Order Shopee (26...), TikTok (5...), atau ID Instant full angka
+  return (
+    /^(SPXID|SPX|JX|JP|JT|JN|ID|TKP|SCP|CM|AN|GK|RTN|RET)[A-Z0-9-]{6,}$/i.test(code) ||
+    /^2[0-9]{5}[A-Z0-9]{6,}$/i.test(code) ||
+    /^[0-9]{10,24}$/.test(code)
+  );
 }
 
 export const SAFARI_VIDEO_MIME_PRIORITY = [
@@ -2680,9 +2698,10 @@ const REGULER_RESI_PREFIX_PATTERN =
  * Menentukan jenis jalur pickup berdasarkan paket:
  * - 'Instant' (Jalur B, wajib video sampai diserahkan ke kurir) jika:
  *   1. Tidak memiliki Nomor Resi ekspedisi (kosong / '-'), ATAU
- *   2. Nomor Resi berupa ID booking Shopee Instant/Sameday 16-22 digit angka murni (mis. 340354865998080088), ATAU
+ *   2. Nomor Resi berupa FULL ANGKA murni (mis. 340354865998080088 / 3403548659980), ATAU
  *   3. Nomor Resi / keterangan kurir berawalan atau menyebut Instant/Sameday/GoSend/Grab/Lalamove.
- * - 'Reguler' (Jalur A, scan biasa tanpa video) untuk ekspedisi reguler (SPXID, J&T, JNE, SiCepat, AnterAja, dll).
+ * - 'Reguler' (Jalur A, scan biasa tanpa video) jika Nomor Resi berawalan huruf abjad
+ *   seperti SPX/SPXID, JX, JNAP, ID, J&T, JNE, SiCepat, AnterAja, dll.
  */
 export function detectPickupPackageJenis(
   canonicalResi: string,
@@ -2706,25 +2725,23 @@ export function detectPickupPackageJenis(
     return 'Instant';
   }
 
-  // Jika ada token yang jelas merupakan kode Instant/Sameday
+  // Jika ada token yang jelas merupakan kode Instant/Sameday (GK-, GRAB, GOSEND, LALA, INSTANT, SAMEDAY)
   if (tokens.some((t) => INSTANT_RESI_PREFIX_PATTERN.test(t) || INSTANT_COURIER_PATTERN.test(t))) {
     return 'Instant';
   }
 
-  // Jika semua token adalah ID booking numerik panjang 16-22 digit (khas Shopee Instant/Sameday di POS Pancake, mis. 340354865998080088)
-  if (
-    tokens.every(
-      (t) => /^\d{16,22}$/.test(t) && !REGULER_RESI_PREFIX_PATTERN.test(t)
-    )
-  ) {
+  // Aturan tegas gudang: jika resi yang terbaca adalah FULL ANGKA -> Instant!
+  if (tokens.every((t) => /^\d+$/.test(t))) {
     return 'Instant';
   }
 
-  // Jika packer menscan barcode Nomor Order di label (bukan barcode resi ekspedisi) dan resi bukan ekspedisi reguler standar
-  if (
-    options?.detectedType === 'nomorOrder' &&
-    tokens.every((t) => !REGULER_RESI_PREFIX_PATTERN.test(t))
-  ) {
+  // Jika resi diawali huruf abjad (mis. SPX / SPXID / JX / JNAP / ID / TKP) -> Reguler!
+  if (tokens.some((t) => /^[A-Za-z]/.test(t))) {
+    return 'Reguler';
+  }
+
+  // Jika packer menscan barcode Nomor Order (bukan resi berawalan huruf) -> Instant
+  if (options?.detectedType === 'nomorOrder') {
     return 'Instant';
   }
 

@@ -18,6 +18,7 @@ import {
   type PancakeConnectionPublicStatus,
 } from '../utils/pancakePos';
 import { isSessionExpiredHttpError } from '../utils/sessionHttp';
+import { getConfiguredScriptUrl } from '../config';
 
 interface PancakePosPanelProps {
   sessionToken: string;
@@ -48,7 +49,11 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
   const loadStatus = useCallback(async () => {
     if (!sessionToken) return;
     try {
-      const res = await fetch('/api/pancake/status', {
+      const scriptUrl = getConfiguredScriptUrl();
+      const statusUrl = scriptUrl
+        ? `/api/pancake/status?scriptUrl=${encodeURIComponent(scriptUrl)}`
+        : '/api/pancake/status';
+      const res = await fetch(statusUrl, {
         cache: 'no-store',
         headers: {
           Authorization: `Bearer ${sessionToken}`,
@@ -121,6 +126,7 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
           shopId: shopIdInput.trim(),
           apiKey: apiKeyInput.trim(),
           autoLookupOnScan,
+          scriptUrl: getConfiguredScriptUrl(),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -163,7 +169,10 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
           Authorization: `Bearer ${sessionToken}`,
           'x-packbukti-token': sessionToken,
         },
-        body: JSON.stringify({ pageSize: 50 }),
+        body: JSON.stringify({
+          pageSize: 50,
+          scriptUrl: getConfiguredScriptUrl(),
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.status !== 'ok') {
@@ -203,6 +212,7 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
           Authorization: `Bearer ${sessionToken}`,
           'x-packbukti-token': sessionToken,
         },
+        body: JSON.stringify({ scriptUrl: getConfiguredScriptUrl() }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.pancake) {

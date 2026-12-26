@@ -530,6 +530,44 @@ function doPost(e) {
       return recordReturToSheetAndDrive(ss, rData);
     }
 
+    if (action === "savePancakeConfig") {
+      const pCfg = payload.pancakeConfig || {};
+      const props = PropertiesService.getScriptProperties();
+      props.setProperty("PACKBUKTI_PANCAKE_CONFIG", JSON.stringify({
+        connected: Boolean(pCfg.connected),
+        shopId: String(pCfg.shopId || "").trim(),
+        shopName: String(pCfg.shopName || "").trim(),
+        apiKey: String(pCfg.apiKey || "").trim(),
+        autoLookupOnScan: pCfg.autoLookupOnScan !== false,
+        updatedAt: new Date().toISOString()
+      }));
+      return jsonResponse({ status: "ok", schemaVersion: GAS_SCHEMA_VERSION });
+    }
+
+    if (action === "getPancakeConfig") {
+      const props = PropertiesService.getScriptProperties();
+      const rawCfg = props.getProperty("PACKBUKTI_PANCAKE_CONFIG") || "";
+      let parsedCfg = null;
+      if (rawCfg) {
+        try {
+          parsedCfg = JSON.parse(rawCfg);
+        } catch (e) {
+          parsedCfg = null;
+        }
+      }
+      return jsonResponse({
+        status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
+        pancakeConfig: parsedCfg
+      });
+    }
+
+    if (action === "clearPancakeConfig") {
+      const props = PropertiesService.getScriptProperties();
+      props.deleteProperty("PACKBUKTI_PANCAKE_CONFIG");
+      return jsonResponse({ status: "ok", schemaVersion: GAS_SCHEMA_VERSION });
+    }
+
     // Upload dari antrean tertunda tetap berjalan dan TIDAK bergantung pada masa berlaku token
     const meta = payload.metadata || {};
     const base64Video = payload.videoBase64 || "";
@@ -1142,7 +1180,15 @@ function recordPickupToSheetAndDrive(ss, pData) {
       return jsonResponse({ status: "error", message: "Nomor Order atau Resi pickup kosong." });
     }
 
-    var jenisPickup = String(pData.jenisPickup || "Reguler").trim() === "Instant" ? "Instant" : "Reguler";
+    var rawJenis = String(pData.jenisPickup || "").trim();
+    var resiTokensForJenis = nomorResi
+      ? nomorResi.split(",").map(function(t) { return t.trim(); }).filter(function(t) { return Boolean(t) && t !== "-"; })
+      : [];
+    var isNumericOnlyResi = resiTokensForJenis.length > 0 && resiTokensForJenis.every(function(t) { return /^\\d+$/.test(t); });
+    var jenisPickup =
+      rawJenis === "Instant" || !nomorResi || isNumericOnlyResi
+        ? "Instant"
+        : "Reguler";
     var namaPetugas = String(pData.namaPetugas || "Petugas").trim();
     var now = new Date();
     var tanggalPickup = String(pData.tanggalPickup || Utilities.formatDate(now, "Asia/Jakarta", "dd/MM/yyyy")).trim();
@@ -1241,15 +1287,34 @@ function recordReturToSheetAndDrive(ss, rData) {
     var jamRetur = String(rData.jamRetur || Utilities.formatDate(now, "Asia/Jakarta", "HH:mm")).trim();
     var perangkat = String(rData.perangkat || "").trim();
 
+    // Jika nomorOrder kosong (scan lewat Resi), cari Nomor Order di tab Data Packing agar folder Drive menyatu dengan Video Packing
+    if (!nomorOrder && nomorResi) {
+      var sheetPackingLookup = ss.getSheetByName(TAB_DATA_PACKING);
+      if (sheetPackingLookup && sheetPackingLookup.getLastRow() > 1) {
+        var packRows = sheetPackingLookup.getRange(2, 1, sheetPackingLookup.getLastRow() - 1, 2).getDisplayValues();
+        var lowerTargetResi = nomorResi.toLowerCase();
+        for (var li = 0; li < packRows.length; li++) {
+          var rowResiVals = String(packRows[li][1] || "").split(",").map(function(s) { return s.trim().toLowerCase(); });
+          if (rowResiVals.indexOf(lowerTargetResi) !== -1) {
+            var foundOrd = String(packRows[li][0] || "").trim();
+            if (foundOrd && foundOrd !== "-") {
+              nomorOrder = foundOrd;
+              break;
+            }
+          }
+        }
+      }
+    }
+
     var rootFolder = getOrCreateRootFolder(
       rData.driveRootFolderName || "",
       rData.driveRootFolderId || ""
     );
     var dateFolderName = normalizeDateFolderDDMMYYYYInGas(rData.dateFolder || "");
     var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
-    var returRoot = getOrCreateSubFolder(dateFolder, "Retur");
-    var itemFolderName = sanitizeFolderName(buildDriveOrderFolderNameInGas(nomorOrder, nomorResi));
-    var itemFolder = getOrCreateSubFolder(returRoot, itemFolderName);
+    // Simpan langsung ke folder tanggal (dd/mm/yyyy) -> folder nomor order (#xxxxx) menyatu dengan Video Packing & Pickup Instant
+    var itemFolderName = sanitizeFolderName(String(rData.orderFolderName || buildDriveOrderFolderNameInGas(nomorOrder, nomorResi)));
+    var itemFolder = getOrCreateSubFolder(dateFolder, itemFolderName);
 
     var uploadedPhotoUrls = [];
     var incomingPhotos = Array.isArray(rData.photos) ? rData.photos : [];
@@ -2846,15 +2911,17 @@ function buildDriveOrderFolderNameInGas(nomorOrder, fallbackCode) {
   var cleanOrder = sanitizeOrderCodeForFileInGas(nomorOrder, "");
   var cleanFallback = sanitizeOrderCodeForFileInGas(fallbackCode, "");
   var resolved = cleanOrder || cleanFallback || "TANPA-ORDER";
-  return "No. Order #" + resolved;
+  return "#" + resolved;
 }
 
 function normalizeDateFolderDDMMYYYYInGas(rawDateFolder) {
   var clean = String(rawDateFolder || "").trim();
-  if (/^\\d{2}-\\d{2}-\\d{4}$/.test(clean)) return clean;
+  if (/^\\d{2}\\/\\d{2}\\/\\d{4}$/.test(clean)) return clean;
+  var dash = clean.match(/^(\\d{2})-(\\d{2})-(\\d{4})$/);
+  if (dash) return dash[1] + "/" + dash[2] + "/" + dash[3];
   var iso = clean.match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);
-  if (iso) return iso[3] + "-" + iso[2] + "-" + iso[1];
-  return Utilities.formatDate(new Date(), "Asia/Jakarta", "dd-MM-yyyy");
+  if (iso) return iso[3] + "/" + iso[2] + "/" + iso[1];
+  return Utilities.formatDate(new Date(), "Asia/Jakarta", "dd/MM/yyyy");
 }
 
 function jsonResponse(obj) {

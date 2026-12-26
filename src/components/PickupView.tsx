@@ -28,6 +28,7 @@ import {
   isWithinScanCooldown,
   hasRequiredNativeBarcodeFormats,
   evaluateConsecutiveBarcodeRead,
+  isHighConfidenceShippingBarcode,
   classifyCameraStartupError,
   formatDurationMMSS,
   detectOrderSource,
@@ -48,6 +49,11 @@ import {
 } from '../utils/hardware';
 import { getVideoBlobFromIdb } from '../utils/storage';
 import { SourceBadge } from './SourceBadge';
+import {
+  createTimestampedRecordingStream,
+  formatVideoTimestampWib,
+  type TimestampedRecordingPipeline,
+} from '../utils/videoTimestampStream';
 import type {
   ScanFrameWorkerRequest,
   ScanFrameWorkerResponse,
@@ -94,6 +100,7 @@ const PICKUP_SUCCESS_DURATION_MS = 2200;
 const PICKUP_REMINDER_DURATION_MS = 4500;
 
 export const PickupView: React.FC<PickupViewProps> = ({
+  activePackerName,
   sessionToken = null,
   settings,
   pickupRecords,
@@ -262,6 +269,20 @@ export const PickupView: React.FC<PickupViewProps> = ({
     [clearReminderBanner]
   );
 
+  const timestampPipelineRef = useRef<TimestampedRecordingPipeline | null>(null);
+  const [liveWibClock, setLiveWibClock] = useState<string>(() =>
+    formatVideoTimestampWib(new Date())
+  );
+
+  useEffect(() => {
+    if (!isRecording) return;
+    setLiveWibClock(formatVideoTimestampWib(new Date()));
+    const id = window.setInterval(() => {
+      setLiveWibClock(formatVideoTimestampWib(new Date()));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isRecording]);
+
   const stopRotatedCanvasPipeline = useCallback(() => {
     if (rotationTimerRef.current !== null) {
       window.clearInterval(rotationTimerRef.current);
@@ -271,18 +292,35 @@ export const PickupView: React.FC<PickupViewProps> = ({
       rotatedCanvasStreamRef.current.getTracks().forEach((t) => t.stop());
       rotatedCanvasStreamRef.current = null;
     }
+    if (timestampPipelineRef.current) {
+      timestampPipelineRef.current.stop();
+      timestampPipelineRef.current = null;
+    }
   }, []);
 
   /**
-   * Rekam langsung dari native camera MediaStream (HQ 1080p/720p) tanpa
-   * canvas crop/downscale agar teks label & penyerahan kurir tajam.
+   * Rekam video penyerahan Instant HQ dengan timestamp WIB hidup
+   * (DD/MM/YYYY HH:mm:ss WIB) + nomor order/resi & nama petugas yang dibakar ke file video.
    */
   const prepareLandscapeRecordingStream = useCallback(
     (sourceStream: MediaStream): MediaStream => {
       stopRotatedCanvasPipeline();
-      return sourceStream;
+      const handle = createTimestampedRecordingStream({
+        sourceStream,
+        videoEl: videoPreviewRef.current,
+        modeLabel: 'PICKUP INSTANT',
+        getIdentifier: () =>
+          activeInstantPackageRef.current?.nomorOrder ||
+          activeInstantPackageRef.current?.nomorResi ||
+          activeInstantPackageRef.current?.scannedCode ||
+          '',
+        officerName: activePackerName,
+        deviceName: settings.deviceName,
+      });
+      timestampPipelineRef.current = handle;
+      return handle.stream;
     },
-    [stopRotatedCanvasPipeline]
+    [stopRotatedCanvasPipeline, activePackerName, settings.deviceName]
   );
 
   const showScanFeedback = useCallback(
@@ -978,14 +1016,20 @@ export const PickupView: React.FC<PickupViewProps> = ({
                 results.length > 0 &&
                 results[0].rawValue
               ) {
-                const evalRes = evaluateConsecutiveBarcodeRead(
-                  results[0].rawValue,
-                  consecutiveReadRef.current,
-                  Date.now()
-                );
-                consecutiveReadRef.current = evalRes.nextState;
-                if (evalRes.confirmedCode) {
-                  void handleBarcodeDetectedRef.current(evalRes.confirmedCode);
+                const rawVal = String(results[0].rawValue || '').trim();
+                if (isHighConfidenceShippingBarcode(rawVal)) {
+                  consecutiveReadRef.current = null;
+                  void handleBarcodeDetectedRef.current(rawVal);
+                } else {
+                  const evalRes = evaluateConsecutiveBarcodeRead(
+                    rawVal,
+                    consecutiveReadRef.current,
+                    Date.now()
+                  );
+                  consecutiveReadRef.current = evalRes.nextState;
+                  if (evalRes.confirmedCode) {
+                    void handleBarcodeDetectedRef.current(evalRes.confirmedCode);
+                  }
                 }
               }
             } catch {
@@ -993,7 +1037,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
             } finally {
               nativeBusy = false;
             }
-          }, 110);
+          }, 65);
         } else {
           setScannerEngine('worker-wasm');
           const worker = new Worker(
@@ -1013,14 +1057,19 @@ export const PickupView: React.FC<PickupViewProps> = ({
               setScannerEngine(resp.engine);
             }
             if (resp.code) {
-              const evalRes = evaluateConsecutiveBarcodeRead(
-                resp.code,
-                consecutiveReadRef.current,
-                Date.now()
-              );
-              consecutiveReadRef.current = evalRes.nextState;
-              if (evalRes.confirmedCode) {
-                void handleBarcodeDetectedRef.current(evalRes.confirmedCode);
+              if (isHighConfidenceShippingBarcode(resp.code)) {
+                consecutiveReadRef.current = null;
+                void handleBarcodeDetectedRef.current(resp.code);
+              } else {
+                const evalRes = evaluateConsecutiveBarcodeRead(
+                  resp.code,
+                  consecutiveReadRef.current,
+                  Date.now()
+                );
+                consecutiveReadRef.current = evalRes.nextState;
+                if (evalRes.confirmedCode) {
+                  void handleBarcodeDetectedRef.current(evalRes.confirmedCode);
+                }
               }
             }
           };
@@ -1057,10 +1106,16 @@ export const PickupView: React.FC<PickupViewProps> = ({
             const vh = v.videoHeight;
             if (!vw || !vh) return;
 
-            const maxDim = 960;
-            const scale = Math.min(1, maxDim / Math.max(vw, vh));
-            const scanW = Math.max(160, Math.round(vw * scale));
-            const scanH = Math.max(160, Math.round(vh * scale));
+            const useCenterCrop = frameRequestCounter % 2 === 1;
+            const srcX = useCenterCrop ? Math.round(vw * 0.08) : 0;
+            const srcY = useCenterCrop ? Math.round(vh * 0.19) : 0;
+            const srcW = useCenterCrop ? Math.round(vw * 0.84) : vw;
+            const srcH = useCenterCrop ? Math.round(vh * 0.62) : vh;
+
+            const maxDim = 720;
+            const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+            const scanW = Math.max(160, Math.round(srcW * scale));
+            const scanH = Math.max(160, Math.round(srcH * scale));
 
             if (
               offscreenCanvas.width !== scanW ||
@@ -1071,7 +1126,17 @@ export const PickupView: React.FC<PickupViewProps> = ({
             }
 
             try {
-              offscreenCtx.drawImage(v, 0, 0, scanW, scanH);
+              offscreenCtx.drawImage(
+                v,
+                srcX,
+                srcY,
+                srcW,
+                srcH,
+                0,
+                0,
+                scanW,
+                scanH
+              );
               const imgData = offscreenCtx.getImageData(0, 0, scanW, scanH);
               frameRequestCounter += 1;
               scanWorkerBusyRef.current = true;
@@ -1080,6 +1145,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
                 width: scanW,
                 height: scanH,
                 buffer: imgData.data.buffer,
+                fastMode: true,
               };
               scanWorkerRef.current.postMessage(reqPayload, [
                 imgData.data.buffer,
@@ -1087,7 +1153,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
             } catch {
               scanWorkerBusyRef.current = false;
             }
-          }, 115);
+          }, 60);
         }
       } catch (err) {
         if (!isMounted) return;
@@ -1700,12 +1766,20 @@ export const PickupView: React.FC<PickupViewProps> = ({
                     </span>
                   </div>
 
-                  <span
-                    data-testid="pickup-device-label"
-                    className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
-                  >
-                    {deviceLabelText}
-                  </span>
+                  <div className="flex flex-col items-end gap-1 min-w-0">
+                    <span
+                      data-testid="pickup-device-label"
+                      className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
+                    >
+                      {deviceLabelText}
+                    </span>
+                    <span
+                      data-testid="pickup-live-wib-timestamp"
+                      className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums"
+                    >
+                      {liveWibClock}
+                    </span>
+                  </div>
                 </div>
 
                 {courierHandoffDetectedBanner ? (

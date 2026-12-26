@@ -3,10 +3,10 @@
 // Web Worker Pemindai Barcode Lintas Browser (Utama untuk Safari iPhone & PWA):
 // - Berjalan di luar main thread agar preview kamera dan rekaman video tetap mulus
 //   dan tidak membuat iPhone panas.
+// - Strategi 2-pass super cepat (Fast Pass ~20ms -> Deep Pass jika belum terbaca)
+//   agar scan barcode 1D/QR di iPhone terasa instan.
 // - Memprioritaskan zxing-wasm (C++ WebAssembly) dengan file .wasm lokal (/wasm/zxing_reader.wasm).
 // - Otomatis jatuh ke @zxing/library JS jika WASM gagal dimuat.
-// - Mendukung semua format barcode pengiriman & QR: Code 128, Code 39, Code 93,
-//   Codabar, ITF, EAN-13, EAN-8, UPC-A, UPC-E, QR Code, Data Matrix, PDF417.
 // ============================================================================
 
 import {
@@ -28,6 +28,8 @@ export interface ScanFrameWorkerRequest {
   width: number;
   height: number;
   buffer: ArrayBuffer;
+  /** True saat mode scan awal (bukan multi-barcode smart stop) untuk respons super cepat */
+  fastMode?: boolean;
 }
 
 export interface ScanFrameWorkerResponse {
@@ -38,24 +40,47 @@ export interface ScanFrameWorkerResponse {
   engine: 'worker-wasm' | 'worker-js';
 }
 
-const WASM_READER_OPTIONS: ReaderOptions = {
-  formats: [
-    'Code128',
-    'Code39',
-    'Code93',
-    'Codabar',
-    'ITF',
-    'EAN13',
-    'EAN8',
-    'UPCA',
-    'UPCE',
-    'QRCode',
-    'DataMatrix',
-    'PDF417',
-  ],
+const SUPPORTED_WASM_FORMATS: ReaderOptions['formats'] = [
+  'Code128',
+  'Code39',
+  'Code93',
+  'Codabar',
+  'ITF',
+  'EAN13',
+  'EAN8',
+  'UPCA',
+  'UPCE',
+  'QRCode',
+  'DataMatrix',
+  'PDF417',
+];
+
+// Pass 1: Super cepat (~20-40ms di iPhone) — langsung kunci barcode jelas tanpa buang waktu invert/rotate
+const WASM_FAST_OPTIONS: ReaderOptions = {
+  formats: SUPPORTED_WASM_FORMATS,
+  tryHarder: false,
+  tryRotate: false,
+  tryInvert: false,
+  tryDownscale: true,
+  maxNumberOfSymbols: 2,
+};
+
+// Pass 2: Deep pass (dipanggil hanya jika Pass 1 kosong) — mendukung barcode miring/terbalik/kecil
+const WASM_DEEP_OPTIONS: ReaderOptions = {
+  formats: SUPPORTED_WASM_FORMATS,
   tryHarder: true,
   tryRotate: true,
-  tryInvert: true,
+  tryInvert: false,
+  tryDownscale: true,
+  maxNumberOfSymbols: 4,
+};
+
+// Mode multi-barcode (untuk Smart Re-Scan Stop pada label Shopee Instant yang punya 1D + QR sekaligus)
+const WASM_MULTI_FAST_OPTIONS: ReaderOptions = {
+  formats: SUPPORTED_WASM_FORMATS,
+  tryHarder: false,
+  tryRotate: true,
+  tryInvert: false,
   tryDownscale: true,
   maxNumberOfSymbols: 4,
 };
@@ -163,14 +188,14 @@ function scoreShippingBarcodeCandidate(text: string, format?: string): number {
   } else if (clean.length < 6) {
     score -= 20;
   }
-  if (/^(SPXID|JX|JP|JT|ID|JN|SCP|RTN|RET|2[0-9]{5}[A-Z0-9]{6,}|5[0-9]{14,})/i.test(clean)) {
+  if (/^(SPXID|JX|JP|JT|ID|JN|SCP|RTN|RET|2[0-9]{5}[A-Z0-9]{6,}|5[0-9]{14,}|[0-9]{12,24})/i.test(clean)) {
     score += 25;
   }
   return score;
 }
 
 self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
-  const { id, width, height, buffer } = event.data;
+  const { id, width, height, buffer, fastMode } = event.data;
   if (!buffer || width <= 0 || height <= 0) {
     self.postMessage({
       id,
@@ -187,35 +212,53 @@ self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
     try {
       ensureWasmConfigured();
       const imageData = new ImageData(rgba, width, height);
-      const results = await readBarcodes(imageData, WASM_READER_OPTIONS);
-      if (results && results.length > 0) {
-        const validResults = results.filter(
+
+      // Pass 1: Ultra-cepat untuk kunci instan
+      let results = await readBarcodes(
+        imageData,
+        fastMode ? WASM_FAST_OPTIONS : WASM_MULTI_FAST_OPTIONS
+      );
+
+      let validResults = (results || []).filter(
+        (r) =>
+          r &&
+          r.isValid !== false &&
+          typeof r.text === 'string' &&
+          r.text.trim().length > 0
+      );
+
+      // Pass 2: Deep pass (rotasi + tryHarder) hanya bila Pass 1 belum menemukan barcode
+      if (validResults.length === 0) {
+        results = await readBarcodes(imageData, WASM_DEEP_OPTIONS);
+        validResults = (results || []).filter(
           (r) =>
             r &&
             r.isValid !== false &&
             typeof r.text === 'string' &&
             r.text.trim().length > 0
         );
-        if (validResults.length > 0) {
-          const sorted = [...validResults].sort(
-            (a, b) =>
-              scoreShippingBarcodeCandidate(b.text, b.format) -
-              scoreShippingBarcodeCandidate(a.text, a.format)
-          );
-          const uniqueCodes = Array.from(
-            new Set(sorted.map((r) => r.text.trim()).filter(Boolean))
-          );
-          const primary = sorted[0];
-          self.postMessage({
-            id,
-            code: primary.text.trim(),
-            codes: uniqueCodes,
-            format: primary.format,
-            engine: 'worker-wasm',
-          } satisfies ScanFrameWorkerResponse);
-          return;
-        }
       }
+
+      if (validResults.length > 0) {
+        const sorted = [...validResults].sort(
+          (a, b) =>
+            scoreShippingBarcodeCandidate(b.text, b.format) -
+            scoreShippingBarcodeCandidate(a.text, a.format)
+        );
+        const uniqueCodes = Array.from(
+          new Set(sorted.map((r) => r.text.trim()).filter(Boolean))
+        );
+        const primary = sorted[0];
+        self.postMessage({
+          id,
+          code: primary.text.trim(),
+          codes: uniqueCodes,
+          format: primary.format,
+          engine: 'worker-wasm',
+        } satisfies ScanFrameWorkerResponse);
+        return;
+      }
+
       self.postMessage({
         id,
         code: null,

@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sanitizeBase64Payload, DEFAULT_SETTINGS } from './storage';
-import { detectPickupPackageJenis, evaluatePickupScan } from './packingLogic';
+import {
+  buildDriveOrderFolderName,
+  detectPickupPackageJenis,
+  evaluatePickupScan,
+  getWibDateTimeParts,
+  isHighConfidenceShippingBarcode,
+} from './packingLogic';
 import {
   isAnyCodeMatchingActiveLabel,
   createInitialSmartRescanState,
@@ -10,6 +16,10 @@ import {
 } from './smartRescanStop';
 import { getTargetCameraDimensions, getTargetVideoBitrate } from './hardware';
 import { GOOGLE_APPS_SCRIPT_CODE } from './gasTemplate';
+import {
+  buildVideoWatermarkLines,
+  formatVideoTimestampWib,
+} from './videoTimestampStream';
 
 test('sanitizeBase64Payload strips iOS Safari MIME with comma inside codecs', () => {
   const iosDataUrl =
@@ -144,14 +154,72 @@ test('HQ default settings and bitrates favor 1080p Full HD', () => {
   assert.ok(getTargetVideoBitrate('1080p', false) >= 4_500_000);
 });
 
-test('GAS template includes safe base64 decode, Drive sharing helper, and root folder verification', () => {
+test('GAS template includes safe base64 decode, Drive sharing helper, unified dd/mm/yyyy/#order folder, and permanent Pancake ScriptProperties', () => {
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function safeBase64DecodeInGas'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function ensureDriveFileAccessibleInGas'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('1YBW-p8zSw0J8BpaWIY_1r8AvpqqC0ygl'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('livougallery@gmail.com'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('savePancakeConfig'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('getPancakeConfig'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('PACKBUKTI_PANCAKE_CONFIG'));
+  assert.ok(
+    !GOOGLE_APPS_SCRIPT_CODE.includes('getOrCreateSubFolder(dateFolder, "Retur")'),
+    'Retur photos & videos must save directly into dd/mm/yyyy/#<nomorOrder> without a separate Retur subfolder'
+  );
   assert.ok(
     !GOOGLE_APPS_SCRIPT_CODE.includes('Utilities.base64Decode(String(payload') &&
       !GOOGLE_APPS_SCRIPT_CODE.includes('Utilities.base64Decode(String(data'),
     'All payload base64 decoding should go through safeBase64DecodeInGas'
   );
 });
+
+test('detectPickupPackageJenis strictly treats ALL pure-digit resi as Instant and alphabetic-prefix resi as Reguler', () => {
+  assert.equal(detectPickupPackageJenis('3403548659980'), 'Instant');
+  assert.equal(detectPickupPackageJenis('340354865998080088'), 'Instant');
+  assert.equal(detectPickupPackageJenis('1234567890'), 'Instant');
+  assert.equal(detectPickupPackageJenis('SPXID06330541061C'), 'Reguler');
+  assert.equal(detectPickupPackageJenis('JX5910284912'), 'Reguler');
+  assert.equal(detectPickupPackageJenis('JNAP-99283711'), 'Reguler');
+  assert.equal(detectPickupPackageJenis('SCP-1234567890'), 'Reguler');
+});
+
+test('Unified Drive folder path uses dd/mm/yyyy date folder and #<nomorOrder> order folder', () => {
+  const sampleDate = new Date('2026-12-26T04:30:00.000Z'); // 11:30 WIB on 26/12/2026
+  const wib = getWibDateTimeParts(sampleDate);
+  assert.equal(wib.dateFolderDDMMYYYY, '26/12/2026');
+  assert.equal(
+    buildDriveOrderFolderName('261226UQ187W', 'SPXID06244026401C'),
+    '#261226UQ187W'
+  );
+  assert.equal(
+    buildDriveOrderFolderName('#261226UQ187W', 'SPXID06244026401C'),
+    '#261226UQ187W'
+  );
+  assert.equal(
+    buildDriveOrderFolderName('', 'SPXID06244026401C'),
+    '#SPXID06244026401C'
+  );
+});
+
+test('isHighConfidenceShippingBarcode enables instant 1-frame lock for real shipping/order/Instant barcodes', () => {
+  assert.equal(isHighConfidenceShippingBarcode('SPXID06330541061C'), true);
+  assert.equal(isHighConfidenceShippingBarcode('261224Q7FE2HYF'), true);
+  assert.equal(isHighConfidenceShippingBarcode('340354865998080088'), true);
+  assert.equal(isHighConfidenceShippingBarcode('3403548659980'), true);
+  assert.equal(isHighConfidenceShippingBarcode('6BXU'), false);
+  assert.equal(isHighConfidenceShippingBarcode('abc 123'), false);
+});
+
+test('videoTimestampStream formats WIB timestamp and watermark lines accurately', () => {
+  const sampleDate = new Date('2026-12-26T04:38:09.000Z'); // 11:38:09 WIB
+  assert.equal(formatVideoTimestampWib(sampleDate), '26/12/2026 11:38:09 WIB');
+  const lines = buildVideoWatermarkLines({
+    nowDate: sampleDate,
+    modeLabel: 'PACKING',
+    identifier: '#261226UQ187W',
+    officerName: 'Andi',
+  });
+  assert.equal(lines.primaryLine, '26/12/2026 11:38:09 WIB');
+  assert.equal(lines.secondaryLine, 'PACKING · #261226UQ187W · Andi');
+});
+

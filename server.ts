@@ -786,6 +786,101 @@ function getPublicPancakeConfig(): PancakeConnectionPublicStatus {
   };
 }
 
+let lastPancakeGasHydrateAttemptMs = 0;
+
+async function syncPancakeConfigToGas(
+  requestedScriptUrl: unknown,
+  sessionToken: string,
+  action: 'savePancakeConfig' | 'clearPancakeConfig'
+): Promise<boolean> {
+  const effectiveScriptUrl = getServerGasScriptUrl(requestedScriptUrl);
+  if (!effectiveScriptUrl) return false;
+  try {
+    const body =
+      action === 'savePancakeConfig'
+        ? {
+            action: 'savePancakeConfig',
+            token: sessionToken,
+            pancakeConfig: {
+              connected: serverPancakeConfig.connected,
+              shopId: serverPancakeConfig.shopId,
+              shopName: serverPancakeConfig.shopName,
+              apiKey: activePancakeApiKey,
+              autoLookupOnScan: serverPancakeConfig.autoLookupOnScan,
+            },
+          }
+        : {
+            action: 'clearPancakeConfig',
+            token: sessionToken,
+          };
+    const resp = await fetch(effectiveScriptUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(body),
+    });
+    const text = await resp.text();
+    const parsed = parseGasResponseJson(text, resp.ok, resp.status);
+    return Boolean(parsed.ok && parsed.data && parsed.data.status === 'ok');
+  } catch {
+    return false;
+  }
+}
+
+async function hydratePancakeConfigFromGasIfNeeded(
+  requestedScriptUrl: unknown,
+  sessionToken: string,
+  force = false
+): Promise<boolean> {
+  const existingKey =
+    activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
+  if (serverPancakeConfig.connected && serverPancakeConfig.shopId && existingKey) {
+    return true;
+  }
+  const now = Date.now();
+  if (!force && now - lastPancakeGasHydrateAttemptMs < 10_000) {
+    return false;
+  }
+  const effectiveScriptUrl = getServerGasScriptUrl(requestedScriptUrl);
+  if (!effectiveScriptUrl) return false;
+  lastPancakeGasHydrateAttemptMs = now;
+  try {
+    const resp = await fetch(effectiveScriptUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'getPancakeConfig',
+        token: sessionToken,
+      }),
+    });
+    const text = await resp.text();
+    const parsed = parseGasResponseJson(text, resp.ok, resp.status);
+    const cfg =
+      parsed.ok && parsed.data && typeof parsed.data.pancakeConfig === 'object'
+        ? (parsed.data.pancakeConfig as {
+            connected?: boolean;
+            shopId?: string;
+            shopName?: string;
+            apiKey?: string;
+            autoLookupOnScan?: boolean;
+          })
+        : null;
+    if (cfg && cfg.connected && cfg.shopId && cfg.apiKey) {
+      serverPancakeConfig.connected = true;
+      serverPancakeConfig.shopId = String(cfg.shopId).trim();
+      serverPancakeConfig.shopName =
+        String(cfg.shopName || '').trim() || `Shop ${serverPancakeConfig.shopId}`;
+      serverPancakeConfig.autoLookupOnScan = cfg.autoLookupOnScan !== false;
+      serverPancakeConfig.lastError = null;
+      activePancakeApiKey = String(cfg.apiKey).trim();
+      persistDbToDisk();
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 interface ServerDriveFolderConfig {
   driveRootFolderName: string;
   driveRootFolderId: string;
@@ -2816,6 +2911,7 @@ async function startServer() {
             expiresAtMs: data.expiresAt || Date.now() + SESSION_DURATION_MS,
           });
           persistDbToDisk();
+          void hydratePancakeConfigFromGasIfNeeded(effectiveScriptUrl, data.token);
         }
         return res.json(data);
       } catch {
@@ -2874,6 +2970,7 @@ async function startServer() {
         now
       );
       persistDbToDisk();
+      void hydratePancakeConfigFromGasIfNeeded(effectiveScriptUrl, token);
 
       // [AWAL BAGIAN YANG DIGANTI DI server.ts: Muat Foto Profil Saat Login & Endpoint Ganti Foto Profil]
       recordLoginLog(entry.nama, resolvedRole, 'Berhasil');
@@ -4210,11 +4307,16 @@ async function startServer() {
     });
   });
 
-  app.get('/api/pancake/status', (req, res) => {
+  app.get('/api/pancake/status', async (req, res) => {
     const auth = verifyRequestToken(req, true);
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
     }
+    await hydratePancakeConfigFromGasIfNeeded(
+      req.query.scriptUrl,
+      auth.session.token,
+      true
+    );
     return res.json({
       status: 'ok',
       pancake: getPublicPancakeConfig(),
@@ -4231,6 +4333,10 @@ async function startServer() {
     if (!shopCheck.valid) {
       return res.status(400).json({ status: 'error', message: shopCheck.error });
     }
+    await hydratePancakeConfigFromGasIfNeeded(
+      req.body?.scriptUrl,
+      auth.session.token
+    );
     const incomingKeyRaw = String(req.body?.apiKey || '').trim();
     const resolvedKey =
       incomingKeyRaw ||
@@ -4277,10 +4383,18 @@ async function startServer() {
       serverPancakeConfig.lastError = null;
       activePancakeApiKey = keyCheck.apiKey;
       persistDbToDisk();
+      const cloudSaved = await syncPancakeConfigToGas(
+        req.body?.scriptUrl,
+        auth.session.token,
+        'savePancakeConfig'
+      );
 
       return res.json({
         status: 'ok',
-        message: 'POS Pancake berhasil terhubung & tersimpan permanen!',
+        cloudSaved,
+        message: cloudSaved
+          ? 'POS Pancake terhubung & tersimpan permanen di server dan Apps Script!'
+          : 'POS Pancake berhasil terhubung & tersimpan di server.',
         pancake: getPublicPancakeConfig(),
       });
     } catch (err) {
@@ -4293,7 +4407,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/pancake/disconnect', (req, res) => {
+  app.post('/api/pancake/disconnect', async (req, res) => {
     const auth = verifyRequestToken(req, true);
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
@@ -4304,6 +4418,11 @@ async function startServer() {
     serverPancakeConfig.lastError = null;
     activePancakeApiKey = '';
     persistDbToDisk();
+    await syncPancakeConfigToGas(
+      req.body?.scriptUrl,
+      auth.session.token,
+      'clearPancakeConfig'
+    );
     return res.json({
       status: 'ok',
       pancake: getPublicPancakeConfig(),
@@ -4315,6 +4434,10 @@ async function startServer() {
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
     }
+    await hydratePancakeConfigFromGasIfNeeded(
+      req.body?.scriptUrl,
+      auth.session.token
+    );
     const effectiveKey =
       activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
     if (!serverPancakeConfig.connected || !serverPancakeConfig.shopId || !effectiveKey) {
@@ -4426,6 +4549,10 @@ async function startServer() {
     }
 
     // 2. Jika POS Pancake terhubung, cari order langsung via search API POS Pancake
+    await hydratePancakeConfigFromGasIfNeeded(
+      req.body?.scriptUrl,
+      auth.session.token
+    );
     const effectiveKey =
       activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
     if (
@@ -5315,14 +5442,27 @@ async function startServer() {
       totalChunks,
     } = req.body || {};
 
-    const cleanOrder = String(nomorOrder || '').trim();
+    const rawOrder = String(nomorOrder || '').trim();
     const cleanResi = String(nomorResi || '').trim();
-    const cleanScan = String(scannedCode || cleanOrder || cleanResi).trim();
-    if (!cleanOrder && !cleanResi && !cleanScan) {
+    const cleanScan = String(scannedCode || rawOrder || cleanResi).trim();
+    if (!rawOrder && !cleanResi && !cleanScan) {
       return res.status(400).json({
         status: 'error',
         message: 'Nomor Order atau Nomor Resi retur wajib diisi.',
       });
+    }
+    // Jika hanya resi yang discan, cari Nomor Order pasangannya di Data Packing agar folder Drive tergabung di #<nomorOrder>
+    let cleanOrder = rawOrder;
+    if (!cleanOrder && (cleanResi || cleanScan)) {
+      const lookupLower = (cleanResi || cleanScan).toLowerCase();
+      const matchedPacking = serverDataPackingRows.find(
+        (r) =>
+          (r.nomorResi && r.nomorResi.trim().toLowerCase() === lookupLower) ||
+          (r.nomorOrder && r.nomorOrder.trim().toLowerCase() === lookupLower)
+      );
+      if (matchedPacking && matchedPacking.nomorOrder) {
+        cleanOrder = matchedPacking.nomorOrder.trim();
+      }
     }
 
     const incomingPhotos = Array.isArray(photos) ? photos.slice(0, 10) : [];
@@ -5506,6 +5646,10 @@ async function startServer() {
                 tanggalRetur,
                 jamRetur,
                 dateFolder: getWibDateTimeParts(now).dateFolderDDMMYYYY,
+                orderFolderName: buildDriveOrderFolderName(
+                  cleanOrder,
+                  cleanResi || cleanScan
+                ),
                 ...resolveEffectiveDriveFolder(
                   req.body?.driveRootFolderName,
                   req.body?.driveRootFolderId

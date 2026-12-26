@@ -1583,19 +1583,19 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
       buildPickupVideoFileName,
     } = await import('./packingLogic');
 
-    // 2026-12-16T18:00:00Z == 2026-12-17 01:00 WIB -> DD-MM-YYYY = 17-12-2026
+    // 2026-12-16T18:00:00Z == 2026-12-17 01:00 WIB -> dd/mm/yyyy = 17/12/2026
     const wib = getWibDateTimeParts(new Date('2026-12-16T18:00:00.000Z'));
-    assert.equal(wib.dateFolderDDMMYYYY, '17-12-2026');
-    assert.equal(wib.dateCompactFolder, '17-12-2026');
+    assert.equal(wib.dateFolderDDMMYYYY, '17/12/2026');
+    assert.equal(wib.dateCompactFolder, '17/12/2026');
 
     // Folder order tidak pernah menggandakan tanda #
-    assert.equal(buildDriveOrderFolderName('#261217ORD01', 'SPX111'), 'No. Order #261217ORD01');
-    assert.equal(buildDriveOrderFolderName('', 'SPXID06904542499C'), 'No. Order #SPXID06904542499C');
+    assert.equal(buildDriveOrderFolderName('#261217ORD01', 'SPX111'), '#261217ORD01');
+    assert.equal(buildDriveOrderFolderName('', 'SPXID06904542499C'), '#SPXID06904542499C');
 
-    // Folder path lengkap DD-MM-YYYY/No. Order #xxxx
+    // Folder path lengkap dd/mm/yyyy/#xxxx
     assert.equal(
       buildDriveFolderPath('Rekaman_Packing_ECommerce', wib.dateFolderDDMMYYYY, '261217ORD01'),
-      '/Rekaman_Packing_ECommerce/17-12-2026/No. Order #261217ORD01/'
+      '/Rekaman_Packing_ECommerce/17/12/2026/#261217ORD01/'
     );
 
     // Nama file Packing & Pickup berada di dalam folder order yang sama

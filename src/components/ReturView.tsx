@@ -55,6 +55,11 @@ import {
 } from '../utils/hardware';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
 import { SourceBadge } from './SourceBadge';
+import {
+  createTimestampedRecordingStream,
+  formatVideoTimestampWib,
+  type TimestampedRecordingPipeline,
+} from '../utils/videoTimestampStream';
 import type {
   ScanFrameWorkerRequest,
   ScanFrameWorkerResponse,
@@ -242,8 +247,21 @@ export const ReturView: React.FC<ReturViewProps> = ({
     captureStageRef.current = captureStage;
   }, [captureStage]);
 
-  void activePackerName;
   void onRefreshReturs;
+
+  const timestampPipelineRef = useRef<TimestampedRecordingPipeline | null>(null);
+  const [liveWibClock, setLiveWibClock] = useState<string>(() =>
+    formatVideoTimestampWib(new Date())
+  );
+
+  useEffect(() => {
+    if (viewMode !== 'capture' || captureStage !== 'unboxing_video') return;
+    setLiveWibClock(formatVideoTimestampWib(new Date()));
+    const id = window.setInterval(() => {
+      setLiveWibClock(formatVideoTimestampWib(new Date()));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [viewMode, captureStage]);
 
   // Buka detail retur otomatis jika dikirim dari tab Data
   useEffect(() => {
@@ -260,13 +278,15 @@ export const ReturView: React.FC<ReturViewProps> = ({
     }, 3400);
   }, []);
 
-  // Pastikan parent tahu bila sedang merekam video agar bottom nav terkunci
+  // Pastikan parent tahu bila sedang merekam atau di kamera fullscreen video unboxing agar bottom nav tersembunyi
   useEffect(() => {
-    onRecordingStateChange?.(isRecordingVideo);
+    onRecordingStateChange?.(
+      isRecordingVideo || (viewMode === 'capture' && captureStage === 'unboxing_video')
+    );
     return () => {
       onRecordingStateChange?.(false);
     };
-  }, [isRecordingVideo, onRecordingStateChange]);
+  }, [isRecordingVideo, viewMode, captureStage, onRecordingStateChange]);
 
   // Bersihkan blob object URL saat berganti atau unmount
   useEffect(() => {
@@ -290,6 +310,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
       }
     }
     mediaRecorderRef.current = null;
+    if (timestampPipelineRef.current) {
+      timestampPipelineRef.current.stop();
+      timestampPipelineRef.current = null;
+    }
     if (captureStreamRef.current) {
       captureStreamRef.current.getTracks().forEach((t) => t.stop());
       captureStreamRef.current = null;
@@ -630,7 +654,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
             } finally {
               nativeBusy = false;
             }
-          }, 120);
+          }, 65);
         } else {
           worker = new Worker(
             new URL('../workers/barcodeScanner.worker.ts', import.meta.url),
@@ -659,17 +683,23 @@ export const ReturView: React.FC<ReturViewProps> = ({
           scanTimer = window.setInterval(() => {
             const v = barcodeVideoRef.current;
             if (cancelled || !v || !ctx || !worker || workerBusy || v.readyState < 2) return;
-            const srcW = v.videoWidth || 0;
-            const srcH = v.videoHeight || 0;
-            if (!srcW || !srcH) return;
-            // Jaga rasio aspek asli kamera agar garis barcode 1D tidak terdistorsi/gepeng!
-            const maxScanDim = 960;
+            const vw = v.videoWidth || 0;
+            const vh = v.videoHeight || 0;
+            if (!vw || !vh) return;
+            const useCenterCrop = frameId % 2 === 1;
+            const srcX = useCenterCrop ? Math.round(vw * 0.08) : 0;
+            const srcY = useCenterCrop ? Math.round(vh * 0.19) : 0;
+            const srcW = useCenterCrop ? Math.round(vw * 0.84) : vw;
+            const srcH = useCenterCrop ? Math.round(vh * 0.62) : vh;
+            const maxScanDim = 720;
             const scale = Math.min(1, maxScanDim / Math.max(srcW, srcH));
-            const w = Math.max(1, Math.round(srcW * scale));
-            const h = Math.max(1, Math.round(srcH * scale));
-            canvas.width = w;
-            canvas.height = h;
-            ctx.drawImage(v, 0, 0, w, h);
+            const w = Math.max(160, Math.round(srcW * scale));
+            const h = Math.max(160, Math.round(srcH * scale));
+            if (canvas.width !== w || canvas.height !== h) {
+              canvas.width = w;
+              canvas.height = h;
+            }
+            ctx.drawImage(v, srcX, srcY, srcW, srcH, 0, 0, w, h);
             const imgData = ctx.getImageData(0, 0, w, h);
             workerBusy = true;
             frameId += 1;
@@ -678,9 +708,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
               width: w,
               height: h,
               buffer: imgData.data.buffer,
+              fastMode: true,
             };
             worker.postMessage(req, [imgData.data.buffer]);
-          }, 130);
+          }, 60);
         }
       } catch {
         if (!cancelled) {
@@ -880,7 +911,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
     }
   };
 
-  // Rekam video langsung dari kamera
+  // Rekam video langsung dari kamera (dengan burned-in WIB timestamp HQ)
   const handleStartVideoRecording = () => {
     if (!captureStreamRef.current) {
       setFormError('Kamera tidak tersedia. Gunakan tombol Upload Video dari Perangkat.');
@@ -888,8 +919,23 @@ export const ReturView: React.FC<ReturViewProps> = ({
     }
     setFormError('');
     try {
+      if (timestampPipelineRef.current) {
+        timestampPipelineRef.current.stop();
+        timestampPipelineRef.current = null;
+      }
+      const tsHandle = createTimestampedRecordingStream({
+        sourceStream: captureStreamRef.current,
+        videoEl: captureVideoRef.current,
+        modeLabel: 'RETUR UNBOXING',
+        getIdentifier: () =>
+          activeNomorOrder || activeNomorResi || activeScannedCode,
+        officerName: activePackerName,
+        deviceName: settings.deviceName,
+      });
+      timestampPipelineRef.current = tsHandle;
+
       const { recorder, mimeType: preferredMime } = createSafeMediaRecorder(
-        captureStreamRef.current,
+        tsHandle.stream,
         getTargetVideoBitrate(settings.videoResolution, isIOSDevice())
       );
       recordedChunksRef.current = [];
@@ -902,6 +948,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
         if (recordTimerRef.current !== null) {
           window.clearInterval(recordTimerRef.current);
           recordTimerRef.current = null;
+        }
+        if (timestampPipelineRef.current) {
+          timestampPipelineRef.current.stop();
+          timestampPipelineRef.current = null;
         }
         const elapsed = Math.max(
           1,
@@ -948,6 +998,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
         setRecordingSeconds(secs);
       }, 250);
     } catch {
+      if (timestampPipelineRef.current) {
+        timestampPipelineRef.current.stop();
+        timestampPipelineRef.current = null;
+      }
       setFormError('Browser gagal memulai perekaman video. Gunakan Upload Video sebagai alternatif.');
       setIsRecordingVideo(false);
     }
@@ -1090,14 +1144,179 @@ export const ReturView: React.FC<ReturViewProps> = ({
     const beforePhotos = draftPhotos.filter((p) => p.stage === 'before');
     const afterPhotos = draftPhotos.filter((p) => p.stage === 'after');
     const legacyPhotos = draftPhotos.filter((p) => !p.stage);
-    const hasVideo = Boolean(activeVideoPreview);
-    const stageSteps: Array<{ key: ReturCaptureStage; label: string }> = [
-      { key: 'initial_photos', label: `1. Foto Awal (${Math.min(beforePhotos.length, RETUR_INITIAL_PHOTO_TARGET)}/${RETUR_INITIAL_PHOTO_TARGET})` },
-      { key: 'unboxing_video', label: '2. Video Unboxing' },
-      { key: 'after_photos', label: `3. Foto Akhir (${afterPhotos.length})` },
-      { key: 'summary', label: '4. Semua Bukti' },
+    const stageOrder: ReturCaptureStage[] = [
+      'initial_photos',
+      'unboxing_video',
+      'after_photos',
+      'summary',
     ];
-    const currentStageIndex = stageSteps.findIndex((s) => s.key === captureStage);
+    const currentStageIndex = stageOrder.indexOf(captureStage);
+
+    // =========================================================================
+    // TAHAP 2 — VIDEO UNBOXING FULLSCREEN (SAMA SEPERTI LAYAR REKAM PACKING)
+    // =========================================================================
+    if (captureStage === 'unboxing_video') {
+      return (
+        <div
+          data-testid="retur-capture-workspace"
+          data-retur-stage={captureStage}
+          className="fixed inset-0 z-50 w-screen h-dvh bg-black overflow-hidden"
+        >
+          <input
+            ref={videoFileInputRef}
+            data-testid="retur-video-file-input"
+            type="file"
+            accept="video/*"
+            onChange={handleVideoFileSelected}
+            className="hidden"
+          />
+
+          {/* Kamera Fullscreen Edge-to-Edge */}
+          <video
+            ref={captureVideoRef}
+            autoPlay
+            playsInline
+            muted
+            className={`w-full h-full object-cover ${cameraError ? 'hidden' : 'block'}`}
+          />
+
+          {/* Fallback jika kamera gagal dibuka */}
+          {cameraError && (
+            <div className="absolute inset-0 z-10 bg-neutral-950 flex flex-col items-center justify-center gap-3 p-6 text-center">
+              <CameraOff className="w-10 h-10 text-neutral-400" />
+              <p className="text-xs sm:text-sm text-neutral-300 max-w-sm leading-relaxed">
+                {cameraError}
+              </p>
+              <button
+                type="button"
+                onClick={() => setCameraRetryKey((k) => k + 1)}
+                className="h-10 px-4 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Coba Kamera Lagi</span>
+              </button>
+            </div>
+          )}
+
+          {/* Overlay Fullscreen Atas + Bawah (aman di bawah Dynamic Island & Home Bar iPhone) */}
+          <div
+            data-testid="retur-fullscreen-video-overlay"
+            className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
+          >
+            {/* Scrim Atas: REC / Tahap 2/4 + Jam WIB + Tombol Kembali */}
+            <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5 pointer-events-auto">
+              <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
+                {isRecordingVideo ? (
+                  <div
+                    data-testid="retur-rec-timer"
+                    className="inline-flex items-center gap-2 bg-neutral-950/85 backdrop-blur-md border border-red-500/80 px-3 py-1.5 rounded-full text-sm text-white shadow-lg shrink-0"
+                  >
+                    <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse shrink-0" />
+                    <span className="font-bold tracking-wide">REC</span>
+                    <span className="font-mono font-bold tabular-nums">
+                      {formatDurationMMSS(recordingSeconds)}
+                    </span>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="retur-back-btn"
+                    onClick={() => {
+                      stopCaptureCamera();
+                      setViewMode('list');
+                    }}
+                    aria-label="Kembali ke daftar retur"
+                    className="h-10 px-3 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Kembali</span>
+                  </button>
+                )}
+
+                <div className="flex flex-col items-end gap-1 min-w-0 shrink-0">
+                  <span
+                    data-testid="retur-stage-indicator"
+                    className="text-[11px] font-bold text-neutral-100 bg-neutral-950/80 backdrop-blur-md border border-white/20 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
+                  >
+                    Tahap 2 / 4
+                  </span>
+                  <span
+                    data-testid="retur-live-wib-timestamp"
+                    className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
+                  >
+                    {liveWibClock}
+                  </span>
+                </div>
+              </div>
+
+              {formError && (
+                <div
+                  data-testid="retur-form-error"
+                  role="alert"
+                  className="max-w-md mx-auto w-full px-3 py-2 rounded-xl bg-red-950/90 border border-red-500/70 text-red-100 text-xs font-medium flex items-start gap-2 shadow-xl"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{formError}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Scrim Bawah: Info Order/Resi + Tombol Mulai Rekam / Stop + Upload Video */}
+            <div className="w-full bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+18px),1.5rem)] pointer-events-auto">
+              <div className="max-w-md mx-auto w-full space-y-2.5">
+                <div className="bg-neutral-500/35 backdrop-blur-md border border-white/25 rounded-xl px-3.5 py-2.5 shadow-sm flex items-center justify-between gap-2 text-xs">
+                  <span className="text-white/85 font-medium shrink-0">
+                    {activeDetectedLabel}
+                  </span>
+                  <span
+                    data-testid="retur-active-identifier"
+                    className="font-mono font-bold text-emerald-300 truncate"
+                  >
+                    {activeNomorResi || activeNomorOrder || activeScannedCode}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {!isRecordingVideo ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="retur-start-video-btn"
+                        onClick={handleStartVideoRecording}
+                        disabled={Boolean(cameraError)}
+                        className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] disabled:opacity-45 text-white font-bold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer shadow-lg transition-all"
+                      >
+                        <Video className="w-4 h-4 shrink-0" />
+                        <span>Mulai Rekam</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="retur-upload-video-btn"
+                        onClick={() => videoFileInputRef.current?.click()}
+                        className="min-h-[48px] px-4 py-2.5 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 border border-white/25 text-white font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <Upload className="w-4 h-4 shrink-0" />
+                        <span>Upload Video</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="retur-stop-video-btn"
+                      onClick={handleStopVideoRecording}
+                      className="w-full min-h-[50px] px-4 py-3 rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] text-white font-bold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer shadow-xl transition-all"
+                    >
+                      <StopCircle className="w-4 h-4 shrink-0" />
+                      <span>Stop Rekaman ({formatDurationMMSS(recordingSeconds)})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
 
     return (
       <div
@@ -1106,8 +1325,8 @@ export const ReturView: React.FC<ReturViewProps> = ({
         className="flex-1 min-h-0 h-full w-full overflow-y-auto overscroll-contain"
       >
         <div className="max-w-5xl mx-auto w-full space-y-4 pb-6">
-          {/* Baris Header Kembali + Identitas Order/Resi */}
-          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-4 py-3 space-y-3">
+          {/* Baris Header Ringkas: Tombol Kembali + Identitas Order/Resi + Tahap X / 4 saja */}
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <button
@@ -1141,40 +1360,12 @@ export const ReturView: React.FC<ReturViewProps> = ({
                 </div>
               </div>
 
-              <div className="text-xs font-semibold text-neutral-600 dark:text-neutral-300 tabular-nums">
+              <div
+                data-testid="retur-stage-indicator"
+                className="text-xs font-bold text-orange-600 dark:text-orange-400 bg-orange-500/10 border border-orange-500/25 px-3 py-1.5 rounded-full tabular-nums shrink-0"
+              >
                 Tahap {Math.max(1, currentStageIndex + 1)} / 4
               </div>
-            </div>
-
-            {/* Stepper Tahapan Retur */}
-            <div
-              data-testid="retur-stage-stepper"
-              className="grid grid-cols-2 sm:grid-cols-4 gap-2"
-            >
-              {stageSteps.map((step, idx) => {
-                const isActive = step.key === captureStage;
-                const isDone =
-                  (step.key === 'initial_photos' && beforePhotos.length >= RETUR_INITIAL_PHOTO_TARGET) ||
-                  (step.key === 'unboxing_video' && hasVideo) ||
-                  (step.key === 'after_photos' && afterPhotos.length >= 1 && captureStage === 'summary') ||
-                  idx < currentStageIndex;
-                return (
-                  <div
-                    key={step.key}
-                    data-testid={`retur-step-${step.key}`}
-                    className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
-                      isActive
-                        ? 'bg-orange-500/12 border-orange-500 text-orange-600 dark:text-orange-400'
-                        : isDone
-                        ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-700 dark:text-emerald-400'
-                        : 'bg-neutral-50 dark:bg-neutral-950 border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400'
-                    }`}
-                  >
-                    {isDone && !isActive && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
-                    <span className="truncate tabular-nums">{step.label}</span>
-                  </div>
-                );
-              })}
             </div>
           </div>
 
@@ -1197,7 +1388,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
             className="hidden"
           />
 
-          {/* TAHAP 1 - 3: FOKUS KAMERA SESUAI TAHAP (MEDIA BARU TAMPIL SEMUA DI TAHAP 4) */}
+          {/* TAHAP 1 & 3: FOKUS KAMERA FOTO (TAHAP 2 VIDEO FULLSCREEN, MEDIA LENGKAP DI TAHAP 4) */}
           {captureStage !== 'summary' ? (
             <div className="max-w-3xl mx-auto w-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl overflow-hidden shadow-xs">
               {/* Banner Instruksi Tahap Aktif */}
@@ -1206,15 +1397,12 @@ export const ReturView: React.FC<ReturViewProps> = ({
                   <div className="text-sm font-bold text-neutral-900 dark:text-white">
                     {captureStage === 'initial_photos' &&
                       `Ambil 3 Foto Awal (${beforePhotos.length}/${RETUR_INITIAL_PHOTO_TARGET})`}
-                    {captureStage === 'unboxing_video' && 'Rekam Video Unboxing'}
                     {captureStage === 'after_photos' &&
                       `Ambil Foto Setelah Unboxing (${afterPhotos.length} diambil)`}
                   </div>
                   <p className="text-xs text-neutral-500 dark:text-neutral-400">
                     {captureStage === 'initial_photos' &&
                       'Foto kondisi paket sebelum dibuka sebanyak 3x, setelah lengkap otomatis lanjut ke video unboxing.'}
-                    {captureStage === 'unboxing_video' &&
-                      'Rekam atau upload video unboxing paket, setelah selesai otomatis lanjut ke tahap foto akhir.'}
                     {captureStage === 'after_photos' &&
                       'Ambil foto barang setelah paket dibuka, lalu klik Selesai untuk menampilkan semua bukti.'}
                   </p>
@@ -1330,43 +1518,6 @@ export const ReturView: React.FC<ReturViewProps> = ({
                     >
                       <Upload className="w-4 h-4 shrink-0" />
                       <span>Upload Foto</span>
-                    </button>
-                  </>
-                )}
-
-                {captureStage === 'unboxing_video' && (
-                  <>
-                    {!isRecordingVideo ? (
-                      <button
-                        type="button"
-                        data-testid="retur-start-video-btn"
-                        onClick={handleStartVideoRecording}
-                        disabled={Boolean(cameraError)}
-                        className="flex-1 min-w-[160px] min-h-[46px] px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] disabled:opacity-45 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
-                      >
-                        <Video className="w-4 h-4 shrink-0" />
-                        <span>Mulai Rekam Video Unboxing</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        data-testid="retur-stop-video-btn"
-                        onClick={handleStopVideoRecording}
-                        className="flex-1 min-w-[160px] min-h-[46px] px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
-                      >
-                        <StopCircle className="w-4 h-4 shrink-0" />
-                        <span>Stop Rekaman ({formatDurationMMSS(recordingSeconds)})</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      data-testid="retur-upload-video-btn"
-                      disabled={isRecordingVideo}
-                      onClick={() => videoFileInputRef.current?.click()}
-                      className="min-h-[46px] px-4 py-2.5 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                    >
-                      <Upload className="w-4 h-4 shrink-0" />
-                      <span>Upload Video</span>
                     </button>
                   </>
                 )}
