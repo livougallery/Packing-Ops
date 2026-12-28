@@ -116,6 +116,10 @@ import {
 import { isSessionExpiredHttpError } from '../utils/sessionHttp';
 import { getConfiguredScriptUrl } from '../config';
 import {
+  buildPancakeAuthHeaders,
+  saveStoredSealedPancakeConfig,
+} from '../utils/pancakePos';
+import {
   createTimestampedRecordingStream,
   formatVideoTimestampWib,
   type TimestampedRecordingPipeline,
@@ -997,7 +1001,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           }
           setQcLiveStatusNote(
             silentIfUnreadable
-              ? 'OCR Lokal aktif · Ketuk isi manual jika perlu'
+              ? 'OCR Lokal aktif · Dekatkan tabel produk di label atau ketuk isi'
               : localRes.guidance
           );
           return false;
@@ -1242,6 +1246,31 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     handleCheckItemsFromLiveCamera,
   ]);
 
+  // Pemantauan baca label otomatis berkelanjutan saat daftar produk masih kosong:
+  // jika POS Pancake belum terhubung atau order belum ada di POS, kamera terus mencoba membaca tabel produk
+  // pada label pengiriman setiap ~2.8 detik saat pengguna mendekatkan label ke kamera!
+  useEffect(() => {
+    if (!isRecording || !sessionToken || qcLabelItems.length > 0) return;
+
+    const runLabelAutoRead = () => {
+      if (!isRecordingRef.current) return;
+      if (qcLabelItemsRef.current.length > 0) return;
+      if (aiServiceUnavailableRef.current) return;
+      if (qcModalOpenRef.current || isReadingLabelLiveRef.current) return;
+      void handleReadLabelFromLiveCamera(true);
+    };
+
+    const intervalId = window.setInterval(runLabelAutoRead, 2800);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [
+    isRecording,
+    sessionToken,
+    qcLabelItems.length,
+    handleReadLabelFromLiveCamera,
+  ]);
+
   // Jika Data Packing baru tersinkronisasi saat rekaman sudah berjalan, tampilkan produk otomatis
   useEffect(() => {
     if (!isRecording || !activeOrder || qcLabelItems.length > 0) return;
@@ -1422,11 +1451,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
 
         fetch('/api/pancake/lookup-order', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${sessionToken}`,
-            'x-packbukti-token': sessionToken,
-          },
+          headers: buildPancakeAuthHeaders(sessionToken, true),
           body: JSON.stringify({
             scannedCode: matched.scannedCode,
             nomorOrder: matched.nomorOrder,
@@ -1445,6 +1470,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             return r.ok ? json : null;
           })
           .then((data) => {
+            if (data?.sealedConfig) {
+              saveStoredSealedPancakeConfig(data.sealedConfig);
+            }
             if (!isRecordingRef.current) return;
             if (
               data &&

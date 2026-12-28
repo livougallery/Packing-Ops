@@ -106,3 +106,52 @@ test('parseShippingLabelOcrText extracts product row from Shopee shipping label 
   assert.match(parsed.items[0].color, /Seaweed/i);
   assert.equal(parsed.items[0].qty, 1);
 });
+
+test('parseShippingLabelOcrText handles wrapped SKU continuation and missing header row', () => {
+  const wrappedSkuOcr = `
+    # Nama Produk SKU Variasi Qty
+    1 CASSCA - Carriere Knit Dress CSC-DRS-06-S Seaweed 1
+    WD
+    Pesan: 261225R6AU5QNY
+  `;
+  const parsedWrapped = parseShippingLabelOcrText(wrappedSkuOcr);
+  assert.equal(parsedWrapped.labelReadable, true);
+  assert.equal(parsedWrapped.items.length, 1);
+  assert.match(parsedWrapped.items[0].productName, /Carriere Knit Dress/i);
+  assert.match(parsedWrapped.items[0].color, /Seaweed/i);
+
+  const headerlessOcr = `
+    No. Pesanan: 261225R6AU5QNY
+    1 CASSCA - Carriere Knit Dress CSC-DRS-06-SWD Seaweed 1
+    Pesan: 261225R6AU5QNY
+  `;
+  const parsedHeaderless = parseShippingLabelOcrText(headerlessOcr);
+  assert.equal(parsedHeaderless.labelReadable, true);
+  assert.equal(parsedHeaderless.items.length, 1);
+  assert.match(parsedHeaderless.items[0].productName, /Carriere Knit Dress/i);
+  assert.match(parsedHeaderless.items[0].color, /Seaweed/i);
+});
+
+test('evaluateLocalOcrPackingResult accurately matches and mismatches Cashmere Beige POS product (Rowe Tee)', () => {
+  const matchingStickerOcr = `
+    Rowe Tee
+    Cashmere Beige . One Size
+    CSC-TEE-12 201226
+  `;
+  const expected = [
+    { productName: 'Rowe Tee', color: 'Cashmere Beige', size: 'One Size', qty: 1 },
+  ];
+  const matchRes = evaluateLocalOcrPackingResult(matchingStickerOcr, expected);
+  assert.equal(matchRes.status, 'match');
+  assert.equal(matchRes.mismatches.length, 0);
+
+  const wrongColorStickerOcr = `
+    Rowe Tee
+    Beauty Black . One Size
+    CSC-TEE-12 201226
+  `;
+  const mismatchRes = evaluateLocalOcrPackingResult(wrongColorStickerOcr, expected);
+  assert.equal(mismatchRes.status, 'mismatch');
+  assert.ok(mismatchRes.mismatches.some((m) => m.field === 'color'));
+});
+

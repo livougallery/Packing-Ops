@@ -15,6 +15,9 @@ import {
 import {
   validatePancakeShopId,
   validatePancakeApiKey,
+  buildPancakeAuthHeaders,
+  saveStoredSealedPancakeConfig,
+  clearStoredSealedPancakeConfig,
   type PancakeConnectionPublicStatus,
 } from '../utils/pancakePos';
 import { isSessionExpiredHttpError } from '../utils/sessionHttp';
@@ -22,6 +25,7 @@ import { getConfiguredScriptUrl } from '../config';
 
 interface PancakePosPanelProps {
   sessionToken: string;
+  initialConfig?: PancakeConnectionPublicStatus | null;
   onStatusChange?: (config: PancakeConnectionPublicStatus) => void;
   onOrdersSynced?: () => Promise<unknown> | void;
   onSessionInvalid?: () => void;
@@ -29,15 +33,21 @@ interface PancakePosPanelProps {
 
 export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
   sessionToken,
+  initialConfig = null,
   onStatusChange,
   onOrdersSynced,
   onSessionInvalid,
 }) => {
-  const [config, setConfig] = useState<PancakeConnectionPublicStatus | null>(null);
-  const [shopIdInput, setShopIdInput] = useState('');
+  const [config, setConfig] = useState<PancakeConnectionPublicStatus | null>(
+    initialConfig
+  );
+  const [isLoadingStatus, setIsLoadingStatus] = useState<boolean>(!initialConfig);
+  const [shopIdInput, setShopIdInput] = useState(initialConfig?.shopId || '');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
-  const [autoLookupOnScan, setAutoLookupOnScan] = useState(true);
+  const [autoLookupOnScan, setAutoLookupOnScan] = useState(
+    initialConfig ? initialConfig.autoLookupOnScan !== false : true
+  );
   const [busyAction, setBusyAction] = useState<
     null | 'connect' | 'sync' | 'disconnect'
   >(null);
@@ -48,6 +58,7 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
 
   const loadStatus = useCallback(async () => {
     if (!sessionToken) return;
+    setIsLoadingStatus(true);
     try {
       const scriptUrl = getConfiguredScriptUrl();
       const statusUrl = scriptUrl
@@ -55,10 +66,7 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
         : '/api/pancake/status';
       const res = await fetch(statusUrl, {
         cache: 'no-store',
-        headers: {
-          Authorization: `Bearer ${sessionToken}`,
-          'x-packbukti-token': sessionToken,
-        },
+        headers: buildPancakeAuthHeaders(sessionToken),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -71,6 +79,9 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
           setErrorMessage(String(data.message));
         }
         return;
+      }
+      if (data?.sealedConfig) {
+        saveStoredSealedPancakeConfig(data.sealedConfig);
       }
       if (data?.pancake) {
         const cfg = data.pancake as PancakeConnectionPublicStatus;
@@ -86,6 +97,8 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
       }
     } catch {
       // Abaikan jika offline
+    } finally {
+      setIsLoadingStatus(false);
     }
   }, [sessionToken, onStatusChange]);
 
@@ -117,11 +130,7 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
     try {
       const res = await fetch('/api/pancake/connect', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-          'x-packbukti-token': sessionToken,
-        },
+        headers: buildPancakeAuthHeaders(sessionToken, true),
         body: JSON.stringify({
           shopId: shopIdInput.trim(),
           apiKey: apiKeyInput.trim(),
@@ -139,6 +148,9 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
             'Gagal menghubungkan POS Pancake. Periksa Shop ID & API Key.'
         );
         return;
+      }
+      if (data.sealedConfig) {
+        saveStoredSealedPancakeConfig(data.sealedConfig);
       }
       if (data.pancake) {
         const cfg = data.pancake as PancakeConnectionPublicStatus;
@@ -164,11 +176,7 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
     try {
       const res = await fetch('/api/pancake/sync-orders', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-          'x-packbukti-token': sessionToken,
-        },
+        headers: buildPancakeAuthHeaders(sessionToken, true),
         body: JSON.stringify({
           pageSize: 50,
           scriptUrl: getConfiguredScriptUrl(),
@@ -207,15 +215,12 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
     try {
       const res = await fetch('/api/pancake/disconnect', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`,
-          'x-packbukti-token': sessionToken,
-        },
+        headers: buildPancakeAuthHeaders(sessionToken, true),
         body: JSON.stringify({ scriptUrl: getConfiguredScriptUrl() }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.pancake) {
+        clearStoredSealedPancakeConfig();
         const cfg = data.pancake as PancakeConnectionPublicStatus;
         setConfig(cfg);
         onStatusChange?.(cfg);
@@ -274,7 +279,9 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
               <div className="text-xs text-slate-400 truncate">
                 {isConnected
                   ? `Terhubung ke Shop #${config?.shopId}`
-                  : 'Belum terhubung'}
+                  : isLoadingStatus
+                    ? 'Memeriksa status koneksi...'
+                    : 'Belum terhubung'}
               </div>
             </div>
           </div>
@@ -284,15 +291,27 @@ export const PancakePosPanel: React.FC<PancakePosPanelProps> = ({
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0 ${
               isConnected
                 ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300'
-                : 'bg-slate-800 border border-slate-700 text-slate-300'
+                : isLoadingStatus
+                  ? 'bg-amber-500/15 border border-amber-500/40 text-amber-300'
+                  : 'bg-slate-800 border border-slate-700 text-slate-300'
             }`}
           >
             <span
               className={`w-2 h-2 rounded-full ${
-                isConnected ? 'bg-emerald-400' : 'bg-slate-500'
+                isConnected
+                  ? 'bg-emerald-400'
+                  : isLoadingStatus
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-slate-500'
               }`}
             />
-            <span>{isConnected ? 'Terhubung' : 'Nonaktif'}</span>
+            <span>
+              {isConnected
+                ? 'Terhubung'
+                : isLoadingStatus
+                  ? 'Memeriksa...'
+                  : 'Nonaktif'}
+            </span>
           </span>
         </div>
 

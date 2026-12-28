@@ -96,7 +96,13 @@ const KNOWN_COLOR_KEYWORDS = [
   'jet black',
   'broken white',
   'off white',
+  'cashmere beige',
+  'deep cocoa',
+  'dark choco',
+  'soft grey',
+  'soft pink',
   'dusty pink',
+  'dusty rose',
   'dark grey',
   'light grey',
   'dark green',
@@ -123,6 +129,7 @@ const KNOWN_COLOR_KEYWORDS = [
   'ivory',
   'cream',
   'krem',
+  'cashmere',
   'beige',
   'khaki',
   'nude',
@@ -131,8 +138,17 @@ const KNOWN_COLOR_KEYWORDS = [
   'sand',
   'champagne',
   'ecru',
+  'vanilla',
+  'pearl',
+  'butter',
+  'latte',
+  'taupe',
+  'camel',
   'navy',
   'dongker',
+  'denim',
+  'cobalt',
+  'indigo',
   'blue',
   'biru',
   'red',
@@ -141,14 +157,20 @@ const KNOWN_COLOR_KEYWORDS = [
   'marun',
   'burgundy',
   'wine',
+  'berry',
+  'brick',
+  'rust',
   'pink',
   'rose',
+  'mauve',
   'peach',
   'salem',
   'coral',
   'terracotta',
+  'clay',
   'orange',
   'oren',
+  'amber',
   'yellow',
   'kuning',
   'mustard',
@@ -160,6 +182,8 @@ const KNOWN_COLOR_KEYWORDS = [
   'army',
   'emerald',
   'seaweed',
+  'matcha',
+  'pistachio',
   'mint',
   'tosca',
   'teal',
@@ -171,9 +195,12 @@ const KNOWN_COLOR_KEYWORDS = [
   'brown',
   'coklat',
   'cokelat',
+  'cocoa',
   'milo',
+  'mocha',
   'mocca',
   'moka',
+  'mahogany',
   'coffee',
   'kopi',
   'caramel',
@@ -184,6 +211,9 @@ const KNOWN_COLOR_KEYWORDS = [
   'grey',
   'gray',
   'abu',
+  'ash',
+  'slate',
+  'stone',
   'silver',
   'charcoal',
   'misty',
@@ -615,48 +645,111 @@ export function parseShippingLabelOcrText(rawOcrText: string): LocalReadLabelOcr
 
   const items: PackingItemSpec[] = [];
 
-  // Cari header tabel produk: "Nama Produk" / "Product" / "SKU" / "Variasi"
+  const parseProductRowCandidate = (line: string): PackingItemSpec | null => {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return null;
+    if (/^(?:pesan|catatan|note|total|no\.?\s*pesanan|penerima|pengirim)\s*[:.]?/i.test(trimmed)) {
+      return null;
+    }
+    if (isShippingLabelNoiseLine(trimmed) || isAppHudNoiseLine(trimmed)) {
+      return null;
+    }
+    // Abaikan pecahan baris SKU pendek (mis. "WD" dari "CSC-DRS-06-S" + "\nWD")
+    if (/^[A-Z0-9-]{1,4}$/.test(trimmed)) {
+      return null;
+    }
+    // Abaikan baris murni kode SKU tanpa nama produk
+    if (isStickerSkuLine(trimmed)) {
+      return null;
+    }
+
+    // Pola baris item Shopee/TikTok/Tokopedia:
+    // "1 CASSCA - Carriere Knit Dress CSC-DRS-06-SWD Seaweed 1"
+    // atau "1 CASSCA - Carriere Knit Dress CSC-DRS-06-S Seaweed 1"
+    const rowMatch = trimmed.match(/^(?:\d+[.)]?\s+)?(.+?)(?:\s+(\d{1,2}))?$/);
+    if (!rowMatch) return null;
+    const body = normalizeOcrWordTypos(rowMatch[1] || '');
+    const trailingQty = rowMatch[2] ? parseInt(rowMatch[2], 10) : 1;
+    const qty =
+      Number.isFinite(trailingQty) && trailingQty >= 1 && trailingQty <= 99
+        ? trailingQty
+        : 1;
+
+    const sku = extractStickerSku(body);
+    let bodyWithoutSku = sku
+      ? body.replace(sku, ' ').replace(/\s+/g, ' ').trim()
+      : body;
+    // Hapus juga sisa pola SKU terpotong (mis. "CSC-DRS-06-S")
+    bodyWithoutSku = bodyWithoutSku
+      .replace(/\b[A-Z]{2,5}-[A-Z0-9]{2,6}(?:-[A-Z0-9]{1,6})+\b/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const varInfo = extractColorAndSizeFromStickerLine(bodyWithoutSku);
+
+    let productName = bodyWithoutSku;
+    if (varInfo.color) {
+      const rxColor = new RegExp(
+        `\\b${varInfo.color.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+        'i'
+      );
+      productName = productName.replace(rxColor, ' ').replace(/\s+/g, ' ').trim();
+    }
+    if (varInfo.size) {
+      const rxSize =
+        varInfo.size.toLowerCase() === 'onesize'
+          ? /\b(?:one\s*-?\s*size|all\s*-?\s*size|free\s*-?\s*size|os)\b/i
+          : new RegExp(
+              `\\b${varInfo.size.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+              'i'
+            );
+      productName = productName.replace(rxSize, ' ').replace(/\s+/g, ' ').trim();
+    }
+    productName = cleanStickerProductNameLine(productName);
+    if (!productName || productName.length < 4) return null;
+    // Pastikan nama produk bukan kata pendek 1 kata non-fashion tanpa warna/SKU
+    const words = productName.split(/\s+/).filter((w) => /[a-zA-Z]{2,}/.test(w));
+    if (words.length === 1 && !sku && !varInfo.color) return null;
+
+    return sanitizePackingItem({
+      productName,
+      color: varInfo.color || '-',
+      size: varInfo.size || '',
+      qty,
+      notes: sku || undefined,
+    });
+  };
+
+  // 1. Cari header tabel produk: "Nama Produk" / "Product" / "SKU" / "Variasi" / "Qty"
   const headerIdx = lines.findIndex((l) =>
     /\b(?:nama\s+produk|product\s+name|variasi|sku)\b/i.test(l)
   );
 
   if (headerIdx >= 0) {
-    for (let i = headerIdx + 1; i < Math.min(lines.length, headerIdx + 12); i += 1) {
+    for (let i = headerIdx + 1; i < Math.min(lines.length, headerIdx + 14); i += 1) {
       const line = lines[i];
       if (/^(?:pesan|catatan|note|total|no\.?\s*pesanan)\s*:/i.test(line)) break;
-      if (isShippingLabelNoiseLine(line) || isAppHudNoiseLine(line)) continue;
-
-      // Pola baris item Shopee: "1 CASSCA - Carriere Knit Dress CSC-DRS-06-SWD Seaweed 1"
-      const rowMatch = line.match(/^(?:\d+\s+)?(.+?)(?:\s+(\d+))?$/);
-      if (!rowMatch) continue;
-      const body = normalizeOcrWordTypos(rowMatch[1] || '');
-      const trailingQty = rowMatch[2] ? parseInt(rowMatch[2], 10) : 1;
-      const qty = Number.isFinite(trailingQty) && trailingQty >= 1 && trailingQty <= 99 ? trailingQty : 1;
-
-      const sku = extractStickerSku(body);
-      const bodyWithoutSku = sku ? body.replace(sku, ' ').replace(/\s+/g, ' ').trim() : body;
-      const varInfo = extractColorAndSizeFromStickerLine(bodyWithoutSku);
-
-      let productName = bodyWithoutSku;
-      if (varInfo.color) {
-        const rxColor = new RegExp(
-          `\\b${varInfo.color.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
-          'i'
-        );
-        productName = productName.replace(rxColor, '').replace(/\s+/g, ' ').trim();
+      const item = parseProductRowCandidate(line);
+      if (item) {
+        items.push(item);
       }
-      productName = cleanStickerProductNameLine(productName);
-      if (productName && productName.length >= 3) {
-        const item = sanitizePackingItem({
-          productName,
-          color: varInfo.color || '-',
-          size: varInfo.size || '',
-          qty,
-          notes: sku || undefined,
-        });
-        if (item) {
-          items.push(item);
-        }
+    }
+  }
+
+  // 2. Fallback bila OCR melewatkan baris header kecil "# Nama Produk SKU Variasi Qty":
+  // Cari baris yang memiliki pola produk nyata (berisi kode SKU atau nama item fashion + nomor urut/warna)
+  if (items.length === 0) {
+    for (const line of lines) {
+      if (isShippingLabelNoiseLine(line) || isAppHudNoiseLine(line)) continue;
+      const hasSku = Boolean(extractStickerSku(line));
+      const hasFashionWord =
+        /\b(?:t-?shirt|tee|shirt|pants|dress|top|blouse|skirt|jacket|hoodie|cardigan|knit|vest|shorts|outer|sweater|tunic|set|celana|baju|kaos|kemeja|jaket|rok)\b/i.test(
+          line
+        );
+      if (!hasSku && !hasFashionWord) continue;
+      const item = parseProductRowCandidate(line);
+      if (item) {
+        items.push(item);
       }
     }
   }

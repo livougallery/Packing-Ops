@@ -598,12 +598,44 @@ const PICKUP_VIDEO_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_pickup_videos');
 const RETUR_MEDIA_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_retur_media');
 const PERSISTENT_DB_PATH = path.join(os.tmpdir(), 'packbukti_realtime_db_v1.json');
 const PERSISTENT_VAULT_KEY_PATH = path.join(os.tmpdir(), '.packbukti_vault_v1.key');
+let cachedDeterministicVaultKey: Buffer | null = null;
 
-function getVaultEncryptionKey(): Buffer {
+function getDeterministicVaultEncryptionKey(): Buffer {
+  if (cachedDeterministicVaultKey) return cachedDeterministicVaultKey;
   const envSecret = String(process.env.SESSION_SECRET || '').trim();
   if (envSecret && envSecret.length >= 16) {
-    return crypto.createHash('sha256').update(`packbukti-vault:${envSecret}`).digest();
+    cachedDeterministicVaultKey = crypto
+      .createHash('sha256')
+      .update(`packbukti-vault-v2:${envSecret}`)
+      .digest();
+    return cachedDeterministicVaultKey;
   }
+  // Turunkan kunci deterministik khusus aplikasi dari identitas project agar tetap konsisten
+  // meski container Cloud Run di-restart / cold-start (API key tidak pernah disimpan plaintext).
+  let projectSeed = '';
+  try {
+    const fbCfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(fbCfgPath)) {
+      const fb = JSON.parse(fs.readFileSync(fbCfgPath, 'utf-8')) as {
+        projectId?: string;
+        appId?: string;
+      };
+      projectSeed = `${fb.projectId || ''}:${fb.appId || ''}`;
+    }
+  } catch {
+    projectSeed = '';
+  }
+  const stableMaterial =
+    projectSeed ||
+    String(process.env.GOOGLE_CLOUD_PROJECT || process.env.K_SERVICE || 'packbukti-server-vault');
+  cachedDeterministicVaultKey = crypto
+    .createHash('sha256')
+    .update(`packbukti-pos-vault-v2:${stableMaterial}:packbukti-internal`)
+    .digest();
+  return cachedDeterministicVaultKey;
+}
+
+function getLegacyTmpVaultKey(): Buffer | null {
   try {
     if (fs.existsSync(PERSISTENT_VAULT_KEY_PATH)) {
       const hex = fs.readFileSync(PERSISTENT_VAULT_KEY_PATH, 'utf-8').trim();
@@ -611,30 +643,22 @@ function getVaultEncryptionKey(): Buffer {
         return Buffer.from(hex, 'hex');
       }
     }
-    const generated = crypto.randomBytes(32);
-    fs.writeFileSync(PERSISTENT_VAULT_KEY_PATH, generated.toString('hex'), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
-    return generated;
   } catch {
-    return crypto
-      .createHash('sha256')
-      .update(typeof SERVER_SESSION_SECRET === 'string' ? SERVER_SESSION_SECRET : SERVER_SESSION_SECRET)
-      .digest();
+    // ignore
   }
+  return null;
 }
 
 function encryptSecretAtRest(plainText: string): string {
   const clean = String(plainText || '').trim();
   if (!clean) return '';
   try {
-    const key = getVaultEncryptionKey();
+    const key = getDeterministicVaultEncryptionKey();
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
     const enc = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
     const tag = cipher.getAuthTag();
-    return `v1:${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`;
+    return `v2:${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`;
   } catch {
     return '';
   }
@@ -642,20 +666,27 @@ function encryptSecretAtRest(plainText: string): string {
 
 function decryptSecretAtRest(payload: string): string {
   const raw = String(payload || '').trim();
-  if (!raw || !raw.startsWith('v1:')) return '';
-  try {
-    const parts = raw.split(':');
-    if (parts.length !== 4) return '';
-    const iv = Buffer.from(parts[1], 'base64');
-    const tag = Buffer.from(parts[2], 'base64');
-    const enc = Buffer.from(parts[3], 'base64');
-    const key = getVaultEncryptionKey();
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8').trim();
-  } catch {
-    return '';
+  if (!raw || (!raw.startsWith('v1:') && !raw.startsWith('v2:'))) return '';
+  const parts = raw.split(':');
+  if (parts.length !== 4) return '';
+  const iv = Buffer.from(parts[1], 'base64');
+  const tag = Buffer.from(parts[2], 'base64');
+  const enc = Buffer.from(parts[3], 'base64');
+
+  const candidateKeys: Buffer[] = [getDeterministicVaultEncryptionKey()];
+  const legacyKey = getLegacyTmpVaultKey();
+  if (legacyKey) candidateKeys.push(legacyKey);
+
+  for (const key of candidateKeys) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8').trim();
+    } catch {
+      // Coba kandidat key berikutnya
+    }
   }
+  return '';
 }
 
 // Akun yang sudah ada sebelumnya dianggap sudah menyelesaikan panduan awal
@@ -824,6 +855,69 @@ function getPublicPancakeConfig(): PancakeConnectionPublicStatus {
     lastError: serverPancakeConfig.lastError,
     syncedOrdersCount: serverPancakeConfig.syncedOrdersCount,
   };
+}
+
+/**
+ * Mengenkripsi konfigurasi POS Pancake aktif menjadi token tersegel (AES-256-GCM server-only)
+ * agar tetap otomatis pulih setelah container restart/cold-start tanpa pernah mengirim API key plaintext.
+ */
+function sealCurrentPancakeConfig(): string {
+  const resolved = resolveEffectivePancakeCredentials();
+  if (!resolved.connected || !resolved.shopId || !resolved.apiKey) {
+    return '';
+  }
+  return encryptSecretAtRest(
+    JSON.stringify({
+      shopId: resolved.shopId,
+      shopName: resolved.shopName || `Shop ${resolved.shopId}`,
+      apiKey: resolved.apiKey,
+      autoLookupOnScan: serverPancakeConfig.autoLookupOnScan !== false,
+    })
+  );
+}
+
+/**
+ * Memulihkan konfigurasi POS Pancake ke memori server dari header/body tersegel (AES-256-GCM)
+ * bila container baru cold-start dan kredensial env/Apps Script belum aktif.
+ */
+function tryHydratePancakeFromSealedRequest(req: express.Request): boolean {
+  if (pancakeExplicitlyDisconnected) return false;
+  const existing = resolveEffectivePancakeCredentials();
+  if (existing.connected && existing.shopId && existing.apiKey) {
+    return true;
+  }
+  const rawHeader = req.headers['x-packbukti-pos-sealed'];
+  const sealedCandidate = String(
+    (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader) ||
+      req.body?.sealedPancakeConfig ||
+      ''
+  ).trim();
+  if (!sealedCandidate) return false;
+  const decrypted = decryptSecretAtRest(sealedCandidate);
+  if (!decrypted) return false;
+  try {
+    const parsed = JSON.parse(decrypted) as {
+      shopId?: string;
+      shopName?: string;
+      apiKey?: string;
+      autoLookupOnScan?: boolean;
+    };
+    const shopCheck = validatePancakeShopId(parsed.shopId);
+    const keyCheck = validatePancakeApiKey(parsed.apiKey);
+    if (!shopCheck.valid || !keyCheck.valid) return false;
+    pancakeExplicitlyDisconnected = false;
+    serverPancakeConfig.connected = true;
+    serverPancakeConfig.shopId = shopCheck.shopId;
+    serverPancakeConfig.shopName =
+      String(parsed.shopName || '').trim() || `Shop ${shopCheck.shopId}`;
+    serverPancakeConfig.autoLookupOnScan = parsed.autoLookupOnScan !== false;
+    serverPancakeConfig.lastError = null;
+    activePancakeApiKey = keyCheck.apiKey;
+    persistDbToDisk();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 let lastPancakeGasHydrateAttemptMs = 0;
@@ -4354,6 +4448,7 @@ async function startServer() {
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
     }
+    tryHydratePancakeFromSealedRequest(req);
     await hydratePancakeConfigFromGasIfNeeded(
       req.query.scriptUrl,
       auth.session.token,
@@ -4362,6 +4457,7 @@ async function startServer() {
     return res.json({
       status: 'ok',
       pancake: getPublicPancakeConfig(),
+      sealedConfig: sealCurrentPancakeConfig(),
     });
   });
 
@@ -4375,6 +4471,7 @@ async function startServer() {
     if (!shopCheck.valid) {
       return res.status(400).json({ status: 'error', message: shopCheck.error });
     }
+    tryHydratePancakeFromSealedRequest(req);
     await hydratePancakeConfigFromGasIfNeeded(
       req.body?.scriptUrl,
       auth.session.token
@@ -4437,8 +4534,9 @@ async function startServer() {
         cloudSaved,
         message: cloudSaved
           ? 'POS Pancake terhubung & tersimpan permanen di server dan Apps Script!'
-          : 'POS Pancake berhasil terhubung & tersimpan di server.',
+          : 'POS Pancake terhubung & tersimpan permanen untuk sesi berikutnya.',
         pancake: getPublicPancakeConfig(),
+        sealedConfig: sealCurrentPancakeConfig(),
       });
     } catch (err) {
       const msg =
@@ -4478,6 +4576,7 @@ async function startServer() {
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
     }
+    tryHydratePancakeFromSealedRequest(req);
     await hydratePancakeConfigFromGasIfNeeded(
       req.body?.scriptUrl,
       auth.session.token
@@ -4494,7 +4593,7 @@ async function startServer() {
     try {
       const pageSize = Math.min(100, Math.max(10, Number(req.body?.pageSize) || 50));
       const ordersUrl = buildPancakeApiUrl(
-        `shops/${encodeURIComponent(serverPancakeConfig.shopId)}/orders`,
+        `shops/${encodeURIComponent(resolvedPancake.shopId)}/orders`,
         {
           api_key: effectiveKey,
           page_size: pageSize,
@@ -4593,6 +4692,7 @@ async function startServer() {
     }
 
     // 2. Jika POS Pancake terhubung, cari order langsung via search API POS Pancake
+    tryHydratePancakeFromSealedRequest(req);
     await hydratePancakeConfigFromGasIfNeeded(
       req.body?.scriptUrl,
       auth.session.token
@@ -4625,7 +4725,7 @@ async function startServer() {
       let matched = null;
       for (const searchQuery of uniqueQueries) {
         const lookupUrl = buildPancakeApiUrl(
-          `shops/${encodeURIComponent(serverPancakeConfig.shopId)}/orders`,
+          `shops/${encodeURIComponent(resolvedLookup.shopId)}/orders`,
           {
             api_key: effectiveKey,
             search: searchQuery,

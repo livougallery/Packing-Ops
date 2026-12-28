@@ -65,8 +65,8 @@ async function buildStickerPreprocessedCanvases(
   const srcH = img.naturalHeight || img.height;
   if (!srcW || !srcH) return [];
 
-  // 1. Buat canvas sumber skala sedang (maks 960px) untuk analisis cepat
-  const maxDim = mode === 'shipping_label' ? 1100 : 960;
+  // 1. Buat canvas sumber resolusi cukup tinggi untuk tabel produk kecil pada label pengiriman
+  const maxDim = mode === 'shipping_label' ? 1400 : 960;
   const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
   const w = Math.max(64, Math.round(srcW * scale));
   const h = Math.max(64, Math.round(srcH * scale));
@@ -83,10 +83,13 @@ async function buildStickerPreprocessedCanvases(
     sy: number,
     sw: number,
     sh: number,
-    targetMinWidth: number
+    targetMinWidth: number,
+    maxUpscale = 2.2
   ): HTMLCanvasElement => {
     const upScale =
-      sw < targetMinWidth ? Math.min(2.2, targetMinWidth / Math.max(1, sw)) : 1;
+      sw < targetMinWidth
+        ? Math.min(maxUpscale, targetMinWidth / Math.max(1, sw))
+        : 1;
     const cw = Math.max(32, Math.round(sw * upScale));
     const ch = Math.max(32, Math.round(sh * upScale));
     const out = document.createElement('canvas');
@@ -94,6 +97,8 @@ async function buildStickerPreprocessedCanvases(
     out.height = ch;
     const ctx = out.getContext('2d', { willReadFrequently: true });
     if (!ctx) return out;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(workCanvas, sx, sy, sw, sh, 0, 0, cw, ch);
 
     const imgData = ctx.getImageData(0, 0, cw, ch);
@@ -155,7 +160,23 @@ async function buildStickerPreprocessedCanvases(
   };
 
   if (mode === 'shipping_label') {
-    return [enhanceCanvas(0, 0, w, h, 800)];
+    // Pada label pengiriman Shopee / TikTok / Tokopedia, tabel "# Nama Produk / SKU / Variasi / Qty"
+    // dicetak kecil di bagian bawah (45%-55% bawah label). Potong & perbesar area tersebut terlebih dahulu!
+    const shippingCandidates: HTMLCanvasElement[] = [];
+    const bottomY = Math.floor(h * 0.45);
+    const bottomH = Math.max(64, h - bottomY);
+    shippingCandidates.push(
+      enhanceCanvas(0, bottomY, w, bottomH, 1450, 2.8)
+    );
+
+    const midBottomY = Math.floor(h * 0.28);
+    const midBottomH = Math.max(64, h - midBottomY);
+    shippingCandidates.push(
+      enhanceCanvas(0, midBottomY, w, midBottomH, 1350, 2.5)
+    );
+
+    shippingCandidates.push(enhanceCanvas(0, 0, w, h, 1200, 2.0));
+    return shippingCandidates;
   }
 
   // Deteksi kotak stiker putih terang di area tengah (menghindari tepi HUD atas/bawah bila ada)
@@ -183,8 +204,8 @@ async function buildStickerPreprocessedCanvases(
           const lum = 0.299 * R + 0.587 * G + 0.114 * B;
           const maxC = Math.max(R, G, B);
           const minC = Math.min(R, G, B);
-          // Kertas stiker putih/krem: terang (lum >= 152) dan saturasi rendah (tidak berwarna mencolok)
-          if (lum >= 152 && maxC - minC <= 42) {
+          // Kertas stiker putih/krem: cukup terang (lum >= 132) & saturasi rendah agar tetap terdeteksi di cahaya redup
+          if (lum >= 132 && maxC - minC <= 55) {
             brightPixels += 1;
           }
           totalPixels += 1;
@@ -352,11 +373,22 @@ export async function readShippingLabelWithLocalOcr(
       imageDataUrl,
       'shipping_label'
     );
-    const target = candidates[0] || imageDataUrl;
-    const ocrOut = await worker.recognize(target);
-    const parsed = parseShippingLabelOcrText(String(ocrOut?.data?.text || ''));
+    const targets: Array<HTMLCanvasElement | string> =
+      candidates.length > 0 ? candidates : [imageDataUrl];
+
+    let bestParsed: LocalReadLabelOcrResult = parseShippingLabelOcrText('');
+    for (const target of targets) {
+      const ocrOut = await worker.recognize(target);
+      const parsed = parseShippingLabelOcrText(String(ocrOut?.data?.text || ''));
+      if (parsed.items.length > 0) {
+        bestParsed = parsed;
+        break;
+      }
+      bestParsed = parsed;
+    }
+
     return {
-      ...parsed,
+      ...bestParsed,
       ocrEngine: 'local-ocr' as const,
       elapsedMs: Date.now() - t0,
     };

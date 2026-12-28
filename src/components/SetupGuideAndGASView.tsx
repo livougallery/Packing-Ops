@@ -69,7 +69,11 @@ import {
   type GasSchemaStatus,
   type GoogleSheetConnectionInfo,
 } from '../utils/googleSheetsSync';
-import type { PancakeConnectionPublicStatus } from '../utils/pancakePos';
+import {
+  buildPancakeAuthHeaders,
+  saveStoredSealedPancakeConfig,
+  type PancakeConnectionPublicStatus,
+} from '../utils/pancakePos';
 import { isSessionExpiredHttpError } from '../utils/sessionHttp';
 import {
   extractGoogleDriveFolderId,
@@ -270,10 +274,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
       : '/api/pancake/status';
     fetch(statusUrl, {
       cache: 'no-store',
-      headers: {
-        Authorization: `Bearer ${sessionToken}`,
-        'x-packbukti-token': sessionToken,
-      },
+      headers: buildPancakeAuthHeaders(sessionToken),
     })
       .then(async (res) => {
         const data = await res.json().catch(() => ({}));
@@ -286,8 +287,13 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         return data;
       })
       .then((data) => {
-        if (!cancelled && data?.pancake) {
-          setPancakeConfig(data.pancake as PancakeConnectionPublicStatus);
+        if (!cancelled) {
+          if (data?.sealedConfig) {
+            saveStoredSealedPancakeConfig(data.sealedConfig);
+          }
+          if (data?.pancake) {
+            setPancakeConfig(data.pancake as PancakeConnectionPublicStatus);
+          }
         }
       })
       .catch(() => {})
@@ -2034,6 +2040,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         {subPage === 'pancake' && (
           <PancakePosPanel
             sessionToken={sessionToken}
+            initialConfig={pancakeConfig}
             onStatusChange={setPancakeConfig}
             onOrdersSynced={onRefreshOrderRows}
             onSessionInvalid={onSessionInvalid}

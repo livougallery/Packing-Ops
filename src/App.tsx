@@ -110,6 +110,10 @@ import { SpotlightTour } from './components/SpotlightTour';
 import { TourTabId } from './utils/tourGeometry';
 import { SessionReauthModal } from './components/SessionReauthModal';
 import { isSessionExpiredHttpError } from './utils/sessionHttp';
+import {
+  buildPancakeAuthHeaders,
+  saveStoredSealedPancakeConfig,
+} from './utils/pancakePos';
 
 type ActiveTab = 'scanner' | 'pickup' | 'retur' | 'orders' | 'setup';
 
@@ -282,6 +286,35 @@ export function App() {
   const activeTokenRef = useRef<string>(sessionToken);
   useEffect(() => {
     activeTokenRef.current = sessionToken;
+  }, [sessionToken]);
+
+  // Pulihkan & sinkronkan token terenkripsi POS Pancake secara senyap saat login agar tidak pernah kembali Nonaktif setelah cold-start server
+  useEffect(() => {
+    if (!sessionToken) return;
+    let cancelled = false;
+    const url = new URL('/api/pancake/status', window.location.origin);
+    const targetScript = getConfiguredScriptUrl();
+    if (targetScript) {
+      url.searchParams.set('scriptUrl', targetScript);
+    }
+    fetch(url.toString(), {
+      method: 'GET',
+      cache: 'no-store',
+      headers: buildPancakeAuthHeaders(sessionToken),
+    })
+      .then((res) => (res.ok ? res.json().catch(() => null) : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        if (data.sealedConfig) {
+          saveStoredSealedPancakeConfig(data.sealedConfig);
+        }
+      })
+      .catch(() => {
+        // Abaikan jika offline
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [sessionToken]);
 
   const resolveAllReauthWaiters = useCallback((tokenOrNull: string | null) => {

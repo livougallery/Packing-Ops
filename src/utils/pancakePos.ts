@@ -317,3 +317,55 @@ export function matchPancakeOrderByCode(
 
   return null;
 }
+
+const SEALED_PANCAKE_STORAGE_KEY = 'packbukti_pos_sealed_v2';
+
+export function getStoredSealedPancakeConfig(): string {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return '';
+    return String(window.localStorage.getItem(SEALED_PANCAKE_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function saveStoredSealedPancakeConfig(sealed: unknown): void {
+  const val = String(sealed || '').trim();
+  if (!val) return;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(SEALED_PANCAKE_STORAGE_KEY, val);
+    }
+  } catch {
+    // Abaikan jika storage penuh/diblokir
+  }
+}
+
+export function clearStoredSealedPancakeConfig(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(SEALED_PANCAKE_STORAGE_KEY);
+    }
+  } catch {
+    // Abaikan
+  }
+}
+
+export function buildPancakeAuthHeaders(
+  sessionToken: string,
+  includeJsonContentType = false
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${sessionToken}`,
+    'x-packbukti-token': sessionToken,
+  };
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const sealed = getStoredSealedPancakeConfig();
+  if (sealed) {
+    headers['x-packbukti-pos-sealed'] = sealed;
+  }
+  return headers;
+}
+
