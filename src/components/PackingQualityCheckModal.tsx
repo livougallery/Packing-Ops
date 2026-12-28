@@ -16,11 +16,12 @@ import {
 import {
   type PackingItemSpec,
   type PackingVerificationResult,
-  type MismatchField,
 } from '../utils/packingVerification';
 import { shouldFallbackToLocalOcr } from '../utils/localLabelOcr';
 import {
+  isLocalOcrPreferred,
   readShippingLabelWithLocalOcr,
+  rememberLocalOcrMode,
   verifyPackedItemsWithLocalOcr,
 } from '../utils/browserLocalOcr';
 
@@ -76,23 +77,6 @@ function readFileAsCompressedDataUrl(file: File): Promise<string> {
   });
 }
 
-function mismatchBadgeLabel(field: MismatchField): string {
-  switch (field) {
-    case 'product':
-      return 'NAMA PRODUK BEDA';
-    case 'color':
-      return 'WARNA BEDA';
-    case 'size':
-      return 'UKURAN BEDA';
-    case 'qty':
-      return 'JUMLAH PCS BEDA';
-    case 'missing_item':
-      return 'BARANG KURANG';
-    case 'extra_item':
-      return 'BARANG TAMBAHAN';
-  }
-}
-
 export const PackingQualityCheckModal: React.FC<
   PackingQualityCheckModalProps
 > = ({
@@ -140,6 +124,10 @@ export const PackingQualityCheckModal: React.FC<
     };
 
     try {
+      if (isLocalOcrPreferred()) {
+        await runLocalLabelFallback();
+        return;
+      }
       const res = await fetch('/api/packing-verify/read-label', {
         method: 'POST',
         headers: {
@@ -152,6 +140,7 @@ export const PackingQualityCheckModal: React.FC<
       const data = await res.json().catch(() => null);
       if (!res.ok) {
         if (shouldFallbackToLocalOcr(res.status, data?.message)) {
+          rememberLocalOcrMode(30 * 60_000);
           await runLocalLabelFallback();
           return;
         }
@@ -208,6 +197,10 @@ export const PackingQualityCheckModal: React.FC<
     };
 
     try {
+      if (isLocalOcrPreferred()) {
+        await runLocalItemsFallback();
+        return;
+      }
       const res = await fetch('/api/packing-verify/check-items', {
         method: 'POST',
         headers: {
@@ -227,6 +220,7 @@ export const PackingQualityCheckModal: React.FC<
       const data = await res.json().catch(() => null);
       if (!res.ok) {
         if (shouldFallbackToLocalOcr(res.status, data?.message)) {
+          rememberLocalOcrMode(30 * 60_000);
           await runLocalItemsFallback();
           return;
         }
@@ -415,82 +409,92 @@ export const PackingQualityCheckModal: React.FC<
                     {verificationResult.status === 'match'
                       ? 'BARANG SESUAI LABEL'
                       : verificationResult.status === 'mismatch'
-                        ? 'PERINGATAN: BARANG TIDAK SESUAI!'
+                        ? 'PRODUK SALAH!'
                         : 'PERLU FOTO ULANG (KURANG JELAS)'}
                   </div>
-                  <p className="text-xs font-medium leading-snug">
-                    {verificationResult.summary}
-                  </p>
+                  {verificationResult.status !== 'mismatch' && (
+                    <p className="text-xs font-medium leading-snug">
+                      {verificationResult.summary}
+                    </p>
+                  )}
                 </div>
               </div>
 
-              {/* Rincian Perbedaan (jika mismatch) */}
-              {verificationResult.mismatches.length > 0 && (
-                <div
-                  data-testid="packing-qc-mismatch-list"
-                  className="space-y-2"
-                >
-                  {verificationResult.mismatches.map((m, idx) => (
-                    <div
-                      key={`${m.field}-${idx}`}
-                      className="rounded-xl bg-white/90 dark:bg-neutral-950/80 border border-red-500/40 p-2.5 space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-red-600 text-white text-[10px] font-black tracking-wide">
-                          {mismatchBadgeLabel(m.field)}
-                        </span>
+              {/* Perbandingan ringkas: Pesanan POS (Hijau) vs Produk Salah di Kamera (Merah) */}
+              {verificationResult.status === 'mismatch' && (
+                <div className="space-y-2">
+                  {labelItems.length > 0 && (
+                    <div className="rounded-xl bg-emerald-500/15 border border-emerald-500/50 p-2.5 space-y-0.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                        Pesanan POS (Benar)
                       </div>
-                      <p className="text-xs font-semibold text-neutral-900 dark:text-white leading-snug">
-                        {m.message}
-                      </p>
-                      <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
-                        <div className="rounded-lg bg-neutral-100 dark:bg-neutral-900 px-2 py-1">
-                          <span className="block text-[10px] text-neutral-500">
-                            Di Label
+                      {labelItems.map((posItem, idx) => (
+                        <div
+                          key={`pos-${idx}`}
+                          className="flex items-center justify-between gap-2 text-xs font-bold text-emerald-800 dark:text-emerald-200"
+                        >
+                          <span className="truncate">
+                            {posItem.productName}
+                            {posItem.color && posItem.color !== '-'
+                              ? ` • ${posItem.color}`
+                              : ''}
+                            {posItem.size ? ` • ${posItem.size}` : ''}
                           </span>
-                          <strong className="text-neutral-900 dark:text-neutral-100">
-                            {m.labelValue}
-                          </strong>
+                          <span className="font-mono shrink-0">{posItem.qty} pcs</span>
                         </div>
-                        <div className="rounded-lg bg-red-500/10 px-2 py-1">
-                          <span className="block text-[10px] text-red-600 dark:text-red-300">
-                            Terdeteksi di Barang
-                          </span>
-                          <strong className="text-red-700 dark:text-red-200">
-                            {m.detectedValue}
-                          </strong>
-                        </div>
-                      </div>
+                      ))}
                     </div>
-                  ))}
+                  )}
+
+                  {verificationResult.detectedItems.length > 0 && (
+                    <div className="rounded-xl bg-red-500/15 border border-red-500/50 p-2.5 space-y-0.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-red-700 dark:text-red-300">
+                        Produk Salah di Kamera
+                      </div>
+                      {verificationResult.detectedItems.map((det, idx) => (
+                        <div
+                          key={`det-${idx}`}
+                          className="flex items-center justify-between gap-2 text-xs font-bold text-red-800 dark:text-red-200"
+                        >
+                          <span className="truncate">
+                            {det.productName}
+                            {det.color && det.color !== '-' ? ` • ${det.color}` : ''}
+                            {det.size ? ` • ${det.size}` : ''}
+                          </span>
+                          <span className="font-mono shrink-0">{det.qty} pcs</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
-              {/* Rincian Barang Terdeteksi (ringkas) */}
-              {verificationResult.detectedItems.length > 0 && (
-                <div className="rounded-xl bg-white/70 dark:bg-neutral-950/60 border border-black/10 dark:border-white/10 p-2.5 space-y-1">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
-                    Barang Terdeteksi di Kamera
-                  </div>
-                  {verificationResult.detectedItems.map((det, idx) => (
-                    <div
-                      key={`det-${idx}`}
-                      className="flex items-center justify-between gap-2 text-xs text-neutral-800 dark:text-neutral-200"
-                    >
-                      <span className="truncate font-medium">
-                        {det.productName}{' '}
-                        <span className="text-neutral-500 dark:text-neutral-400">
-                          • Warna: {det.color}
-                          {det.size ? ` • Ukuran: ${det.size}` : ''}
-                        </span>
-                      </span>
-                      <span className="font-mono font-bold shrink-0">
-                        {det.qty} pcs
-                      </span>
+              {/* Rincian Barang Terdeteksi saat Cocok */}
+              {verificationResult.status !== 'mismatch' &&
+                verificationResult.detectedItems.length > 0 && (
+                  <div className="rounded-xl bg-white/70 dark:bg-neutral-950/60 border border-black/10 dark:border-white/10 p-2.5 space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
+                      Barang Terdeteksi di Kamera
                     </div>
-                  ))}
-                </div>
-              )}
+                    {verificationResult.detectedItems.map((det, idx) => (
+                      <div
+                        key={`det-${idx}`}
+                        className="flex items-center justify-between gap-2 text-xs text-neutral-800 dark:text-neutral-200"
+                      >
+                        <span className="truncate font-medium">
+                          {det.productName}{' '}
+                          <span className="text-neutral-500 dark:text-neutral-400">
+                            • Warna: {det.color}
+                            {det.size ? ` • Ukuran: ${det.size}` : ''}
+                          </span>
+                        </span>
+                        <span className="font-mono font-bold shrink-0">
+                          {det.qty} pcs
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
               {verificationResult.guidance && (
                 <p className="text-[11px] opacity-90 leading-snug">

@@ -155,3 +155,34 @@ test('evaluateLocalOcrPackingResult accurately matches and mismatches Cashmere B
   assert.ok(mismatchRes.mismatches.some((m) => m.field === 'color'));
 });
 
+test('parseProductStickerOcrText strips trailing 2-letter artifacts and extracts Linen White / fuzzy / custom colors below title', () => {
+  const noisySticker = `
+    Erte T-Shirt Ji
+    beuty biack . one slze
+    LVU-TOP-13 051126
+  `;
+  const parsed = parseProductStickerOcrText(noisySticker);
+  assert.equal(parsed.detectedItems.length, 1);
+  assert.equal(parsed.detectedItems[0].productName, 'Erte T-Shirt');
+  assert.match(parsed.detectedItems[0].color, /Beauty Black/i);
+  assert.match(parsed.detectedItems[0].size || '', /ONESIZE/i);
+
+  const linenSticker = `
+    Rhea Top
+    iinen whte . l / xl
+  `;
+  const parsedLinen = parseProductStickerOcrText(linenSticker);
+  assert.equal(parsedLinen.detectedItems.length, 1);
+  assert.match(parsedLinen.detectedItems[0].color, /Linen White/i);
+  assert.match(parsedLinen.detectedItems[0].size || '', /L\/XL/i);
+
+  const customColorSticker = `
+    Mila Dress
+    Eucalyptus . M
+  `;
+  const parsedCustom = parseProductStickerOcrText(customColorSticker);
+  assert.equal(parsedCustom.detectedItems.length, 1);
+  assert.match(parsedCustom.detectedItems[0].color, /Eucalyptus/i);
+});
+
+

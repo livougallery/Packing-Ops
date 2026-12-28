@@ -102,8 +102,10 @@ import {
 } from '../utils/packingVerification';
 import { shouldFallbackToLocalOcr } from '../utils/localLabelOcr';
 import {
+  isLocalOcrPreferred,
   prewarmLocalOcrWorker,
   readShippingLabelWithLocalOcr,
+  rememberLocalOcrMode,
   verifyPackedItemsWithLocalOcr,
 } from '../utils/browserLocalOcr';
 import {
@@ -1015,7 +1017,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         }
       };
 
-      const preferLocalNow = Date.now() < localOcrModeUntilMsRef.current;
+      const preferLocalNow =
+        isLocalOcrPreferred() || Date.now() < localOcrModeUntilMsRef.current;
       setQcLiveStatusNote(
         preferLocalNow
           ? 'OCR Lokal (Gratis) · Membaca label...'
@@ -1043,7 +1046,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             return false;
           }
           if (shouldFallbackToLocalOcr(res.status, data?.message)) {
-            localOcrModeUntilMsRef.current = Date.now() + 3 * 60_000;
+            localOcrModeUntilMsRef.current = Date.now() + 30 * 60_000;
+            rememberLocalOcrMode(30 * 60_000);
             prewarmLocalOcrWorker();
             return await runLocalLabelFallback();
           }
@@ -1071,7 +1075,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         }
         return false;
       } catch {
-        localOcrModeUntilMsRef.current = Date.now() + 3 * 60_000;
+        localOcrModeUntilMsRef.current = Date.now() + 30 * 60_000;
+        rememberLocalOcrMode(30 * 60_000);
         prewarmLocalOcrWorker();
         return await runLocalLabelFallback();
       } finally {
@@ -1092,9 +1097,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     async (options?: { autoCheck?: boolean }) => {
       const isAuto = Boolean(options?.autoCheck);
       if (!sessionToken || isCheckingItemsLiveRef.current) return;
+      // Frame lebih ringan (640px) untuk auto-check agar pengecekan stiker di HP jauh lebih cepat
       const frame = isAuto
-        ? captureLiveCameraFrame(1024, 0.82)
-        : captureLiveCameraFrame(1280, 0.88);
+        ? captureLiveCameraFrame(640, 0.74)
+        : captureLiveCameraFrame(960, 0.84);
       if (!frame) {
         if (!isAuto) {
           setQcModalOpen(true);
@@ -1111,7 +1117,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         setIsUsingLocalOcrMode(true);
         setQcAiErrorMessage(null);
         if (!isAuto) {
-          setQcLiveStatusNote('OCR Lokal (Gratis) · Membaca stiker produk...');
+          setQcLiveStatusNote('OCR Lokal · Membaca stiker...');
         }
         try {
           const localResult = await verifyPackedItemsWithLocalOcr(
@@ -1131,13 +1137,14 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         }
       };
 
-      const preferLocalNow = Date.now() < localOcrModeUntilMsRef.current;
+      const preferLocalNow =
+        isLocalOcrPreferred() || Date.now() < localOcrModeUntilMsRef.current;
       if (!isAuto) {
         setQcAiErrorMessage(null);
         setQcLiveStatusNote(
           preferLocalNow
-            ? 'OCR Lokal (Gratis) · Membaca stiker produk...'
-            : 'Mencocokkan produk, warna & pcs barang...'
+            ? 'OCR Lokal · Membaca stiker...'
+            : 'Mencocokkan produk & warna...'
         );
       }
       try {
@@ -1168,8 +1175,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             return;
           }
           if (shouldFallbackToLocalOcr(res.status, data?.message)) {
-            // Alihkan otomatis ke OCR Lokal (Gratis di perangkat) selama 3 menit agar cek stiker tetap berjalan lancar
-            localOcrModeUntilMsRef.current = Date.now() + 3 * 60_000;
+            // Alihkan otomatis ke OCR Lokal selama 30 menit agar tidak lagi menunggu round-trip Gemini 402
+            localOcrModeUntilMsRef.current = Date.now() + 30 * 60_000;
+            rememberLocalOcrMode(30 * 60_000);
             prewarmLocalOcrWorker();
             await runLocalStickerCheck();
             return;
@@ -1193,7 +1201,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           );
         }
       } catch {
-        localOcrModeUntilMsRef.current = Date.now() + 3 * 60_000;
+        localOcrModeUntilMsRef.current = Date.now() + 30 * 60_000;
+        rememberLocalOcrMode(30 * 60_000);
         prewarmLocalOcrWorker();
         await runLocalStickerCheck();
       } finally {
@@ -1210,10 +1219,12 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     ]
   );
 
-  // Pemantauan AI otomatis selama rekaman berjalan: membaca stiker label produk yang ditunjukkan ke kamera
-  // dan mencocokkannya dengan produk pada label pengiriman / POS Pancake secara berkala.
+  // Pemantauan otomatis super cepat selama rekaman berjalan: langsung membaca stiker label produk
+  // yang ditunjukkan ke kamera dan mencocokkannya dengan produk POS Pancake setiap ~450ms (tanpa tumpang tindih).
   useEffect(() => {
     if (!isRecording || !sessionToken || qcLabelItems.length === 0) return;
+    // Panaskan worker OCR Lokal lebih awal agar pembacaan stiker langsung siap tanpa jeda inisialisasi
+    prewarmLocalOcrWorker();
 
     const runAutoCheck = () => {
       if (!isRecordingRef.current) return;
@@ -1233,8 +1244,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       void handleCheckItemsFromLiveCamera({ autoCheck: true });
     };
 
-    const initialTimer = window.setTimeout(runAutoCheck, 550);
-    const intervalId = window.setInterval(runAutoCheck, 1800);
+    const initialTimer = window.setTimeout(runAutoCheck, 150);
+    const intervalId = window.setInterval(runAutoCheck, 450);
     return () => {
       window.clearTimeout(initialTimer);
       window.clearInterval(intervalId);
@@ -3119,53 +3130,57 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                   </div>
                 )}
 
-                {/* ALERT MERAH MENCOLOK SAAT PRODUK / WARNA / PCS TIDAK SESUAI LABEL */}
+                {/* ALERT MENCOLOK SAAT PRODUK SALAH: RINGKAS (POS HIJAU vs SALAH MERAH) */}
                 {qcResult?.status === 'mismatch' && !qcMismatchBannerDismissed && (
                   <div
                     data-testid="recording-mismatch-alert-overlay"
                     role="alert"
                     aria-live="assertive"
-                    className="pointer-events-auto max-w-md mx-auto w-full rounded-2xl bg-red-700/95 backdrop-blur-md border-2 border-red-300 text-white p-3.5 shadow-2xl space-y-2"
+                    className="pointer-events-auto max-w-md mx-auto w-full rounded-2xl bg-neutral-950/92 backdrop-blur-md border-2 border-red-500 text-white p-3.5 shadow-2xl space-y-2.5"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-start gap-2 min-w-0">
-                        <AlertTriangle className="w-5 h-5 text-yellow-300 animate-pulse shrink-0 mt-0.5" />
-                        <div className="min-w-0">
-                          <div className="text-xs font-black uppercase tracking-wide text-yellow-200">
-                            PERINGATAN: BARANG TIDAK SESUAI LABEL!
-                          </div>
-                          <p className="text-[11px] font-medium text-white/95 leading-snug mt-0.5">
-                            {qcResult.summary}
-                          </p>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AlertTriangle className="w-5 h-5 text-red-400 animate-pulse shrink-0" />
+                        <div className="text-xs font-black uppercase tracking-wide text-red-400">
+                          PRODUK SALAH!
                         </div>
                       </div>
                       <button
                         type="button"
                         aria-label="Tutup peringatan"
                         onClick={() => setQcMismatchBannerDismissed(true)}
-                        className="w-7 h-7 rounded-lg bg-black/25 hover:bg-black/40 flex items-center justify-center shrink-0 cursor-pointer"
+                        className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0 cursor-pointer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
 
-                    {qcResult.detectedItems.length > 0 && (
-                      <div className="text-[11px] bg-black/45 border border-white/20 rounded-xl px-2.5 py-1.5 text-yellow-100 font-semibold leading-snug">
-                        Terbaca di stiker kamera:{' '}
-                        <span className="text-white font-bold">
-                          {formatLabelItemsCompact(qcResult.detectedItems)}
-                        </span>
+                    {qcLabelItems.length > 0 && (
+                      <div
+                        data-testid="mismatch-pos-product-box"
+                        className="rounded-xl bg-emerald-950/85 border border-emerald-400/70 px-3 py-2 space-y-0.5"
+                      >
+                        <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                          Pesanan POS (Benar)
+                        </div>
+                        <div className="text-xs font-extrabold text-emerald-200 leading-snug">
+                          {formatLabelItemsCompact(qcLabelItems)}
+                        </div>
                       </div>
                     )}
 
-                    {qcResult.mismatches.length > 0 && (
-                      <ul className="space-y-1 text-[11px] bg-black/35 rounded-xl px-2.5 py-2">
-                        {qcResult.mismatches.slice(0, 3).map((m, idx) => (
-                          <li key={`ov-m-${idx}`} className="leading-snug">
-                            • {m.message}
-                          </li>
-                        ))}
-                      </ul>
+                    {qcResult.detectedItems.length > 0 && (
+                      <div
+                        data-testid="mismatch-wrong-product-box"
+                        className="rounded-xl bg-red-950/90 border border-red-400/80 px-3 py-2 space-y-0.5"
+                      >
+                        <div className="text-[10px] font-bold uppercase tracking-wide text-red-300">
+                          Produk Salah di Kamera
+                        </div>
+                        <div className="text-xs font-extrabold text-red-200 leading-snug">
+                          {formatLabelItemsCompact(qcResult.detectedItems)}
+                        </div>
+                      </div>
                     )}
 
                     <div className="flex items-center gap-2 pt-0.5">
@@ -3174,7 +3189,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                         data-testid="recording-recheck-items-btn"
                         disabled={isCheckingItemsLive}
                         onClick={() => void handleCheckItemsFromLiveCamera({ autoCheck: false })}
-                        className="flex-1 h-9 px-3 rounded-xl bg-white text-red-700 hover:bg-red-50 font-black text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="flex-1 h-9 px-3 rounded-xl bg-red-600 hover:bg-red-500 text-white font-black text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         {isCheckingItemsLive ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -3186,7 +3201,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setQcModalOpen(true)}
-                        className="h-9 px-3 rounded-xl bg-black/30 hover:bg-black/45 border border-white/25 text-white font-bold text-xs cursor-pointer"
+                        className="h-9 px-3 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs cursor-pointer"
                       >
                         Lihat Detail
                       </button>
@@ -3355,14 +3370,11 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                         >
                           {qcLabelItems.map((item, idx) => {
                             const isChecked = verifiedProductIndexSet.has(idx);
-                            const isMismatchItem =
-                              !isChecked && qcResult?.status === 'mismatch';
                             return (
                               <div
                                 key={`rec-prod-${idx}-${item.productName}`}
                                 data-testid="active-product-item-row"
                                 data-checked={isChecked ? 'true' : 'false'}
-                                data-mismatch={isMismatchItem ? 'true' : 'false'}
                                 className="flex items-center gap-1.5 text-xs"
                               >
                                 <span
@@ -3370,40 +3382,49 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                                   aria-label={
                                     isChecked
                                       ? `${item.productName} cocok otomatis`
-                                      : isMismatchItem
-                                      ? `${item.productName} tidak sesuai`
-                                      : `Menunggu scan stiker ${item.productName}`
+                                      : `Pesanan POS ${item.productName}`
                                   }
                                   className={`w-5 h-5 rounded-full inline-flex items-center justify-center shrink-0 transition-colors ${
                                     isChecked
                                       ? 'bg-emerald-500 text-white shadow-xs'
-                                      : isMismatchItem
-                                      ? 'bg-red-500 text-white animate-pulse shadow-xs'
-                                      : 'border border-white/60 bg-white/10 text-transparent'
+                                      : 'border border-emerald-400/80 bg-emerald-500/20 text-emerald-300'
                                   }`}
                                 >
-                                  {isMismatchItem ? (
-                                    <X className="w-3 h-3 stroke-[3]" />
-                                  ) : (
-                                    <Check className="w-3 h-3 stroke-[3]" />
-                                  )}
+                                  <Check className="w-3 h-3 stroke-[3]" />
                                 </span>
                                 <button
                                   type="button"
                                   onClick={() => setQcModalOpen(true)}
-                                  className={`min-w-0 text-left font-medium leading-snug truncate transition-colors cursor-pointer ${
-                                    isChecked
-                                      ? 'text-emerald-200'
-                                      : isMismatchItem
-                                      ? 'text-red-200 font-semibold'
-                                      : 'text-white hover:text-orange-200'
-                                  }`}
+                                  className="min-w-0 text-left font-semibold leading-snug truncate transition-colors cursor-pointer text-emerald-300 hover:text-emerald-200"
                                 >
                                   {formatSingleLabelItem(item)}
                                 </button>
                               </div>
                             );
                           })}
+
+                          {/* Tampilkan produk SALAH yang terbaca di kamera dengan warna MERAH */}
+                          {qcResult?.status === 'mismatch' &&
+                            qcResult.detectedItems.length > 0 && (
+                              <div
+                                data-testid="active-wrong-product-row"
+                                className="flex items-center gap-1.5 text-xs pt-0.5"
+                              >
+                                <span
+                                  aria-label="Produk salah di kamera"
+                                  className="w-5 h-5 rounded-full inline-flex items-center justify-center shrink-0 bg-red-500 text-white animate-pulse shadow-xs"
+                                >
+                                  <X className="w-3 h-3 stroke-[3]" />
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setQcModalOpen(true)}
+                                  className="min-w-0 text-left font-semibold leading-snug truncate cursor-pointer text-red-300 hover:text-red-200"
+                                >
+                                  Salah: {formatLabelItemsCompact(qcResult.detectedItems)}
+                                </button>
+                              </div>
+                            )}
                         </div>
                       )}
                     </div>
