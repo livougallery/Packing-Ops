@@ -1,0 +1,108 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  shouldFallbackToLocalOcr,
+  normalizeOcrWordTypos,
+  parseProductStickerOcrText,
+  parseShippingLabelOcrText,
+  evaluateLocalOcrPackingResult,
+} from './localLabelOcr.ts';
+
+test('shouldFallbackToLocalOcr falls back on 402/429/503/403/5xx/network but never on 401 session expired', () => {
+  assert.equal(shouldFallbackToLocalOcr(402, 'Your prepayment credits are depleted'), true);
+  assert.equal(shouldFallbackToLocalOcr(429, 'RESOURCE_EXHAUSTED'), true);
+  assert.equal(shouldFallbackToLocalOcr(503, 'GEMINI_API_KEY belum terpasang'), true);
+  assert.equal(shouldFallbackToLocalOcr(403, 'PERMISSION_DENIED'), true);
+  assert.equal(shouldFallbackToLocalOcr(500, 'Internal error'), true);
+  assert.equal(shouldFallbackToLocalOcr(0, 'Network error'), true);
+  assert.equal(shouldFallbackToLocalOcr(401, 'Sesi berakhir'), false);
+});
+
+test('normalizeOcrWordTypos repairs common thermal-sticker OCR slips', () => {
+  assert.equal(
+    normalizeOcrWordTypos('beauty bluck . 0ne slze'),
+    'beauty black . one size'
+  );
+  assert.equal(normalizeOcrWordTypos('Ettea T-Shlrt'), 'Ettea T-Shirt');
+});
+
+test('parseProductStickerOcrText & evaluateLocalOcrPackingResult flag MISMATCH on real warehouse sticker OCR against wrong POS order', () => {
+  // Teks mentah hasil OCR asli dari foto stiker pengguna (Ettea T-Shirt / beauty black . one size / LVU-TOP-13)
+  const realRawOcrFromUserPhoto = `
+    fe el~ 08.53 LEhm BJ
+    Tunjukkan resi penuh - Scan ulang 2d saat selesai
+    -Sn  Ettee T-Shirt
+    Pt ip os beauty bluck . one size .
+    gs 4 LVU-TOP-13 051126
+    Nomor Resi SPXID06553134736C
+    Product 0/1 dicek
+    Row Pants (Beauty Black / S) x1
+  `;
+
+  // Kasus 1: Pesanan POS adalah Row Pants (Beauty Black / S) -> WAJIB MISMATCH (salah produk + salah ukuran)
+  const wrongOrderResult = evaluateLocalOcrPackingResult(realRawOcrFromUserPhoto, [
+    { productName: 'Row Pants', color: 'Beauty Black', size: 'S', qty: 1 },
+  ]);
+  assert.equal(wrongOrderResult.status, 'mismatch');
+  assert.equal(wrongOrderResult.detectedItems.length, 1);
+  assert.match(wrongOrderResult.detectedItems[0].productName, /Ette/i);
+  assert.match(wrongOrderResult.detectedItems[0].color, /Beauty Black/i);
+  assert.ok(wrongOrderResult.mismatches.some((m) => m.field === 'product'));
+  assert.ok(wrongOrderResult.mismatches.some((m) => m.field === 'size'));
+
+  // Kasus 2: Pesanan POS adalah Elodie Top (Black / S) -> WAJIB MISMATCH
+  const wrongOrder2 = evaluateLocalOcrPackingResult(realRawOcrFromUserPhoto, [
+    { productName: 'Elodie Top', color: 'Black', size: 'S', qty: 1 },
+  ]);
+  assert.equal(wrongOrder2.status, 'mismatch');
+  assert.ok(wrongOrder2.mismatches.some((m) => m.field === 'product'));
+
+  // Kasus 3: Pesanan POS memang Ettea T-Shirt (Beauty Black / One Size) -> WAJIB MATCH!
+  const rightOrderResult = evaluateLocalOcrPackingResult(realRawOcrFromUserPhoto, [
+    { productName: 'Ettea T-Shirt', color: 'Beauty Black', size: 'One Size', qty: 1 },
+  ]);
+  assert.equal(rightOrderResult.status, 'match');
+  assert.equal(rightOrderResult.detectedItems[0].productName, 'Ettea T-Shirt');
+  assert.equal(rightOrderResult.mismatches.length, 0);
+});
+
+test('parseProductStickerOcrText ignores plain shipping label frames so it never triggers false product mismatch', () => {
+  const shippingLabelOnlyOcr = `
+    Shopee Same-day GrabExpress
+    No. Pesanan: 261225R6AU5QNY
+    Kode Pengambilan: 8YGA
+    Penerima: Daniar
+    Pengirim: cassca.id
+    KAB. TANGERANG PANONGAN
+    CASHLESS Penjual tidak perlu bayar ongkir ke Kurir
+    Berat: 500 gr COD: Rp0
+    Batas Kirim: 28-12-2026
+  `;
+
+  const parsed = parseProductStickerOcrText(shippingLabelOnlyOcr, [
+    { productName: 'Row Pants', color: 'Beauty Black', size: 'S', qty: 1 },
+  ]);
+  assert.equal(parsed.isShippingLabelOnly, true);
+  assert.equal(parsed.detectedItems.length, 0);
+
+  const evalRes = evaluateLocalOcrPackingResult(shippingLabelOnlyOcr, [
+    { productName: 'Row Pants', color: 'Beauty Black', size: 'S', qty: 1 },
+  ]);
+  assert.equal(evalRes.status, 'unclear');
+});
+
+test('parseShippingLabelOcrText extracts product row from Shopee shipping label table', () => {
+  const labelOcr = `
+    Shopee Same-day GrabExpress
+    No. Pesanan: 261225R6AU5QNY
+    # Nama Produk SKU Variasi Qty
+    1 CASSCA - Carriere Knit Dress CSC-DRS-06-SWD Seaweed 1
+    Pesan: 261225R6AU5QNY
+  `;
+  const parsed = parseShippingLabelOcrText(labelOcr);
+  assert.equal(parsed.labelReadable, true);
+  assert.equal(parsed.items.length, 1);
+  assert.match(parsed.items[0].productName, /Carriere Knit Dress/i);
+  assert.match(parsed.items[0].color, /Seaweed/i);
+  assert.equal(parsed.items[0].qty, 1);
+});

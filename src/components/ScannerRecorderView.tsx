@@ -68,7 +68,8 @@ import {
   evaluateConsecutiveBarcodeRead,
   isHighConfidenceShippingBarcode,
   classifyCameraStartupError,
-  buildSuccessfulPackagesList,
+  buildTodaysSuccessfulPackagesList,
+  getWibDateTimeParts,
   detectOrderSource,
   getOrderRowStableKey,
   isDirectPlayableVideoUrl,
@@ -99,6 +100,12 @@ import {
   getMatchedLabelItemIndices,
   buildMismatchSignature,
 } from '../utils/packingVerification';
+import { shouldFallbackToLocalOcr } from '../utils/localLabelOcr';
+import {
+  prewarmLocalOcrWorker,
+  readShippingLabelWithLocalOcr,
+  verifyPackedItemsWithLocalOcr,
+} from '../utils/browserLocalOcr';
 import {
   type SmartRescanState,
   createInitialSmartRescanState,
@@ -292,6 +299,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const isCheckingItemsLiveRef = useRef(false);
   const [qcLiveStatusNote, setQcLiveStatusNote] = useState<string | null>(null);
   const [qcAiErrorMessage, setQcAiErrorMessage] = useState<string | null>(null);
+  const [isUsingLocalOcrMode, setIsUsingLocalOcrMode] = useState(false);
   const [showMismatchStopConfirm, setShowMismatchStopConfirm] = useState(false);
   const qcCaptureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const firstCandidateFrameRef = useRef<string | null>(null);
@@ -303,6 +311,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const lastSyncedProductSigRef = useRef<string>('');
   const aiServiceUnavailableRef = useRef<boolean>(false);
   const aiRateLimitUntilMsRef = useRef<number>(0);
+  const localOcrModeUntilMsRef = useRef<number>(0);
 
   // State & ref untuk "Scan Ulang Pintar" (label aman tampil penuh di awal, tahan 2 detik saat selesai)
   const smartRescanRef = useRef<SmartRescanState | null>(null);
@@ -863,6 +872,100 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     labelRetryTimersRef.current = [];
   }, []);
 
+  const applyVerificationOutcome = useCallback(
+    (
+      result: PackingVerificationResult,
+      knownItems: PackingItemSpec[],
+      isAuto: boolean
+    ) => {
+      const activeLabelItems =
+        knownItems.length > 0 ? knownItems : result.labelItems;
+      if (result.labelItems.length > 0 && knownItems.length === 0) {
+        updateQcLabelItemsSync(result.labelItems);
+      }
+
+      if (result.status === 'mismatch') {
+        setQcResult(result);
+        setQcLiveStatusNote(result.summary);
+        const sig = buildMismatchSignature(result);
+        if (!isAuto || (sig && sig !== lastAlertSignatureRef.current)) {
+          lastAlertSignatureRef.current = sig;
+          setQcMismatchBannerDismissed(false);
+          triggerQcFeedback('mismatch');
+        }
+      } else if (result.status === 'match') {
+        const matchedIndices = getMatchedLabelItemIndices(
+          activeLabelItems,
+          result
+        );
+        const allIndices =
+          matchedIndices.length > 0
+            ? matchedIndices
+            : activeLabelItems.map((_, i) => i);
+        const mergedMatchSet = new Set([
+          ...verifiedProductIndicesRef.current,
+          ...allIndices,
+        ]);
+        const mergedMatchArr = Array.from(mergedMatchSet);
+        verifiedProductIndicesRef.current = mergedMatchArr;
+        setVerifiedProductIndices(mergedMatchArr);
+
+        setQcResult(result);
+        setQcLiveStatusNote(result.summary);
+        lastAlertSignatureRef.current = '';
+        if (!hasPlayedMatchChimeRef.current || !isAuto) {
+          hasPlayedMatchChimeRef.current = true;
+          triggerQcFeedback('match');
+        }
+      } else {
+        const matchedNow = getMatchedLabelItemIndices(activeLabelItems, result);
+        if (matchedNow.length > 0) {
+          const prevSet = new Set(verifiedProductIndicesRef.current);
+          const prevSize = prevSet.size;
+          matchedNow.forEach((idx) => prevSet.add(idx));
+          const mergedArr = Array.from(prevSet);
+          verifiedProductIndicesRef.current = mergedArr;
+          setVerifiedProductIndices(mergedArr);
+          lastAlertSignatureRef.current = '';
+
+          if (
+            activeLabelItems.length > 0 &&
+            mergedArr.length >= activeLabelItems.length
+          ) {
+            const promotedMatch: PackingVerificationResult = {
+              ...result,
+              status: 'match',
+              summary: `Semua produk (${activeLabelItems.length}) sesuai label pesanan!`,
+              mismatches: [],
+            };
+            setQcResult(promotedMatch);
+            setQcLiveStatusNote(promotedMatch.summary);
+            if (!hasPlayedMatchChimeRef.current) {
+              hasPlayedMatchChimeRef.current = true;
+              triggerQcFeedback('match');
+            }
+          } else {
+            if (qcResultRef.current?.status === 'mismatch') {
+              setQcResult(result);
+            }
+            setQcLiveStatusNote(
+              `${mergedArr.length}/${activeLabelItems.length} produk cocok · Tunjukkan berikutnya`
+            );
+            if (mergedArr.length > prevSize) {
+              playSoundFeedback('pickup_ok', isSoundActive);
+              triggerFlash('green');
+            }
+          }
+        } else if (!isAuto) {
+          setQcResult(result);
+          setQcLiveStatusNote(result.summary);
+          triggerQcFeedback('unclear');
+        }
+      }
+    },
+    [isSoundActive, triggerFlash, triggerQcFeedback, updateQcLabelItemsSync]
+  );
+
   const handleReadLabelFromLiveCamera = useCallback(
     async (
       silentIfUnreadable = false,
@@ -880,8 +983,44 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       }
       isReadingLabelLiveRef.current = true;
       setIsReadingLabelLive(true);
-      setQcLiveStatusNote('Membaca produk di label...');
+
+      const runLocalLabelFallback = async (): Promise<boolean> => {
+        setIsUsingLocalOcrMode(true);
+        setQcAiErrorMessage(null);
+        setQcLiveStatusNote('OCR Lokal (Gratis) · Membaca label...');
+        try {
+          const localRes = await readShippingLabelWithLocalOcr(frame);
+          if (localRes.items.length > 0) {
+            updateQcLabelItemsSync(localRes.items);
+            setQcLiveStatusNote('OCR Lokal aktif · Tunjukkan stiker produk');
+            return true;
+          }
+          setQcLiveStatusNote(
+            silentIfUnreadable
+              ? 'OCR Lokal aktif · Ketuk isi manual jika perlu'
+              : localRes.guidance
+          );
+          return false;
+        } catch {
+          setQcLiveStatusNote(
+            silentIfUnreadable
+              ? 'Arahkan label / ketuk isi'
+              : 'OCR Lokal belum dapat membaca label. Ketuk untuk isi manual.'
+          );
+          return false;
+        }
+      };
+
+      const preferLocalNow = Date.now() < localOcrModeUntilMsRef.current;
+      setQcLiveStatusNote(
+        preferLocalNow
+          ? 'OCR Lokal (Gratis) · Membaca label...'
+          : 'Membaca produk di label...'
+      );
       try {
+        if (preferLocalNow) {
+          return await runLocalLabelFallback();
+        }
         const res = await fetch('/api/packing-verify/read-label', {
           method: 'POST',
           headers: {
@@ -899,26 +1038,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             onSessionInvalid?.();
             return false;
           }
-          if (res.status === 429) {
-            setQcLiveStatusNote('Batas AI penuh — ketuk untuk ulang');
-            return false;
-          }
-          if (res.status === 503) {
-            aiServiceUnavailableRef.current = true;
-            clearLabelRetryTimers();
-            setQcLiveStatusNote('AI belum aktif · Ketuk isi manual');
-            return false;
-          }
-          if (
-            res.status === 403 ||
-            /GEMINI_API_KEY|API key|API_KEY_INVALID|PERMISSION_DENIED/i.test(
-              String(data?.message || '')
-            )
-          ) {
-            aiServiceUnavailableRef.current = true;
-            clearLabelRetryTimers();
-            setQcLiveStatusNote('API key AI ditolak · Ketuk isi manual');
-            return false;
+          if (shouldFallbackToLocalOcr(res.status, data?.message)) {
+            localOcrModeUntilMsRef.current = Date.now() + 3 * 60_000;
+            prewarmLocalOcrWorker();
+            return await runLocalLabelFallback();
           }
           if (!silentIfUnreadable) {
             setQcLiveStatusNote(
@@ -929,6 +1052,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           }
           return false;
         }
+        setIsUsingLocalOcrMode(false);
         if (Array.isArray(data?.items) && data.items.length > 0) {
           updateQcLabelItemsSync(data.items as PackingItemSpec[]);
           setQcLiveStatusNote('Memantau kesesuaian barang...');
@@ -943,12 +1067,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         }
         return false;
       } catch {
-        if (!silentIfUnreadable) {
-          setQcLiveStatusNote('Gagal membaca label. Periksa koneksi internet.');
-        } else {
-          setQcLiveStatusNote('Arahkan label / ketuk isi');
-        }
-        return false;
+        localOcrModeUntilMsRef.current = Date.now() + 3 * 60_000;
+        prewarmLocalOcrWorker();
+        return await runLocalLabelFallback();
       } finally {
         isReadingLabelLiveRef.current = false;
         setIsReadingLabelLive(false);
@@ -978,14 +1099,48 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       }
       isCheckingItemsLiveRef.current = true;
       setIsCheckingItemsLive(true);
+      const knownItems = qcLabelItemsRef.current.filter(
+        (i) => i.productName.trim() || i.color.trim()
+      );
+
+      const runLocalStickerCheck = async () => {
+        setIsUsingLocalOcrMode(true);
+        setQcAiErrorMessage(null);
+        if (!isAuto) {
+          setQcLiveStatusNote('OCR Lokal (Gratis) · Membaca stiker produk...');
+        }
+        try {
+          const localResult = await verifyPackedItemsWithLocalOcr(
+            frame,
+            knownItems,
+            { autoCheck: isAuto }
+          );
+          applyVerificationOutcome(localResult, knownItems, isAuto);
+        } catch {
+          setQcAiErrorMessage('OCR Lokal gagal · Coba dekatkan stiker');
+          if (!isAuto) {
+            setQcLiveStatusNote(
+              'Gagal menjalankan OCR Lokal. Dekatkan stiker produk lalu coba lagi.'
+            );
+            playSoundFeedback('error', isSoundActive);
+          }
+        }
+      };
+
+      const preferLocalNow = Date.now() < localOcrModeUntilMsRef.current;
       if (!isAuto) {
         setQcAiErrorMessage(null);
-        setQcLiveStatusNote('Mencocokkan produk, warna & pcs barang...');
+        setQcLiveStatusNote(
+          preferLocalNow
+            ? 'OCR Lokal (Gratis) · Membaca stiker produk...'
+            : 'Mencocokkan produk, warna & pcs barang...'
+        );
       }
       try {
-        const knownItems = qcLabelItemsRef.current.filter(
-          (i) => i.productName.trim() || i.color.trim()
-        );
+        if (preferLocalNow) {
+          await runLocalStickerCheck();
+          return;
+        }
         const currentOrd = activeOrderRef.current;
         const res = await fetch('/api/packing-verify/check-items', {
           method: 'POST',
@@ -1008,33 +1163,14 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             onSessionInvalid?.();
             return;
           }
-          if (res.status === 429) {
-            aiRateLimitUntilMsRef.current = Date.now() + 10_000;
-            setQcAiErrorMessage('Batas AI penuh · Tunggu...');
-            if (!isAuto) {
-              setQcLiveStatusNote(
-                'Batas cek AI sementara penuh — tunggu beberapa detik.'
-              );
-            }
+          if (shouldFallbackToLocalOcr(res.status, data?.message)) {
+            // Alihkan otomatis ke OCR Lokal (Gratis di perangkat) selama 3 menit agar cek stiker tetap berjalan lancar
+            localOcrModeUntilMsRef.current = Date.now() + 3 * 60_000;
+            prewarmLocalOcrWorker();
+            await runLocalStickerCheck();
             return;
           }
-          if (
-            res.status === 503 ||
-            res.status === 403 ||
-            /GEMINI_API_KEY|API_KEY_INVALID|PERMISSION_DENIED/i.test(
-              String(data?.message || '')
-            )
-          ) {
-            // Cooldown sementara 10 detik agar otomatis pulih jika layanan AI kembali aktif
-            aiRateLimitUntilMsRef.current = Date.now() + 10_000;
-            setQcAiErrorMessage('Cek AI tidak aktif · Cek Secrets');
-            setQcLiveStatusNote(
-              data?.message ||
-                'Layanan AI verifikasi produk belum aktif (periksa GEMINI_API_KEY di Settings > Secrets).'
-            );
-          } else {
-            setQcAiErrorMessage('Cek AI gagal · Mencoba ulang...');
-          }
+          setQcAiErrorMessage('Cek AI gagal · Mencoba ulang...');
           if (!isAuto) {
             setQcLiveStatusNote(
               data?.message || 'Gagal memeriksa kesesuaian barang.'
@@ -1043,105 +1179,19 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           }
           return;
         }
+        setIsUsingLocalOcrMode(false);
         setQcAiErrorMessage(null);
         if (data?.verification) {
-          const result = data.verification as PackingVerificationResult;
-          const activeLabelItems =
-            knownItems.length > 0 ? knownItems : result.labelItems;
-          if (result.labelItems.length > 0 && knownItems.length === 0) {
-            updateQcLabelItemsSync(result.labelItems);
-          }
-
-          if (result.status === 'mismatch') {
-            setQcResult(result);
-            setQcLiveStatusNote(result.summary);
-            const sig = buildMismatchSignature(result);
-            if (!isAuto || (sig && sig !== lastAlertSignatureRef.current)) {
-              lastAlertSignatureRef.current = sig;
-              setQcMismatchBannerDismissed(false);
-              triggerQcFeedback('mismatch');
-            }
-          } else if (result.status === 'match') {
-            // Tandai otomatis semua item produk yang cocok pada daftar Product di bawah
-            const matchedIndices = getMatchedLabelItemIndices(
-              activeLabelItems,
-              result
-            );
-            const allIndices =
-              matchedIndices.length > 0
-                ? matchedIndices
-                : activeLabelItems.map((_, i) => i);
-            const mergedMatchSet = new Set([
-              ...verifiedProductIndicesRef.current,
-              ...allIndices,
-            ]);
-            const mergedMatchArr = Array.from(mergedMatchSet);
-            verifiedProductIndicesRef.current = mergedMatchArr;
-            setVerifiedProductIndices(mergedMatchArr);
-
-            setQcResult(result);
-            setQcLiveStatusNote(result.summary);
-            lastAlertSignatureRef.current = '';
-            if (!hasPlayedMatchChimeRef.current || !isAuto) {
-              hasPlayedMatchChimeRef.current = true;
-              triggerQcFeedback('match');
-            }
-          } else {
-            // Cek apakah ada item baru yang cocok (parsial per stiker pada order multi-item)
-            const matchedNow = getMatchedLabelItemIndices(
-              activeLabelItems,
-              result
-            );
-            if (matchedNow.length > 0) {
-              const prevSet = new Set(verifiedProductIndicesRef.current);
-              const prevSize = prevSet.size;
-              matchedNow.forEach((idx) => prevSet.add(idx));
-              const mergedArr = Array.from(prevSet);
-              verifiedProductIndicesRef.current = mergedArr;
-              setVerifiedProductIndices(mergedArr);
-              lastAlertSignatureRef.current = '';
-
-              if (
-                activeLabelItems.length > 0 &&
-                mergedArr.length >= activeLabelItems.length
-              ) {
-                const promotedMatch: PackingVerificationResult = {
-                  ...result,
-                  status: 'match',
-                  summary: `Semua produk (${activeLabelItems.length}) sesuai label pesanan!`,
-                  mismatches: [],
-                };
-                setQcResult(promotedMatch);
-                setQcLiveStatusNote(promotedMatch.summary);
-                if (!hasPlayedMatchChimeRef.current) {
-                  hasPlayedMatchChimeRef.current = true;
-                  triggerQcFeedback('match');
-                }
-              } else {
-                // Bersihkan status mismatch lama jika stiker yang baru ditunjukkan sudah benar
-                if (qcResultRef.current?.status === 'mismatch') {
-                  setQcResult(result);
-                }
-                setQcLiveStatusNote(
-                  `${mergedArr.length}/${activeLabelItems.length} produk cocok · Tunjukkan berikutnya`
-                );
-                if (mergedArr.length > prevSize) {
-                  playSoundFeedback('pickup_ok', isSoundActive);
-                  triggerFlash('green');
-                }
-              }
-            } else if (!isAuto) {
-              setQcResult(result);
-              setQcLiveStatusNote(result.summary);
-              triggerQcFeedback('unclear');
-            }
-          }
+          applyVerificationOutcome(
+            data.verification as PackingVerificationResult,
+            knownItems,
+            isAuto
+          );
         }
       } catch {
-        setQcAiErrorMessage('Koneksi cek AI terputus');
-        if (!isAuto) {
-          setQcLiveStatusNote('Gagal memeriksa barang. Periksa koneksi internet.');
-        }
+        localOcrModeUntilMsRef.current = Date.now() + 3 * 60_000;
+        prewarmLocalOcrWorker();
+        await runLocalStickerCheck();
       } finally {
         isCheckingItemsLiveRef.current = false;
         setIsCheckingItemsLive(false);
@@ -1151,10 +1201,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       sessionToken,
       captureLiveCameraFrame,
       isSoundActive,
-      triggerQcFeedback,
-      triggerFlash,
       onSessionInvalid,
-      updateQcLabelItemsSync,
+      applyVerificationOutcome,
     ]
   );
 
@@ -2536,16 +2584,27 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     ]
   );
 
-  const successfulPackages = useMemo(
-    () =>
-      buildSuccessfulPackagesList(
-        orderRows,
-        recordings,
-        activePackerName,
-        activePackerRole
-      ),
-    [orderRows, recordings, activePackerName, activePackerRole]
+  const [todayWibDate, setTodayWibDate] = useState<string>(
+    () => getWibDateTimeParts(new Date()).tanggalDDMMYYYY
   );
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const current = getWibDateTimeParts(new Date()).tanggalDDMMYYYY;
+      setTodayWibDate((prev) => (prev === current ? prev : current));
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const successfulPackages = useMemo(() => {
+    void todayWibDate;
+    return buildTodaysSuccessfulPackagesList(
+      orderRows,
+      recordings,
+      activePackerName,
+      activePackerRole
+    );
+  }, [orderRows, recordings, activePackerName, activePackerRole, todayWibDate]);
 
   const highlightedKeySet = useMemo(
     () => new Set(realtimeHighlightedKeys),
@@ -3223,7 +3282,11 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                             ) : isCheckingItemsLive ? (
                               <>
                                 <Loader2 className="w-3 h-3 animate-spin shrink-0 text-orange-300" />
-                                <span>Mencocokkan...</span>
+                                <span>
+                                  {isUsingLocalOcrMode
+                                    ? 'OCR Lokal...'
+                                    : 'Mencocokkan...'}
+                                </span>
                               </>
                             ) : qcAiErrorMessage ? (
                               <>
@@ -3232,6 +3295,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                               </>
                             ) : (
                               <span>
+                                {isUsingLocalOcrMode ? 'OCR Lokal · ' : ''}
                                 {verifiedProductIndexSet.size}/{qcLabelItems.length} dicek
                               </span>
                             )}
@@ -3443,13 +3507,21 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           LIST PAKET BERHASIL — Mengisi seluruh sisa ruang layar
           ===================================================================== */}
       <div className="flex-1 min-h-0 flex flex-col lg:bg-white lg:dark:bg-neutral-900 lg:border lg:border-neutral-200 lg:dark:border-neutral-800 lg:rounded-2xl lg:p-4 lg:pb-2 overflow-hidden">
-        <div className="shrink-0 flex items-center justify-between pt-0.5 pb-2 px-0.5">
-          <span className="text-[13px] font-bold text-neutral-900 dark:text-white">
-            List paket berhasil
-          </span>
+        <div className="shrink-0 flex items-center justify-between gap-2 pt-0.5 pb-2 px-0.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-[13px] font-bold text-neutral-900 dark:text-white truncate">
+              List paket berhasil
+            </span>
+            <span
+              data-testid="successful-packages-today-label"
+              className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400 tabular-nums shrink-0"
+            >
+              Hari ini · {todayWibDate}
+            </span>
+          </div>
           <span
             data-testid="successful-packages-count"
-            className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/12 border border-emerald-500/25 rounded-lg px-2 py-0.5 tabular-nums"
+            className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/12 border border-emerald-500/25 rounded-lg px-2 py-0.5 tabular-nums shrink-0"
           >
             {successfulPackages.length}
           </span>

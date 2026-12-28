@@ -37,34 +37,95 @@ function getGeminiClient(): GoogleGenAI {
   return cachedClient;
 }
 
-function mapGeminiError(err: unknown): { statusCode: number; message: string } {
-  const rawMsg = err instanceof Error ? err.message : String(err || '');
-  const status =
-    (err as { statusCode?: number; status?: number })?.statusCode ||
-    (err as { status?: number })?.status ||
-    500;
+function extractSafeGeminiErrorReason(err: unknown): {
+  status: number;
+  reason: string;
+  shortMessage: string;
+} {
+  const errObj = err as {
+    statusCode?: number;
+    status?: number;
+    body?: unknown;
+    message?: unknown;
+  };
+  const bodyStr =
+    typeof errObj?.body === 'string'
+      ? errObj.body
+      : errObj?.body
+        ? JSON.stringify(errObj.body)
+        : '';
+  const rawMsg = [
+    err instanceof Error ? err.message : String(err || ''),
+    bodyStr,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const status = errObj?.statusCode || errObj?.status || 500;
+  const reasonMatch = rawMsg.match(/"reason"\s*:\s*"([A-Z0-9_]+)"/i);
+  const statusStrMatch = rawMsg.match(/"status"\s*:\s*"([A-Z0-9_]+)"/i);
+  const reason = reasonMatch?.[1] || statusStrMatch?.[1] || '';
+  const msgMatch = rawMsg.match(/"message"\s*:\s*"([^"]{1,180})"/i);
+  const shortMessage = (msgMatch?.[1] || rawMsg.slice(0, 180)).replace(
+    /AIza[0-9A-Za-z_-]{10,}|AQ\.[0-9A-Za-z._-]{10,}|__AISTUDIO_[0-9A-Za-z_-]+/g,
+    '[REDACTED]'
+  );
+  return { status, reason, shortMessage };
+}
+
+function mapGeminiError(err: unknown): {
+  statusCode: number;
+  message: string;
+  diagnosticCode?: string;
+} {
+  const { status, reason, shortMessage } = extractSafeGeminiErrorReason(err);
+  const combined = `${reason} ${shortMessage}`;
+  const diagnosticCode = [status ? `HTTP_${status}` : '', reason || '']
+    .filter(Boolean)
+    .join(':');
+
+  console.error(
+    `[PackBukti Gemini] Error ${diagnosticCode || status}: ${shortMessage}`
+  );
 
   if (
     status === 401 ||
     status === 403 ||
-    /API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED|unauthorized/i.test(rawMsg)
+    /API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED|unauthorized/i.test(
+      combined
+    )
   ) {
     return {
       statusCode: 503,
+      diagnosticCode,
       message:
-        'Layanan AI verifikasi produk sementara belum siap (periksa konfigurasi GEMINI_API_KEY di server).',
+        reason === 'ACCESS_TOKEN_TYPE_UNSUPPORTED'
+          ? 'API key Gemini ditolak Google (ACCESS_TOKEN_TYPE_UNSUPPORTED). Buka Settings > Secrets lalu pilih API key Gemini baru.'
+          : `Layanan AI verifikasi produk belum siap (${diagnosticCode || 'AUTH_ERROR'}: ${shortMessage}).`,
     };
   }
-  if (status === 429 || /RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
+  if (
+    status === 402 ||
+    /prepayment|credits are depleted|payment required/i.test(combined)
+  ) {
+    return {
+      statusCode: 402,
+      diagnosticCode: diagnosticCode || 'HTTP_402',
+      message:
+        'Kunci Gemini AI sudah terhubung, tetapi saldo kredit (prepayment credits) pada project habis (HTTP 402). Silakan isi saldo atau kelola billing di aistudio.google.com/projects, atau pilih API key dari project lain di Settings > Secrets.',
+    };
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED|429/i.test(combined)) {
     return {
       statusCode: 429,
+      diagnosticCode,
       message:
         'Batas pemakaian pemeriksaan AI sedang penuh. Tunggu beberapa detik lalu coba lagi.',
     };
   }
-  if (/timeout/i.test(rawMsg)) {
+  if (/timeout/i.test(combined)) {
     return {
       statusCode: 504,
+      diagnosticCode,
       message:
         'Pembacaan gambar AI terlalu lama (timeout). Dekatkan label/barang ke kamera lalu coba lagi.',
     };
@@ -72,8 +133,10 @@ function mapGeminiError(err: unknown): { statusCode: number; message: string } {
   return {
     statusCode:
       status >= 400 && status < 600 && status !== 401 ? status : 502,
+    diagnosticCode,
     message:
-      rawMsg || 'Gagal menghubungi layanan analisis gambar. Periksa koneksi lalu coba lagi.',
+      shortMessage ||
+      'Gagal menghubungi layanan analisis gambar. Periksa koneksi lalu coba lagi.',
   };
 }
 

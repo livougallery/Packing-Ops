@@ -24,7 +24,8 @@ import {
   CameraErrorGuidance,
   ConsecutiveReadState,
   ScanCooldownEntry,
-  getSuccessfulPickupsList,
+  getTodaysPickupsList,
+  getWibDateTimeParts,
   isWithinScanCooldown,
   hasRequiredNativeBarcodeFormats,
   evaluateConsecutiveBarcodeRead,
@@ -1383,10 +1384,22 @@ export const PickupView: React.FC<PickupViewProps> = ({
     setPlaybackVideoDims(null);
   }, []);
 
-  const successfulPickups = useMemo(
-    () => getSuccessfulPickupsList(pickupRecords),
-    [pickupRecords]
+  const [todayWibDate, setTodayWibDate] = useState<string>(
+    () => getWibDateTimeParts(new Date()).tanggalDDMMYYYY
   );
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const current = getWibDateTimeParts(new Date()).tanggalDDMMYYYY;
+      setTodayWibDate((prev) => (prev === current ? prev : current));
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const successfulPickups = useMemo(() => {
+    void todayWibDate;
+    return getTodaysPickupsList(pickupRecords);
+  }, [pickupRecords, todayWibDate]);
 
   const highlightedPickupIdSet = useMemo(
     () => new Set(realtimeHighlightedPickupIds),
@@ -1950,13 +1963,21 @@ export const PickupView: React.FC<PickupViewProps> = ({
           LIST PICKUP BERHASIL — Mengisi seluruh sisa ruang layar (seragam dengan Rekam)
           ===================================================================== */}
       <div className="flex-1 min-h-0 flex flex-col lg:bg-white lg:dark:bg-neutral-900 lg:border lg:border-neutral-200 lg:dark:border-neutral-800 lg:rounded-2xl lg:p-4 lg:pb-2 overflow-hidden">
-        <div className="shrink-0 flex items-center justify-between pt-0.5 pb-2 px-0.5">
-          <span className="text-[13px] font-bold text-neutral-900 dark:text-white">
-            List pickup berhasil
-          </span>
+        <div className="shrink-0 flex items-center justify-between gap-2 pt-0.5 pb-2 px-0.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-[13px] font-bold text-neutral-900 dark:text-white truncate">
+              List pickup berhasil
+            </span>
+            <span
+              data-testid="pickup-list-today-label"
+              className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400 tabular-nums shrink-0"
+            >
+              Hari ini · {todayWibDate}
+            </span>
+          </div>
           <span
             data-testid="pickup-list-count"
-            className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/12 border border-emerald-500/25 rounded-lg px-2 py-0.5 tabular-nums"
+            className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/12 border border-emerald-500/25 rounded-lg px-2 py-0.5 tabular-nums shrink-0"
           >
             {successfulPickups.length}
           </span>
@@ -1971,7 +1992,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               data-testid="pickup-list-empty"
               className="col-span-full bg-white dark:bg-neutral-900 lg:bg-neutral-50 lg:dark:bg-neutral-950/60 border border-neutral-200 dark:border-neutral-800 rounded-xl p-6 text-center text-xs text-neutral-500 dark:text-neutral-400"
             >
-              Belum ada paket yang berhasil di-pickup.
+              Belum ada paket yang berhasil di-pickup hari ini.
             </div>
           ) : (
             successfulPickups.map((item) => {

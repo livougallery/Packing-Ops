@@ -28,6 +28,7 @@ import {
   REQUIRED_BARCODE_FORMATS,
   formatDurationMMSS,
   getPrimaryRecordingIdentifier,
+  getWibDateTimeParts,
   hasRequiredNativeBarcodeFormats,
   isDirectPlayableVideoUrl,
 } from '../utils/packingLogic';
@@ -43,7 +44,10 @@ import {
   buildReturVideoFileName,
   getInitialReturCaptureStage,
   getNextReturCaptureStage,
+  getTodaysRetursList,
   resolveReturOrderIdentity,
+  toDisplayableDriveImageUrl,
+  toFallbackDriveImageUrl,
   validateReturSubmission,
 } from '../utils/returLogic';
 import {
@@ -420,7 +424,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
         const existingPhotos: DraftPhoto[] = (existingRecord.photos || []).map((p) => ({
           id: p.id,
           fileName: p.fileName,
-          previewUrl: p.localDataUrl || p.url,
+          previewUrl: p.localDataUrl || toDisplayableDriveImageUrl(p.url),
           serverUrl: p.url,
           capturedAt: p.capturedAt,
           stage: p.stage,
@@ -1097,6 +1101,8 @@ export const ReturView: React.FC<ReturViewProps> = ({
       nomorResi: activeNomorResi,
       photoCount: draftPhotos.length,
       hasVideo: effectiveHasVideo,
+      kondisi: activeKondisi,
+      catatan: activeCatatan,
     });
 
     if (!validation.valid) {
@@ -1154,6 +1160,41 @@ export const ReturView: React.FC<ReturViewProps> = ({
       setIsSaving(false);
     }
   };
+
+  const [todayWibDate, setTodayWibDate] = useState<string>(
+    () => getWibDateTimeParts(new Date()).tanggalDDMMYYYY
+  );
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const current = getWibDateTimeParts(new Date()).tanggalDDMMYYYY;
+      setTodayWibDate((prev) => (prev === current ? prev : current));
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const todaysReturRecords = useMemo(() => {
+    void todayWibDate;
+    return getTodaysRetursList(returRecords);
+  }, [returRecords, todayWibDate]);
+
+  const handleDriveImgError = useCallback(
+    (e: React.SyntheticEvent<HTMLImageElement>, rawOriginalUrl?: string) => {
+      const img = e.currentTarget;
+      const stage = img.dataset.fallbackStage || '0';
+      if (stage === '0') {
+        const fallback = toFallbackDriveImageUrl(rawOriginalUrl);
+        if (fallback && img.src !== fallback) {
+          img.dataset.fallbackStage = '1';
+          img.src = fallback;
+          return;
+        }
+      }
+      img.dataset.fallbackStage = '2';
+      img.style.opacity = '0.25';
+    },
+    []
+  );
 
   const activeDetailRecord = useMemo(
     () => returRecords.find((r) => r.id === detailRecordId) || null,
@@ -1935,11 +1976,30 @@ export const ReturView: React.FC<ReturViewProps> = ({
                     )}
                   </div>
 
-                  {/* Kondisi & Catatan Retur */}
-                  <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
-                    <span className="block text-xs font-bold text-neutral-800 dark:text-neutral-200">
-                      Kondisi Barang (Opsional)
-                    </span>
+                  {/* Kondisi & Catatan Retur (Kondisi WAJIB diisi) */}
+                  <div
+                    data-testid="retur-condition-section"
+                    className={`pt-3 border-t space-y-2.5 ${
+                      formError && /kondisi/i.test(formError)
+                        ? 'border-red-400 dark:border-red-700'
+                        : 'border-neutral-200 dark:border-neutral-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
+                        Kondisi Barang <span className="text-red-500">*</span>
+                      </span>
+                      <span
+                        data-testid="retur-condition-required-badge"
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          activeKondisi
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-red-500/15 text-red-600 dark:text-red-300'
+                        }`}
+                      >
+                        {activeKondisi ? 'Terpilih' : 'Wajib dipilih'}
+                      </span>
+                    </div>
                     <div className="flex flex-wrap gap-1.5">
                       {RETUR_CONDITIONS.map((cond) => {
                         const selected = activeKondisi === cond;
@@ -1947,9 +2007,14 @@ export const ReturView: React.FC<ReturViewProps> = ({
                           <button
                             key={cond}
                             type="button"
-                            onClick={() =>
-                              setActiveKondisi((prev) => (prev === cond ? '' : cond))
-                            }
+                            data-testid={`retur-condition-chip-${cond.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+                            aria-pressed={selected}
+                            onClick={() => {
+                              setActiveKondisi(cond);
+                              if (formError && /kondisi/i.test(formError)) {
+                                setFormError('');
+                              }
+                            }}
                             className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
                               selected
                                 ? 'bg-orange-500 text-white border-orange-500'
@@ -1964,9 +2029,18 @@ export const ReturView: React.FC<ReturViewProps> = ({
                     <textarea
                       data-testid="retur-notes-input"
                       value={activeCatatan}
-                      onChange={(e) => setActiveCatatan(e.target.value)}
+                      onChange={(e) => {
+                        setActiveCatatan(e.target.value);
+                        if (formError && /catatan|lainnya/i.test(formError)) {
+                          setFormError('');
+                        }
+                      }}
                       rows={2}
-                      placeholder="Catatan kondisi retur (mis. dus penyok, kurang 1 item, segel rusak)..."
+                      placeholder={
+                        activeKondisi === 'Lainnya'
+                          ? 'Wajib isi keterangan kondisi barang lainnya...'
+                          : 'Catatan kondisi retur (opsional, mis. dus penyok, kurang 1 item)...'
+                      }
                       className="w-full px-3 py-2 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 text-xs text-neutral-900 dark:text-white placeholder:text-neutral-400 focus:outline-none focus:border-orange-500 resize-none"
                     />
                   </div>
@@ -2033,9 +2107,12 @@ export const ReturView: React.FC<ReturViewProps> = ({
                 </button>
               </div>
               <img
-                src={lightboxImage.urls[lightboxImage.index]}
+                src={toDisplayableDriveImageUrl(lightboxImage.urls[lightboxImage.index], 1400)}
                 alt={`Preview retur ${lightboxImage.index + 1}`}
                 referrerPolicy="no-referrer"
+                onError={(e) =>
+                  handleDriveImgError(e, lightboxImage.urls[lightboxImage.index])
+                }
                 className="max-h-[75vh] w-auto max-w-full rounded-xl object-contain"
               />
               {lightboxImage.urls.length > 1 && (
@@ -2330,15 +2407,23 @@ export const ReturView: React.FC<ReturViewProps> = ({
           VIEW BAGIAN BAWAH: CUKUP NO. ORDER ATAU RESI, FOTO, DAN VIDEO
           ===================================================================== */}
       <div className="flex-1 min-h-0 flex flex-col lg:bg-white lg:dark:bg-neutral-900 lg:border lg:border-neutral-200 lg:dark:border-neutral-800 lg:rounded-2xl lg:p-4 lg:pb-2 overflow-hidden">
-        <div className="shrink-0 flex items-center justify-between pt-0.5 pb-2 px-0.5">
-          <span className="text-[13px] font-bold text-neutral-900 dark:text-white">
-            List retur
-          </span>
+        <div className="shrink-0 flex items-center justify-between gap-2 pt-0.5 pb-2 px-0.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-[13px] font-bold text-neutral-900 dark:text-white truncate">
+              List retur
+            </span>
+            <span
+              data-testid="retur-list-today-label"
+              className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400 tabular-nums shrink-0"
+            >
+              Hari ini · {todayWibDate}
+            </span>
+          </div>
           <span
             data-testid="retur-list-count"
-            className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/12 border border-emerald-500/25 rounded-lg px-2 py-0.5 tabular-nums"
+            className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/12 border border-emerald-500/25 rounded-lg px-2 py-0.5 tabular-nums shrink-0"
           >
-            {returRecords.length}
+            {todaysReturRecords.length}
           </span>
         </div>
 
@@ -2346,15 +2431,15 @@ export const ReturView: React.FC<ReturViewProps> = ({
           data-testid="retur-records-list"
           className="flex-1 min-h-0 overflow-y-auto overscroll-contain pt-0.5 pb-4 lg:pb-2 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 content-start"
         >
-          {returRecords.length === 0 ? (
+          {todaysReturRecords.length === 0 ? (
             <div
               data-testid="retur-empty-state"
               className="col-span-full bg-white dark:bg-neutral-900 lg:bg-neutral-50 lg:dark:bg-neutral-950/60 border border-neutral-200 dark:border-neutral-800 rounded-xl p-6 text-center text-xs text-neutral-500 dark:text-neutral-400"
             >
-              Belum ada paket retur yang discan
+              Belum ada paket retur yang discan hari ini
             </div>
           ) : (
-            returRecords.map((rec) => {
+            todaysReturRecords.map((rec) => {
               const photos = rec.photos || [];
               const photoCount = photos.length;
               const videoSrc = rec.localVideoUrl || rec.videoUrl || '';
@@ -2435,9 +2520,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
                             className="w-10 h-10 rounded-lg overflow-hidden bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 shrink-0 cursor-pointer"
                           >
                             <img
-                              src={ph.localDataUrl || ph.url}
+                              src={ph.localDataUrl || toDisplayableDriveImageUrl(ph.url, 320)}
                               alt={ph.fileName}
                               referrerPolicy="no-referrer"
+                              onError={(e) => handleDriveImgError(e, ph.url)}
                               className="w-full h-full object-cover"
                             />
                           </button>
@@ -2711,9 +2797,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
                                 className="w-full h-full cursor-pointer"
                               >
                                 <img
-                                  src={ph.localDataUrl || ph.url}
+                                  src={ph.localDataUrl || toDisplayableDriveImageUrl(ph.url, 600)}
                                   alt={ph.fileName}
                                   referrerPolicy="no-referrer"
+                                  onError={(e) => handleDriveImgError(e, ph.url)}
                                   className="w-full h-full object-cover"
                                 />
                               </button>

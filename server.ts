@@ -761,7 +761,9 @@ const serverPancakeConfig: ServerPancakeConfig = {
       String(process.env.PANCAKE_API_KEY || '').trim()
   ),
   shopId: String(process.env.PANCAKE_SHOP_ID || '').trim(),
-  shopName: '',
+  shopName: String(process.env.PANCAKE_SHOP_ID || '').trim()
+    ? `Shop ${String(process.env.PANCAKE_SHOP_ID || '').trim()}`
+    : '',
   autoLookupOnScan: true,
   lastSyncedAt: null,
   lastError: null,
@@ -769,16 +771,54 @@ const serverPancakeConfig: ServerPancakeConfig = {
 };
 
 let activePancakeApiKey: string = String(process.env.PANCAKE_API_KEY || '').trim();
+let pancakeExplicitlyDisconnected = false;
+
+function resolveEffectivePancakeCredentials(): {
+  connected: boolean;
+  shopId: string;
+  shopName: string;
+  apiKey: string;
+} {
+  const envShop = String(process.env.PANCAKE_SHOP_ID || '').trim();
+  const envKey = String(process.env.PANCAKE_API_KEY || '').trim();
+  const shopId = serverPancakeConfig.shopId || envShop;
+  const apiKey = activePancakeApiKey || envKey;
+  const hasEnvCreds = Boolean(envShop && envKey);
+  const connected =
+    !pancakeExplicitlyDisconnected &&
+    Boolean(shopId && apiKey) &&
+    (serverPancakeConfig.connected || hasEnvCreds);
+
+  if (connected && !serverPancakeConfig.connected) {
+    serverPancakeConfig.connected = true;
+    serverPancakeConfig.shopId = shopId;
+    if (!serverPancakeConfig.shopName) {
+      serverPancakeConfig.shopName = `Shop ${shopId}`;
+    }
+    if (!activePancakeApiKey) {
+      activePancakeApiKey = apiKey;
+    }
+  }
+
+  return {
+    connected,
+    shopId: connected ? shopId : serverPancakeConfig.shopId,
+    shopName:
+      serverPancakeConfig.shopName || (shopId ? `Shop ${shopId}` : ''),
+    apiKey: connected ? apiKey : '',
+  };
+}
 
 function getPublicPancakeConfig(): PancakeConnectionPublicStatus {
-  const effectiveKey =
-    activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
-  const hasCreds = Boolean(serverPancakeConfig.shopId && effectiveKey);
+  const resolved = resolveEffectivePancakeCredentials();
   return {
-    connected: Boolean(serverPancakeConfig.connected && hasCreds),
-    shopId: serverPancakeConfig.shopId,
-    shopName: serverPancakeConfig.shopName,
-    maskedApiKey: hasCreds ? maskPancakeApiKey(effectiveKey) : '',
+    connected: resolved.connected,
+    shopId: resolved.shopId,
+    shopName: resolved.shopName,
+    maskedApiKey:
+      resolved.connected && resolved.apiKey
+        ? maskPancakeApiKey(resolved.apiKey)
+        : '',
     autoLookupOnScan: serverPancakeConfig.autoLookupOnScan,
     lastSyncedAt: serverPancakeConfig.lastSyncedAt,
     lastError: serverPancakeConfig.lastError,
@@ -831,9 +871,11 @@ async function hydratePancakeConfigFromGasIfNeeded(
   sessionToken: string,
   force = false
 ): Promise<boolean> {
-  const existingKey =
-    activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
-  if (serverPancakeConfig.connected && serverPancakeConfig.shopId && existingKey) {
+  if (pancakeExplicitlyDisconnected) {
+    return false;
+  }
+  const existing = resolveEffectivePancakeCredentials();
+  if (existing.connected && existing.shopId && existing.apiKey) {
     return true;
   }
   const now = Date.now();
@@ -4308,7 +4350,7 @@ async function startServer() {
   });
 
   app.get('/api/pancake/status', async (req, res) => {
-    const auth = verifyRequestToken(req, true);
+    const auth = verifyRequestToken(req, false);
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
     }
@@ -4376,6 +4418,7 @@ async function startServer() {
         return res.status(400).json({ status: 'error', message: errMsg });
       }
 
+      pancakeExplicitlyDisconnected = false;
       serverPancakeConfig.connected = true;
       serverPancakeConfig.shopId = shopCheck.shopId;
       serverPancakeConfig.shopName = `Shop ${shopCheck.shopId}`;
@@ -4412,6 +4455,7 @@ async function startServer() {
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
     }
+    pancakeExplicitlyDisconnected = true;
     serverPancakeConfig.connected = false;
     serverPancakeConfig.shopId = '';
     serverPancakeConfig.shopName = '';
@@ -4438,9 +4482,9 @@ async function startServer() {
       req.body?.scriptUrl,
       auth.session.token
     );
-    const effectiveKey =
-      activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
-    if (!serverPancakeConfig.connected || !serverPancakeConfig.shopId || !effectiveKey) {
+    const resolvedPancake = resolveEffectivePancakeCredentials();
+    const effectiveKey = resolvedPancake.apiKey;
+    if (!resolvedPancake.connected || !resolvedPancake.shopId || !effectiveKey) {
       return res.status(400).json({
         status: 'error',
         message: 'POS Pancake belum terhubung. Masukkan Shop ID & API Key terlebih dahulu.',
@@ -4553,11 +4597,11 @@ async function startServer() {
       req.body?.scriptUrl,
       auth.session.token
     );
-    const effectiveKey =
-      activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
+    const resolvedLookup = resolveEffectivePancakeCredentials();
+    const effectiveKey = resolvedLookup.apiKey;
     if (
-      !serverPancakeConfig.connected ||
-      !serverPancakeConfig.shopId ||
+      !resolvedLookup.connected ||
+      !resolvedLookup.shopId ||
       !effectiveKey
     ) {
       return res.json({

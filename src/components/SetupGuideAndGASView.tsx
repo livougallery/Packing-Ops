@@ -238,6 +238,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
     useState<GoogleSheetConnectionInfo | null>(googleSheetInfo);
   const [pancakeConfig, setPancakeConfig] =
     useState<PancakeConnectionPublicStatus | null>(null);
+  const [isLoadingPancakeStatus, setIsLoadingPancakeStatus] = useState(false);
 
   useEffect(() => {
     if (googleSheetInfo) {
@@ -248,8 +249,22 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   const onSessionInvalidRef = useRef(onSessionInvalid);
   onSessionInvalidRef.current = onSessionInvalid;
 
+  const effectiveSheetInfo = googleSheetInfo ?? localSheetInfo;
+  const handleSheetInfoUpdate = useCallback(
+    (info: GoogleSheetConnectionInfo) => {
+      setLocalSheetInfo(info);
+      onGoogleSheetInfoChange?.(info);
+    },
+    [onGoogleSheetInfoChange]
+  );
+
+  const [subPage, setSubPage] = useState<SettingsSubPage>('main');
+  const [activeSheet, setActiveSheet] = useState<ActivePickerSheet>(null);
+
   useEffect(() => {
     if (!sessionToken) return;
+    let cancelled = false;
+    setIsLoadingPancakeStatus(true);
     const statusUrl = configuredUrl
       ? `/api/pancake/status?scriptUrl=${encodeURIComponent(configuredUrl)}`
       : '/api/pancake/status';
@@ -271,24 +286,20 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         return data;
       })
       .then((data) => {
-        if (data?.pancake) {
+        if (!cancelled && data?.pancake) {
           setPancakeConfig(data.pancake as PancakeConnectionPublicStatus);
         }
       })
-      .catch(() => {});
-  }, [sessionToken, configuredUrl]);
-
-  const effectiveSheetInfo = googleSheetInfo ?? localSheetInfo;
-  const handleSheetInfoUpdate = useCallback(
-    (info: GoogleSheetConnectionInfo) => {
-      setLocalSheetInfo(info);
-      onGoogleSheetInfoChange?.(info);
-    },
-    [onGoogleSheetInfoChange]
-  );
-
-  const [subPage, setSubPage] = useState<SettingsSubPage>('main');
-  const [activeSheet, setActiveSheet] = useState<ActivePickerSheet>(null);
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingPancakeStatus(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionToken, configuredUrl, subPage]);
 
   useEffect(() => {
     if (requestedSubPage?.page) {
@@ -2211,7 +2222,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               </div>
               <div className="text-[11px] text-slate-400 leading-snug mt-0.5">
                 {settings.stopByScanEnabled
-                  ? 'Scan ulang pintar: label aman tampil penuh di awal, tahan 2 detik saat selesai'
+                  ? 'Scan ulang pintar: label aman tampil penuh di awal, tahan ~1 detik saat selesai'
                   : 'Nonaktif — akhiri rekaman hanya lewat tombol Stop di layar'}
               </div>
             </div>
@@ -2477,11 +2488,17 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
                   className={`w-2 h-2 rounded-full ${
                     pancakeConfig?.connected
                       ? 'bg-emerald-400'
-                      : 'bg-slate-500'
+                      : isLoadingPancakeStatus
+                        ? 'bg-amber-400 animate-pulse'
+                        : 'bg-slate-500'
                   }`}
                 />
                 <span>
-                  {pancakeConfig?.connected ? 'Terhubung' : 'Belum terhubung'}
+                  {pancakeConfig?.connected
+                    ? 'Terhubung'
+                    : isLoadingPancakeStatus
+                      ? 'Memeriksa...'
+                      : 'Belum terhubung'}
                 </span>
               </span>
               <span className="text-slate-500 text-lg leading-none">›</span>

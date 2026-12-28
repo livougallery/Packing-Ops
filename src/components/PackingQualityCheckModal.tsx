@@ -18,6 +18,11 @@ import {
   type PackingVerificationResult,
   type MismatchField,
 } from '../utils/packingVerification';
+import { shouldFallbackToLocalOcr } from '../utils/localLabelOcr';
+import {
+  readShippingLabelWithLocalOcr,
+  verifyPackedItemsWithLocalOcr,
+} from '../utils/browserLocalOcr';
 
 interface PackingQualityCheckModalProps {
   isOpen: boolean;
@@ -120,6 +125,20 @@ export const PackingQualityCheckModal: React.FC<
     setLabelInfoMsg(null);
     setLabelPreviewUrl(imageDataUrl);
     setIsReadingLabel(true);
+
+    const runLocalLabelFallback = async () => {
+      setLabelInfoMsg('Menggunakan OCR Lokal (Gratis di perangkat)...');
+      const localRes = await readShippingLabelWithLocalOcr(imageDataUrl);
+      if (localRes.items.length > 0) {
+        onLabelItemsChange(localRes.items);
+        setLabelInfoMsg(
+          `OCR Lokal (Gratis): Terbaca ${localRes.items.length} produk dari label. Lanjutkan cek stiker produk.`
+        );
+      } else {
+        setLabelInfoMsg(localRes.guidance);
+      }
+    };
+
     try {
       const res = await fetch('/api/packing-verify/read-label', {
         method: 'POST',
@@ -130,13 +149,17 @@ export const PackingQualityCheckModal: React.FC<
         },
         body: JSON.stringify({ imageDataUrl }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
+        if (shouldFallbackToLocalOcr(res.status, data?.message)) {
+          await runLocalLabelFallback();
+          return;
+        }
         throw new Error(
           data?.message || 'Gagal membaca detail produk pada label pengiriman.'
         );
       }
-      if (Array.isArray(data.items) && data.items.length > 0) {
+      if (Array.isArray(data?.items) && data.items.length > 0) {
         onLabelItemsChange(data.items as PackingItemSpec[]);
         setLabelInfoMsg(
           data.guidance ||
@@ -144,16 +167,20 @@ export const PackingQualityCheckModal: React.FC<
         );
       } else {
         setLabelInfoMsg(
-          data.guidance ||
+          data?.guidance ||
             'Detail produk pada label belum terbaca jelas. Coba foto ulang lebih dekat atau ketik manual.'
         );
       }
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Gagal membaca label pengiriman. Periksa koneksi internet.'
-      );
+      try {
+        await runLocalLabelFallback();
+      } catch {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'Gagal membaca label pengiriman. Periksa koneksi internet.'
+        );
+      }
     } finally {
       setIsReadingLabel(false);
     }
@@ -163,10 +190,24 @@ export const PackingQualityCheckModal: React.FC<
     setErrorMsg(null);
     setItemsPreviewUrl(imageDataUrl);
     setIsCheckingItems(true);
-    try {
-      const cleanedLabelItems = labelItems.filter(
-        (i) => i.productName.trim() || i.color.trim()
+    const cleanedLabelItems = labelItems.filter(
+      (i) => i.productName.trim() || i.color.trim()
+    );
+
+    const runLocalItemsFallback = async () => {
+      const localRes = await verifyPackedItemsWithLocalOcr(
+        imageDataUrl,
+        cleanedLabelItems,
+        { autoCheck: false }
       );
+      if (localRes.labelItems.length > 0 && cleanedLabelItems.length === 0) {
+        onLabelItemsChange(localRes.labelItems);
+      }
+      onVerificationResult(localRes);
+      onTriggerAlertFeedback(localRes.status);
+    };
+
+    try {
       const res = await fetch('/api/packing-verify/check-items', {
         method: 'POST',
         headers: {
@@ -183,13 +224,17 @@ export const PackingQualityCheckModal: React.FC<
           labelItems: cleanedLabelItems,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
+        if (shouldFallbackToLocalOcr(res.status, data?.message)) {
+          await runLocalItemsFallback();
+          return;
+        }
         throw new Error(
           data?.message || 'Gagal memeriksa kesesuaian barang dengan label.'
         );
       }
-      if (data.verification) {
+      if (data?.verification) {
         const result = data.verification as PackingVerificationResult;
         if (result.labelItems.length > 0 && cleanedLabelItems.length === 0) {
           onLabelItemsChange(result.labelItems);
@@ -198,11 +243,15 @@ export const PackingQualityCheckModal: React.FC<
         onTriggerAlertFeedback(result.status);
       }
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Gagal memeriksa barang. Periksa koneksi internet.'
-      );
+      try {
+        await runLocalItemsFallback();
+      } catch {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'Gagal memeriksa barang. Periksa koneksi internet.'
+        );
+      }
     } finally {
       setIsCheckingItems(false);
     }
@@ -432,6 +481,7 @@ export const PackingQualityCheckModal: React.FC<
                         {det.productName}{' '}
                         <span className="text-neutral-500 dark:text-neutral-400">
                           • Warna: {det.color}
+                          {det.size ? ` • Ukuran: ${det.size}` : ''}
                         </span>
                       </span>
                       <span className="font-mono font-bold shrink-0">

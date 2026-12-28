@@ -5,6 +5,7 @@ import {
   detectNumberTypeByPola,
   detectOrderSource,
   extractNormalizedCodeTokens,
+  formatDateStringToDDMMYYYY,
   getWibDateTimeParts,
   sanitizePolaNomorRows,
 } from './packingLogic.ts';
@@ -196,15 +197,20 @@ export interface ReturSubmissionValidation {
  * Validasi sebelum menyimpan data retur:
  * - Wajib punya Nomor Order atau Nomor Resi
  * - Wajib punya minimal 1 foto atau 1 video (status lengkap jika keduanya ada)
+ * - Wajib memilih Kondisi Barang (dan isi catatan jika memilih "Lainnya")
  */
 export function validateReturSubmission(params: {
   nomorOrder?: string;
   nomorResi?: string;
   photoCount: number;
   hasVideo: boolean;
+  kondisi?: string;
+  catatan?: string;
 }): ReturSubmissionValidation {
   const cleanOrder = String(params.nomorOrder || '').trim();
   const cleanResi = String(params.nomorResi || '').trim();
+  const cleanKondisi = String(params.kondisi || '').trim();
+  const cleanCatatan = String(params.catatan || '').trim();
   const hasPhoto = params.photoCount > 0;
   const hasVideo = Boolean(params.hasVideo);
 
@@ -228,12 +234,104 @@ export function validateReturSubmission(params: {
     };
   }
 
+  if (!cleanKondisi) {
+    return {
+      valid: false,
+      isCompletePair: hasPhoto && hasVideo,
+      hasPhoto,
+      hasVideo,
+      error: 'Pilih Kondisi Barang terlebih dahulu sebelum menyimpan (wajib diisi).',
+    };
+  }
+
+  if (cleanKondisi === 'Lainnya' && !cleanCatatan) {
+    return {
+      valid: false,
+      isCompletePair: hasPhoto && hasVideo,
+      hasPhoto,
+      hasVideo,
+      error: 'Isi keterangan kondisi barang pada kolom catatan saat memilih "Lainnya".',
+    };
+  }
+
   return {
     valid: true,
     isCompletePair: hasPhoto && hasVideo,
     hasPhoto,
     hasVideo,
   };
+}
+
+/**
+ * Mengembalikan hanya daftar retur HARI INI (WIB), diurutkan terbaru di atas.
+ * Data hari sebelumnya tetap tersimpan di Google Sheet / tab Data.
+ */
+export function getTodaysRetursList(
+  records: ReturRecord[],
+  nowDate: Date = new Date()
+): ReturRecord[] {
+  const todayDDMMYYYY = getWibDateTimeParts(nowDate).tanggalDDMMYYYY;
+  return [...(records || [])]
+    .filter((rec) => {
+      const formatted = formatDateStringToDDMMYYYY(rec.tanggalRetur || '');
+      if (formatted) {
+        return formatted === todayDDMMYYYY;
+      }
+      if (rec.timestampMs && Number.isFinite(rec.timestampMs)) {
+        return (
+          getWibDateTimeParts(new Date(rec.timestampMs)).tanggalDDMMYYYY ===
+          todayDDMMYYYY
+        );
+      }
+      return false;
+    })
+    .sort((a, b) => {
+      const tsDiff = (b.timestampMs || 0) - (a.timestampMs || 0);
+      if (tsDiff !== 0) return tsDiff;
+      return String(b.jamRetur || '').localeCompare(String(a.jamRetur || ''));
+    });
+}
+
+/**
+ * Mengekstrak Google Drive File ID dari berbagai format URL Drive
+ * (file/d/<ID>/view, open?id=<ID>, uc?id=<ID>, thumbnail?id=<ID>).
+ */
+export function extractGoogleDriveFileId(rawUrl?: string): string {
+  const url = String(rawUrl || '').trim();
+  if (!url || !/drive\.google\.com/i.test(url)) return '';
+  const pathMatch = url.match(/\/file\/d\/([a-zA-Z0-9_-]{10,})/);
+  if (pathMatch?.[1]) return pathMatch[1];
+  const queryMatch = url.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+  if (queryMatch?.[1]) return queryMatch[1];
+  return '';
+}
+
+/**
+ * Mengubah URL Google Drive `/file/d/<ID>/view` menjadi URL thumbnail yang bisa
+ * langsung dirender oleh elemen `<img>` tanpa ikon gambar rusak.
+ */
+export function toDisplayableDriveImageUrl(
+  rawUrl?: string,
+  size: number = 800
+): string {
+  const url = String(rawUrl || '').trim();
+  if (!url) return '';
+  if (url.startsWith('data:') || url.startsWith('blob:')) return url;
+  const fileId = extractGoogleDriveFileId(url);
+  if (!fileId) return url;
+  return `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w${Math.max(200, Math.round(size))}`;
+}
+
+/**
+ * URL cadangan (fallback) jika `drive.google.com/thumbnail` gagal dimuat.
+ */
+export function toFallbackDriveImageUrl(
+  rawUrl?: string,
+  size: number = 800
+): string {
+  const fileId = extractGoogleDriveFileId(rawUrl);
+  if (!fileId) return '';
+  return `https://lh3.googleusercontent.com/d/${encodeURIComponent(fileId)}=w${Math.max(200, Math.round(size))}`;
 }
 
 /**

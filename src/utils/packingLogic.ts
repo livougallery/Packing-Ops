@@ -2546,6 +2546,28 @@ export function buildSuccessfulPackagesList(
   return itemsWithSortMeta.map((entry) => entry.item);
 }
 
+/**
+ * Mengembalikan hanya "List paket berhasil" HARI INI (WIB), diurutkan terbaru di atas.
+ * Riwayat paket kemarin dan sebelumnya tetap aman tersimpan di Google Sheet & tab Data.
+ */
+export function buildTodaysSuccessfulPackagesList(
+  orderRows: OrderRow[],
+  recordings: RecordingRecord[],
+  activePackerName: string,
+  activePackerRole: PackerRole,
+  nowDate: Date = new Date()
+): SuccessfulPackageItem[] {
+  const todayDDMMYYYY = getWibDateTimeParts(nowDate).tanggalDDMMYYYY;
+  return buildSuccessfulPackagesList(
+    orderRows,
+    recordings,
+    activePackerName,
+    activePackerRole
+  ).filter(
+    (item) => formatDateStringToDDMMYYYY(item.tanggalPacking) === todayDDMMYYYY
+  );
+}
+
 // [AWAL BAGIAN YANG DIGANTI DI src/utils/packingLogic.ts: Dua Jalur Pickup (Jalur A Reguler Tanpa Video & Jalur B Instant Dengan Video + STOP Manual)]
 // ============================================================================
 // Fitur Scan Penyerahan Paket (Pickup) & Status Pickup di Tab Data
@@ -3090,9 +3112,19 @@ export function getTodaysPickupsList(
 ): PickupRecord[] {
   const todayDDMMYYYY = getWibDateTimeParts(nowDate).tanggalDDMMYYYY;
   return getSuccessfulPickupsList(
-    (pickups || []).filter(
-      (p) => formatDateStringToDDMMYYYY(p.tanggalPickup) === todayDDMMYYYY
-    )
+    (pickups || []).filter((p) => {
+      const formatted = formatDateStringToDDMMYYYY(p.tanggalPickup || '');
+      if (formatted) {
+        return formatted === todayDDMMYYYY;
+      }
+      if (p.timestampMs && Number.isFinite(p.timestampMs)) {
+        return (
+          getWibDateTimeParts(new Date(p.timestampMs)).tanggalDDMMYYYY ===
+          todayDDMMYYYY
+        );
+      }
+      return false;
+    })
   );
 }
 
