@@ -2,6 +2,7 @@ import {
   evaluatePackingComparison,
   normalizeColorName,
   normalizeSizeName,
+  productNamesMatch,
   sanitizePackingItem,
   type PackingItemSpec,
   type PackingVerificationResult,
@@ -70,10 +71,13 @@ export function normalizeOcrWordTypos(raw: string): string {
     .replace(/\bbe[il1q]ge\b/gi, 'beige')
     .replace(/\bsaqe\b/gi, 'sage')
     .replace(/\bseawed\b/gi, 'seaweed')
-    .replace(/\b0ne\s*-?\s*s[il1]ze\b/gi, 'one size')
-    .replace(/\bone\s*-?\s*s[il1]ze\b/gi, 'one size')
-    .replace(/\ball\s*-?\s*s[il1]ze\b/gi, 'all size')
-    .replace(/\bfree\s*-?\s*s[il1]ze\b/gi, 'free size')
+    .replace(/\bch[o0]c[o0][il1a][ao]t[e3]?\b/gi, 'chocolate')
+    .replace(/\bchoc[o0]lat\b/gi, 'chocolate')
+    .replace(/\b0ne\s*-?\s*s[il1t5]ze\b/gi, 'one size')
+    .replace(/\bone\s*-?\s*s[il1t5]ze\b/gi, 'one size')
+    .replace(/\bones[il1]ze\b/gi, 'one size')
+    .replace(/\ball\s*-?\s*s[il1t5]ze\b/gi, 'all size')
+    .replace(/\bfree\s*-?\s*s[il1t5]ze\b/gi, 'free size')
     .replace(/\bl\s*\/\s*xl\b/gi, 'L/XL')
     .replace(/\bs\s*\/\s*m\b/gi, 'S/M')
     .replace(/\bm\s*\/\s*l\b/gi, 'M/L')
@@ -380,7 +384,7 @@ export function extractColorAndSizeFromStickerLine(rawLine: string): {
     }
   }
 
-  // 2b. Toleransi 1-typo OCR pada kata warna (>= 5 huruf), mis. "beuty black", "linen whte", "cashmre"
+  // 2b. Toleransi typo OCR pada kata warna (>= 5 huruf; maks 2 typo untuk kata panjang >= 8 huruf seperti "chocolate")
   if (!color) {
     const lineWords = lower
       .replace(/[^a-z\s]/g, ' ')
@@ -393,10 +397,11 @@ export function extractColorAndSizeFromStickerLine(rawLine: string): {
     for (const w of lineWords) {
       if (w.length < 5) continue;
       for (const kw of singleWordColors) {
+        const maxDist = kw.length >= 8 ? 2 : 1;
         if (
-          Math.abs(w.length - kw.length) <= 1 &&
+          Math.abs(w.length - kw.length) <= maxDist &&
           w[0] === kw[0] &&
-          levenshteinDistance(w, kw) <= 1
+          levenshteinDistance(w, kw) <= maxDist
         ) {
           matchedColors.push(kw);
           break;
@@ -928,6 +933,29 @@ export function evaluateLocalOcrPackingResult(
     isUnclear: false,
     autoCheck: Boolean(options?.autoCheck),
   });
+
+  // Cegah false-mismatch: jika NAMA PRODUK sudah COCOK dengan pesanan POS, namun baris ke-2 (warna & ukuran miring)
+  // belum terbaca di frame kamera ini (color='-' & size=''), anggap 'unclear' agar kamera tetap mencoba membaca
+  // baris warna/ukuran tanpa menyalakan alarm merah palsu!
+  // Sebaliknya, jika nama produk BERBEDA ATAU warna/ukuran yang terbaca BERBEDA, tetap langsung nyalakan alarm merah.
+  if (comparison.status === 'mismatch' && knownLabelItems.length > 0) {
+    const allMatchNameButMissingVariant = parsed.detectedItems.every((det) => {
+      const missingColor = !det.color || det.color.trim() === '-' || det.color.trim() === '';
+      const missingSize = !det.size || det.size.trim() === '';
+      if (!missingColor || !missingSize) return false;
+      return knownLabelItems.some((lbl) =>
+        productNamesMatch(lbl.productName, det.productName)
+      );
+    });
+    if (allMatchNameButMissingVariant) {
+      return evaluatePackingComparison(knownLabelItems, [], {
+        isUnclear: true,
+        autoCheck: Boolean(options?.autoCheck),
+        aiGuidance:
+          'Nama produk sudah cocok — kamera sedang memfokuskan bacaan warna & ukuran pada stiker.',
+      });
+    }
+  }
 
   // Pastikan perbandingan warna dan ukuran pada OCR lokal tetap bersih
   if (comparison.status === 'match') {

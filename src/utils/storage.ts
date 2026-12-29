@@ -460,12 +460,8 @@ export function loadSettings(): AppSettings {
         parsed.driveRootFolderId.trim()
           ? parsed.driveRootFolderId.trim()
           : DEFAULT_DRIVE_ROOT_FOLDER_ID,
-      videoResolution:
-        parsed?.videoResolution === '480p'
-          ? '480p'
-          : parsed?.videoResolution === '720p'
-          ? '720p'
-          : '1080p',
+      // Resolusi video dikunci di 1080p Full HD (HQ)
+      videoResolution: '1080p',
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -474,7 +470,11 @@ export function loadSettings(): AppSettings {
 
 export function saveSettings(settings: AppSettings): void {
   try {
-    localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(settings));
+    const locked: AppSettings = {
+      ...settings,
+      videoResolution: '1080p',
+    };
+    localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(locked));
   } catch {
     // ignore
   }

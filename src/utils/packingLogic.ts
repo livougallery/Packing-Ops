@@ -1870,13 +1870,15 @@ export function buildVideoFileName(
 
 /**
  * Buat struktur folder Google Drive otomatis:
- * /Rekaman_Packing_ECommerce/DD-MM-YYYY/No. Order #xxxx/
+ * - Packing & Penyerahan: /Rekaman_Packing_ECommerce/DD/MM/YYYY/Proses Kirim/#xxxx/
+ * - Retur:                /Rekaman_Packing_ECommerce/DD/MM/YYYY/Retur/#xxxx/
  */
 export function buildDriveFolderPath(
   rootFolderName: string,
   tanggalDDMMYYYY: string,
   nomorOrderOrCode: string,
-  fallbackCode?: string
+  fallbackCode?: string,
+  category: 'Proses Kirim' | 'Retur' = 'Proses Kirim'
 ): string {
   const cleanRoot =
     (rootFolderName || 'Rekaman_Packing_ECommerce')
@@ -1885,8 +1887,9 @@ export function buildDriveFolderPath(
   const cleanDate =
     (tanggalDDMMYYYY || '').trim().replace(/^\/+|\/+$/g, '') ||
     getWibDateTimeParts(new Date()).dateFolderDDMMYYYY;
+  const cleanCategory = category === 'Retur' ? 'Retur' : 'Proses Kirim';
   const orderFolder = buildDriveOrderFolderName(nomorOrderOrCode, fallbackCode);
-  return `/${cleanRoot}/${cleanDate}/${orderFolder}/`;
+  return `/${cleanRoot}/${cleanDate}/${cleanCategory}/${orderFolder}/`;
 }
 
 // [AWAL BAGIAN YANG DIGANTI DI src/utils/packingLogic.ts: enrichOrderRowsWithRecordings Menghormati Pengosongan Kolom oleh Admin]
@@ -2391,6 +2394,8 @@ export interface SuccessfulPackageItem {
   id: string;
   nomorOrder: string;
   nomorResi: string;
+  product?: string;
+  ceklisProduk?: string;
   namaPacker: string;
   tanggalPacking: string; // DD/MM/YYYY
   jamPacking: string; // HH:mm
@@ -2447,6 +2452,19 @@ export function buildSuccessfulPackagesList(
     ].join('|');
   };
 
+  // Indeks cepat OrderRow berdasarkan Nomor Order / Nomor Resi agar field `product` & `ceklisProduk` selalu terisi
+  const orderRowByCode = new Map<string, OrderRow>();
+  for (const row of orderRows) {
+    const oKey = (row.nomorOrder || '').trim().toLowerCase();
+    const rKey = (row.nomorResi || '').trim().toLowerCase();
+    if (oKey && oKey !== '-' && !orderRowByCode.has(`o:${oKey}`)) {
+      orderRowByCode.set(`o:${oKey}`, row);
+    }
+    if (rKey && rKey !== '-' && !orderRowByCode.has(`r:${rKey}`)) {
+      orderRowByCode.set(`r:${rKey}`, row);
+    }
+  }
+
   // 1. Masukkan rekaman lokal (kecuali failed) agar paket yang baru selesai direkam
   // langsung muncul di urutan teratas "List paket berhasil"
   recordings.forEach((rec, idx) => {
@@ -2463,6 +2481,12 @@ export function buildSuccessfulPackagesList(
         : '';
     if (!cleanOrder && !cleanResi && !rec.scannedCode) return;
 
+    const matchedRow =
+      (cleanOrder ? orderRowByCode.get(`o:${cleanOrder.toLowerCase()}`) : undefined) ||
+      (cleanResi ? orderRowByCode.get(`r:${cleanResi.toLowerCase()}`) : undefined);
+    const resolvedProduct = (rec.product || matchedRow?.product || '').trim();
+    const resolvedCeklis = (rec.ceklisProduk || matchedRow?.ceklisProduk || '').trim();
+
     const tgl = formatDateStringToDDMMYYYY(
       rec.tanggalPackingStarted || rec.tanggal
     );
@@ -2478,6 +2502,8 @@ export function buildSuccessfulPackagesList(
         id: `rec-${rec.id}`,
         nomorOrder: cleanOrder,
         nomorResi: cleanResi,
+        product: resolvedProduct,
+        ceklisProduk: resolvedCeklis,
         namaPacker: rec.namaPacker || activePackerName,
         tanggalPacking: tgl,
         jamPacking: jam,
@@ -2514,6 +2540,8 @@ export function buildSuccessfulPackagesList(
         id: `row-${idx}-${cleanOrder || cleanResi}`,
         nomorOrder: cleanOrder,
         nomorResi: cleanResi,
+        product: (row.product || '').trim(),
+        ceklisProduk: (row.ceklisProduk || '').trim(),
         namaPacker: (row.namaPacker || '').trim() || '-',
         tanggalPacking: tgl,
         jamPacking: jam,
@@ -2602,6 +2630,8 @@ export interface PickupRecord {
   localVideoUrl?: string;
   durasiDetik?: number;
   durasiFormatted?: string;
+  uploadStatus?: 'uploading' | 'synced' | 'offline';
+  uploadProgressPct?: number;
 }
 
 export type PickupScanEvaluation =

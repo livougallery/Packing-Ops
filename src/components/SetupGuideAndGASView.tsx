@@ -44,6 +44,8 @@ import {
   Eye,
   EyeOff,
   Shuffle,
+  Lock,
+  Trash2,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -436,6 +438,11 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   const [showConfirmChangePinStep, setShowConfirmChangePinStep] =
     useState<boolean>(false);
   const [isSavingChangedPin, setIsSavingChangedPin] = useState<boolean>(false);
+
+  // Dialog Konfirmasi Hapus Akun Karyawan Nonaktif
+  const [showDeleteMemberModal, setShowDeleteMemberModal] =
+    useState<boolean>(false);
+  const [isDeletingMember, setIsDeletingMember] = useState<boolean>(false);
 
   // Dialog Konfirmasi Perubahan Peran / Status
   const [pendingRoleChange, setPendingRoleChange] =
@@ -1023,6 +1030,57 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
     }
   };
 
+  const handleConfirmDeleteInactiveMember = async (nama: string) => {
+    setRoleRejectionError(null);
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setRoleRejectionError('Butuh internet');
+      setShowDeleteMemberModal(false);
+      return;
+    }
+    setIsDeletingMember(true);
+    try {
+      const res = await fetch('/api/admin/delete-packer', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({
+          nama,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.status === 'ok') {
+        setShowDeleteMemberModal(false);
+        setDetailMemberName(null);
+        setDetailPinValue(null);
+        if (Array.isArray(data.packers)) {
+          setPackerRoles(data.packers);
+        } else {
+          await fetchPackerRoles();
+        }
+        if (Array.isArray(data.logKejadian) && onSyncLogKejadian) {
+          onSyncLogKejadian(data.logKejadian);
+        }
+        await onRefreshPackerList();
+        showRolesToast(
+          'success',
+          `Akun ${nama} dihapus. Data scan tetap aman tersimpan.`
+        );
+      } else {
+        setShowDeleteMemberModal(false);
+        setRoleRejectionError(
+          data?.message || 'Gagal menghapus akun karyawan.'
+        );
+      }
+    } catch {
+      setShowDeleteMemberModal(false);
+      setRoleRejectionError('Butuh internet');
+    } finally {
+      setIsDeletingMember(false);
+    }
+  };
+
   const handleCopyGAS = async () => {
     try {
       await navigator.clipboard.writeText(GOOGLE_APPS_SCRIPT_CODE);
@@ -1272,6 +1330,87 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
                   >
                     <Unlock className="w-3.5 h-3.5" />
                     <span>Buka kunci</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 5. Grup HAPUS AKUN (Khusus karyawan Nonaktif — riwayat scan tetap aman) */}
+          {!isStatusActive &&
+            currentDetailMember.nama.toLowerCase() !==
+              activePackerName.trim().toLowerCase() && (
+              <div className="space-y-1.5">
+                <div className="px-3 text-[11px] font-bold uppercase tracking-wider text-red-400">
+                  HAPUS AKUN KARYAWAN
+                </div>
+                <div className="bg-slate-900 border border-red-500/30 rounded-2xl p-4 space-y-3">
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Hapus akun atau nama{' '}
+                    <strong className="text-white">
+                      {currentDetailMember.nama}
+                    </strong>{' '}
+                    dari daftar karyawan. Seluruh data packing, penyerahan, dan
+                    retur yang pernah mereka scan tetap tersimpan aman.
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="member-detail-delete-btn"
+                    onClick={() => {
+                      setRoleRejectionError(null);
+                      setShowDeleteMemberModal(true);
+                    }}
+                    className="w-full min-h-[46px] px-4 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/50 text-red-300 hover:text-red-200 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Hapus Akun Karyawan</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {/* Modal Konfirmasi Hapus Akun Karyawan Nonaktif */}
+          {showDeleteMemberModal && (
+            <div
+              data-testid="confirm-delete-member-modal"
+              role="dialog"
+              aria-modal="true"
+              className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
+            >
+              <div className="w-full max-w-sm bg-slate-900 border border-red-500/40 rounded-2xl p-5 shadow-2xl space-y-4">
+                <div className="space-y-1.5">
+                  <h3 className="text-sm font-bold text-white">
+                    Hapus akun {currentDetailMember.nama}?
+                  </h3>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    Hanya akun login dan nama karyawan ini yang akan dihapus.
+                    Semua riwayat scan packing, pickup, dan retur yang pernah
+                    dikerjakan{' '}
+                    <strong className="text-white">tidak akan terhapus</strong>.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    data-testid="cancel-delete-member-btn"
+                    disabled={isDeletingMember}
+                    onClick={() => setShowDeleteMemberModal(false)}
+                    className="flex-1 min-h-[48px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="confirm-delete-member-btn"
+                    disabled={isDeletingMember}
+                    onClick={() =>
+                      void handleConfirmDeleteInactiveMember(
+                        currentDetailMember.nama
+                      )
+                    }
+                    className="flex-1 min-h-[48px] rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-black text-xs cursor-pointer"
+                  >
+                    {isDeletingMember ? 'Menghapus...' : 'Ya, Hapus Akun'}
                   </button>
                 </div>
               </div>
@@ -2121,27 +2260,31 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
           REKAMAN
         </div>
         <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden divide-y divide-slate-800">
-          {/* Resolusi video */}
-          <button
-            type="button"
+          {/* Resolusi video — dikunci di 1080p Full HD (HQ) */}
+          <div
             data-testid="row-video-resolution"
-            onClick={() => setActiveSheet('resolution')}
-            className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-800/60 transition-colors cursor-pointer"
+            data-locked="true"
+            className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left"
           >
-            <span className="text-sm font-medium text-white">
-              Resolusi video
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-medium text-white">
+                Resolusi video
+              </span>
+              <span
+                data-testid="badge-video-resolution-locked"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-semibold text-slate-300"
+              >
+                <Lock className="w-2.5 h-2.5 text-amber-400" />
+                <span>Terkunci</span>
+              </span>
+            </div>
             <span
               data-testid="value-video-resolution"
-              className="text-sm text-slate-400 font-medium shrink-0"
+              className="text-sm text-slate-300 font-semibold shrink-0"
             >
-              {settings.videoResolution === '1080p'
-                ? '1080p Full HD (HQ)'
-                : settings.videoResolution === '720p'
-                ? '720p HD'
-                : '480p SD'}
+              1080p Full HD (HQ)
             </span>
-          </button>
+          </div>
 
           {/* Batas durasi rekaman */}
           <button

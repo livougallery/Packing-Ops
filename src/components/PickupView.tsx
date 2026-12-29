@@ -11,6 +11,7 @@ import {
   Play,
   X,
   Bell,
+  Loader2,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -2040,6 +2041,31 @@ export const PickupView: React.FC<PickupViewProps> = ({
                       <span className="truncate font-medium text-neutral-700 dark:text-neutral-300">
                         {item.namaPetugas || '-'}
                       </span>
+                      {item.jenisPickup === 'Instant' &&
+                        item.uploadStatus === 'uploading' && (
+                          <span
+                            data-testid="pickup-card-uploading-badge"
+                            className="px-1.5 py-0.5 rounded bg-orange-500/15 text-orange-600 dark:text-orange-300 text-[10px] font-semibold inline-flex items-center gap-1 shrink-0 tabular-nums"
+                          >
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                            <span>
+                              Mengunggah
+                              {typeof item.uploadProgressPct === 'number' &&
+                              item.uploadProgressPct > 0
+                                ? ` ${item.uploadProgressPct}%`
+                                : '...'}
+                            </span>
+                          </span>
+                        )}
+                      {item.jenisPickup === 'Instant' &&
+                        item.uploadStatus === 'offline' && (
+                          <span
+                            data-testid="pickup-card-offline-badge"
+                            className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] font-semibold inline-flex items-center gap-1 shrink-0"
+                          >
+                            <span>Antrean</span>
+                          </span>
+                        )}
                       {hasPlayableVideo && (
                         <button
                           type="button"

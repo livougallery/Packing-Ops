@@ -41,7 +41,7 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * ============================================================================
  */
 
-const GAS_SCHEMA_VERSION = "2026-12-v10";
+const GAS_SCHEMA_VERSION = "2026-12-v11";
 const ROOT_DRIVE_FOLDER_ID = "1YBW-p8zSw0J8BpaWIY_1r8AvpqqC0ygl"; // Folder Google Drive Rekaman_Packing_ECommerce
 const DEFAULT_ROOT_FOLDER_NAME = "Rekaman_Packing_ECommerce";
 
@@ -356,6 +356,14 @@ function doPost(e) {
       return unlockPackerAccount(ss, payload.nama);
     }
 
+    if (action === "adminDeletePacker") {
+      const auth = validateSessionToken(token, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return jsonResponse({ status: "forbidden", message: auth.message });
+      }
+      return deleteInactivePackerAccount(ss, auth.session.nama, payload.nama);
+    }
+
     if (action === "adminModifyDataPacking" || action === "getLogKejadian" || action === "exportLogKejadian") {
       const auth = validateSessionToken(token, true); // WAJIB ADMIN
       if (!auth.valid) {
@@ -412,9 +420,11 @@ function doPost(e) {
         metaInit.dateFolder || "",
         metaInit.nomorOrder || "",
         metaInit.nomorResi || metaInit.scannedCode || "",
-        metaInit.orderFolderName || ""
+        metaInit.orderFolderName || "",
+        "Proses Kirim"
       );
       const dateFolderNameInit = resolvedInitFolder.dateFolderName;
+      const categoryFolderNameInit = resolvedInitFolder.categoryFolderName;
       const orderFolderNameInit = resolvedInitFolder.orderFolderName;
       const orderFolderInit = resolvedInitFolder.orderFolder;
 
@@ -447,7 +457,7 @@ function doPost(e) {
         status: "ok",
         schemaVersion: GAS_SCHEMA_VERSION,
         uploadUrl: uploadUrl,
-        folderPath: "/" + rootFolderInit.getName() + "/" + dateFolderNameInit + "/" + orderFolderNameInit + "/"
+        folderPath: "/" + rootFolderInit.getName() + "/" + dateFolderNameInit + "/" + categoryFolderNameInit + "/" + orderFolderNameInit + "/"
       });
     }
 
@@ -592,9 +602,11 @@ function doPost(e) {
       meta.dateFolder || "",
       meta.nomorOrder || "",
       meta.nomorResi || meta.scannedCode || "",
-      meta.orderFolderName || ""
+      meta.orderFolderName || "",
+      "Proses Kirim"
     );
     const dateFolderName = resolvedPackFolder.dateFolderName;
+    const categoryFolderName = resolvedPackFolder.categoryFolderName;
     const orderFolderName = resolvedPackFolder.orderFolderName;
     const orderFolder = resolvedPackFolder.orderFolder;
 
@@ -623,7 +635,7 @@ function doPost(e) {
         schemaVersion: GAS_SCHEMA_VERSION,
         fileId: fileId,
         fileUrl: fileUrl,
-        folderPath: "/" + rootFolder.getName() + "/" + dateFolderName + "/" + orderFolderName + "/",
+        folderPath: "/" + rootFolder.getName() + "/" + dateFolderName + "/" + categoryFolderName + "/" + orderFolderName + "/",
         updatedOrderRows: 0,
         appendedNewRow: false,
         awaitingTypeSelection: true
@@ -638,7 +650,7 @@ function doPost(e) {
       packingColumns: 9,
       fileId: fileId,
       fileUrl: fileUrl,
-      folderPath: "/" + rootFolder.getName() + "/" + dateFolderName + "/" + orderFolderName + "/",
+      folderPath: "/" + rootFolder.getName() + "/" + dateFolderName + "/" + categoryFolderName + "/" + orderFolderName + "/",
       updatedOrderRows: writeResult.updatedRows,
       appendedNewRow: writeResult.appendedNewRow,
       previousVideoUrl: writeResult.previousVideoUrl || ""
@@ -1133,13 +1145,31 @@ function readDataReturRows(ss) {
     var nomorResi = String(r[resiIdx] || "").trim();
     if (!nomorOrder && !nomorResi) continue;
 
-    var rawPhotoLinks = String(r[(colLinks > 0 ? colLinks : 6) - 1] || "").trim();
+    var linksIdx = (colLinks > 0 ? colLinks : 6) - 1;
+    var extractedPhotoUrls = [];
+    var richPhotosCell = richValues[i] && richValues[i][linksIdx] ? richValues[i][linksIdx] : null;
+    if (richPhotosCell && typeof richPhotosCell.getRuns === "function") {
+      var photoRuns = richPhotosCell.getRuns();
+      for (var rIdx = 0; rIdx < photoRuns.length; rIdx++) {
+        var runUrl = photoRuns[rIdx].getLinkUrl();
+        if (runUrl && extractedPhotoUrls.indexOf(runUrl) === -1) {
+          extractedPhotoUrls.push(String(runUrl).trim());
+        }
+      }
+    }
+    var rawPhotoLinks = String(r[linksIdx] || "").trim();
     var photoParts = rawPhotoLinks ? rawPhotoLinks.split(/\\n|,/) : [];
+    for (var pp = 0; pp < photoParts.length; pp++) {
+      var uRaw = String(photoParts[pp] || "").trim();
+      if (uRaw && uRaw.indexOf("http") === 0 && extractedPhotoUrls.indexOf(uRaw) === -1) {
+        extractedPhotoUrls.push(uRaw);
+      }
+    }
     var photos = [];
     var tglRetur = String(r[(colTanggal > 0 ? colTanggal : 9) - 1] || "").trim();
     var jamRetur = String(r[(colJam > 0 ? colJam : 10) - 1] || "").trim();
-    for (var pIdx = 0; pIdx < photoParts.length; pIdx++) {
-      var u = String(photoParts[pIdx] || "").trim();
+    for (var pIdx = 0; pIdx < extractedPhotoUrls.length; pIdx++) {
+      var u = String(extractedPhotoUrls[pIdx] || "").trim();
       if (!u) continue;
       photos.push({
         id: "gas_ret_ph_" + i + "_" + (pIdx + 1),
@@ -1227,7 +1257,8 @@ function recordPickupToSheetAndDrive(ss, pData) {
         pickupLookup.tanggalPacking || pData.dateFolder || "",
         nomorOrder,
         nomorResi,
-        pData.orderFolderName || ""
+        pData.orderFolderName || "",
+        "Proses Kirim"
       );
       var orderFolder = resolvedPickupFolder.orderFolder;
       var decodedBytes = safeBase64DecodeInGas(String(pData.videoBase64));
@@ -1326,10 +1357,11 @@ function recordReturToSheetAndDrive(ss, rData) {
     );
     var resolvedReturFolder = resolveUnifiedOrderFolderInGas(
       rootFolder,
-      returLookup.tanggalPacking || rData.dateFolder || "",
+      rData.dateFolder || tanggalRetur || returLookup.tanggalPacking || "",
       nomorOrder,
       nomorResi,
-      rData.orderFolderName || ""
+      rData.orderFolderName || "",
+      "Retur"
     );
     var itemFolder = resolvedReturFolder.orderFolder;
 
@@ -1382,14 +1414,30 @@ function recordReturToSheetAndDrive(ss, rData) {
     if (targetRow === -1) {
       targetRow = sheetRetur.getLastRow() + 1;
     } else {
+      var prevPhotoUrls = [];
+      var prevLinksRich = sheetRetur.getRange(targetRow, 6).getRichTextValue();
+      if (prevLinksRich && typeof prevLinksRich.getRuns === "function") {
+        var prevRuns = prevLinksRich.getRuns();
+        for (var pr = 0; pr < prevRuns.length; pr++) {
+          var prevRunUrl = prevRuns[pr].getLinkUrl();
+          if (prevRunUrl && prevPhotoUrls.indexOf(prevRunUrl) === -1) {
+            prevPhotoUrls.push(String(prevRunUrl).trim());
+          }
+        }
+      }
       var prevLinksRaw = String(sheetRetur.getRange(targetRow, 6).getDisplayValue() || "").trim();
       if (prevLinksRaw) {
         var prevParts = prevLinksRaw.split(/\\n/);
         for (var k = 0; k < prevParts.length; k++) {
           var prevU = String(prevParts[k] || "").trim();
-          if (prevU && uploadedPhotoUrls.indexOf(prevU) === -1) {
-            uploadedPhotoUrls.unshift(prevU);
+          if (prevU && prevU.indexOf("http") === 0 && prevPhotoUrls.indexOf(prevU) === -1) {
+            prevPhotoUrls.push(prevU);
           }
+        }
+      }
+      for (var pv = prevPhotoUrls.length - 1; pv >= 0; pv--) {
+        if (uploadedPhotoUrls.indexOf(prevPhotoUrls[pv]) === -1) {
+          uploadedPhotoUrls.unshift(prevPhotoUrls[pv]);
         }
       }
       if (!videoUrl) {
@@ -1403,7 +1451,22 @@ function recordReturToSheetAndDrive(ss, rData) {
     sheetRetur.getRange(targetRow, 3).setValue(kondisi);
     sheetRetur.getRange(targetRow, 4).setValue(catatan);
     sheetRetur.getRange(targetRow, 5).setValue(uploadedPhotoUrls.length);
-    sheetRetur.getRange(targetRow, 6).setNumberFormat("@").setValue(uploadedPhotoUrls.join("\\n"));
+    if (uploadedPhotoUrls.length > 0) {
+      var joinedPhotoText = uploadedPhotoUrls.join("\\n");
+      var photoRichBuilder = SpreadsheetApp.newRichTextValue().setText(joinedPhotoText);
+      var photoOffset = 0;
+      for (var lu = 0; lu < uploadedPhotoUrls.length; lu++) {
+        var linkStr = String(uploadedPhotoUrls[lu] || "");
+        var linkEnd = photoOffset + linkStr.length;
+        if (linkStr.indexOf("http") === 0) {
+          photoRichBuilder.setLinkUrl(photoOffset, linkEnd, linkStr);
+        }
+        photoOffset = linkEnd + 1;
+      }
+      sheetRetur.getRange(targetRow, 6).setRichTextValue(photoRichBuilder.build());
+    } else {
+      sheetRetur.getRange(targetRow, 6).setValue("");
+    }
     if (videoUrl && videoUrl.indexOf("http") === 0) {
       var vidRich = SpreadsheetApp.newRichTextValue().setText("Lihat video retur").setLinkUrl(videoUrl).build();
       sheetRetur.getRange(targetRow, 7).setRichTextValue(vidRich);
@@ -2320,6 +2383,74 @@ function updatePackerRoleOrStatus(ss, actorAdminName, targetNamaRaw, newPeranRaw
   }
 }
 
+/**
+ * Hapus akun karyawan yang sudah Nonaktif dari tab "Daftar Packer" TANPA menghapus riwayat scan/packing/pickup/retur.
+ */
+function deleteInactivePackerAccount(ss, actorAdminName, targetNamaRaw) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var sheetPacker = ss.getSheetByName(TAB_DAFTAR_PACKER);
+    var data = sheetPacker.getDataRange().getValues();
+    var cols = resolveDaftarPackerColumns(data[0]);
+    var targetNama = String(targetNamaRaw || "").trim().toLowerCase();
+
+    var targetIndex = -1;
+    var activeAdminsCount = 0;
+
+    for (var i = 1; i < data.length; i++) {
+      var rNama = String(data[i][cols.nama - 1] || "").trim();
+      var rPeran = String(data[i][cols.peran - 1] || "").trim().toLowerCase() === "admin" ? "Admin" : "Packer";
+      var rStatus = String(data[i][cols.status - 1] || "Aktif").trim().toLowerCase() === "nonaktif" ? "Nonaktif" : "Aktif";
+      if (rNama.toLowerCase() === targetNama) {
+        targetIndex = i;
+      }
+      if (rPeran === "Admin" && rStatus === "Aktif") {
+        activeAdminsCount++;
+      }
+    }
+
+    if (targetIndex === -1) {
+      return jsonResponse({ status: "error", message: "Nama karyawan tidak ditemukan." });
+    }
+
+    var currentRow = data[targetIndex];
+    var canonicalNama = String(currentRow[cols.nama - 1]).trim();
+    var oldPeran = String(currentRow[cols.peran - 1] || "").trim().toLowerCase() === "admin" ? "Admin" : "Packer";
+    var oldStatus = String(currentRow[cols.status - 1] || "Aktif").trim().toLowerCase() === "nonaktif" ? "Nonaktif" : "Aktif";
+
+    if (canonicalNama.toLowerCase() === String(actorAdminName || "").trim().toLowerCase()) {
+      return jsonResponse({ status: "error", message: "Anda tidak dapat menghapus akun Anda sendiri." });
+    }
+    if (oldStatus === "Aktif") {
+      return jsonResponse({ status: "error", message: "Hanya karyawan berstatus Nonaktif yang boleh dihapus." });
+    }
+    if (oldPeran === "Admin" && oldStatus === "Aktif" && activeAdminsCount <= 1) {
+      return jsonResponse({ status: "error", message: "Admin aktif terakhir tidak boleh dihapus." });
+    }
+
+    sheetPacker.deleteRow(targetIndex + 1);
+    writeLogKejadian(
+      ss,
+      actorAdminName,
+      "Hapus akun karyawan",
+      "-",
+      "-",
+      "Akun nonaktif " + canonicalNama + " dihapus oleh " + actorAdminName + " (data scan tetap tersimpan)"
+    );
+    SpreadsheetApp.flush();
+
+    return jsonResponse({
+      status: "ok",
+      schemaVersion: GAS_SCHEMA_VERSION,
+      message: "Akun " + canonicalNama + " berhasil dihapus. Riwayat scan tetap aman.",
+      packers: getSafePackerRolesForAdmin(ss)
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 // [AWAL BAGIAN YANG DIGANTI DI Google Apps Script: Simpan Foto Profil 256x256 JPEG ke Folder "Foto Profil" & Kolom ke-8]
 /**
  * Menyimpan foto profil (256x256 piksel JPEG) ke folder Google Drive "Foto Profil"
@@ -3004,7 +3135,8 @@ function findMatchingOrderFolderInDateFolderInGas(dateFolder, candidateNames) {
   return null;
 }
 
-function resolveUnifiedOrderFolderInGas(rootFolder, preferredDateRaw, nomorOrder, nomorResi, explicitOrderFolderName) {
+function resolveUnifiedOrderFolderInGas(rootFolder, preferredDateRaw, nomorOrder, nomorResi, explicitOrderFolderName, categoryNameRaw) {
+  var categoryFolderName = String(categoryNameRaw || "").trim() === "Retur" ? "Retur" : "Proses Kirim";
   var primaryOrderFolderName = sanitizeOrderFolderNameInGas(explicitOrderFolderName, nomorOrder, nomorResi);
   var candidateNames = [primaryOrderFolderName];
   var cleanOrdName = nomorOrder ? buildDriveOrderFolderNameInGas(nomorOrder, "") : "";
@@ -3024,27 +3156,38 @@ function resolveUnifiedOrderFolderInGas(rootFolder, preferredDateRaw, nomorOrder
   var preferredDash = preferredSlash.replace(/\\//g, "-");
   var checkedDateIds = {};
 
-  // 1. Cek cepat pada folder tanggal tujuan (format dd/mm/yyyy maupun dd-mm-yyyy yang sudah ada)
+  function findInCategorySubfolder(df) {
+    var catIter = df.getFoldersByName(categoryFolderName);
+    if (!catIter.hasNext()) return null;
+    var catFolder = catIter.next();
+    var matchedOrder = findMatchingOrderFolderInDateFolderInGas(catFolder, candidateNames);
+    if (!matchedOrder) return null;
+    return {
+      dateFolder: df,
+      categoryFolder: catFolder,
+      orderFolder: matchedOrder,
+      dateFolderName: df.getName(),
+      categoryFolderName: catFolder.getName(),
+      orderFolderName: matchedOrder.getName()
+    };
+  }
+
+  // 1. Cek cepat pada folder tanggal tujuan -> folder kategori (Proses Kirim / Retur)
   var preferredDateVariants = [preferredSlash, preferredDash];
   for (var pv = 0; pv < preferredDateVariants.length; pv++) {
     var dIter = rootFolder.getFoldersByName(preferredDateVariants[pv]);
     while (dIter.hasNext()) {
       var df = dIter.next();
       checkedDateIds[df.getId()] = true;
-      var foundInPref = findMatchingOrderFolderInDateFolderInGas(df, candidateNames);
+      var foundInPref = findInCategorySubfolder(df);
       if (foundInPref) {
-        return {
-          dateFolder: df,
-          orderFolder: foundInPref,
-          dateFolderName: df.getName(),
-          orderFolderName: foundInPref.getName()
-        };
+        return foundInPref;
       }
     }
   }
 
-  // 2. Cari di seluruh folder tanggal yang sudah ada di root Drive agar file Retur/Pickup
-  //    langsung masuk ke folder #<NomorOrder> yang sudah dibuat saat Packing (walau beda tanggal)
+  // 2. Cari di seluruh folder tanggal yang sudah ada pada kategori yang sama
+  //    agar Pickup (Proses Kirim) masuk ke folder #<NoOrder> Packing, dan tambahan Retur masuk ke folder #<NoOrder> Retur
   if (primaryOrderFolderName !== "#TANPA-ORDER") {
     var allChildFolders = rootFolder.getFolders();
     while (allChildFolders.hasNext()) {
@@ -3055,19 +3198,14 @@ function resolveUnifiedOrderFolderInGas(rootFolder, preferredDateRaw, nomorOrder
       if (!/^\\d{2}[\\/\\-]\\d{2}[\\/\\-]\\d{4}$/.test(childName) && !/^\\d{4}-\\d{2}-\\d{2}$/.test(childName)) {
         continue;
       }
-      var foundInOtherDate = findMatchingOrderFolderInDateFolderInGas(childFolder, candidateNames);
+      var foundInOtherDate = findInCategorySubfolder(childFolder);
       if (foundInOtherDate) {
-        return {
-          dateFolder: childFolder,
-          orderFolder: foundInOtherDate,
-          dateFolderName: childFolder.getName(),
-          orderFolderName: foundInOtherDate.getName()
-        };
+        return foundInOtherDate;
       }
     }
   }
 
-  // 3. Belum ada folder order yang cocok -> gunakan folder tanggal hari ini/tujuan (utamakan yang sudah ada agar tidak ganda)
+  // 3. Belum ada folder order pada kategori ini -> buat /<Tanggal>/<Proses Kirim | Retur>/#<NoOrder>/
   var targetDateFolder = null;
   var existingSlash = rootFolder.getFoldersByName(preferredSlash);
   if (existingSlash.hasNext()) {
@@ -3080,11 +3218,14 @@ function resolveUnifiedOrderFolderInGas(rootFolder, preferredDateRaw, nomorOrder
       targetDateFolder = rootFolder.createFolder(preferredSlash);
     }
   }
-  var createdOrderFolder = getOrCreateSubFolder(targetDateFolder, primaryOrderFolderName);
+  var targetCategoryFolder = getOrCreateSubFolder(targetDateFolder, categoryFolderName);
+  var createdOrderFolder = getOrCreateSubFolder(targetCategoryFolder, primaryOrderFolderName);
   return {
     dateFolder: targetDateFolder,
+    categoryFolder: targetCategoryFolder,
     orderFolder: createdOrderFolder,
     dateFolderName: targetDateFolder.getName(),
+    categoryFolderName: targetCategoryFolder.getName(),
     orderFolderName: createdOrderFolder.getName()
   };
 }

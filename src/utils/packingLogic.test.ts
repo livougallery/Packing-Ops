@@ -1592,10 +1592,14 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
     assert.equal(buildDriveOrderFolderName('#261217ORD01', 'SPX111'), '#261217ORD01');
     assert.equal(buildDriveOrderFolderName('', 'SPXID06904542499C'), '#SPXID06904542499C');
 
-    // Folder path lengkap dd/mm/yyyy/#xxxx
+    // Folder path lengkap dd/mm/yyyy/Proses Kirim/#xxxx dan dd/mm/yyyy/Retur/#xxxx
     assert.equal(
       buildDriveFolderPath('Rekaman_Packing_ECommerce', wib.dateFolderDDMMYYYY, '261217ORD01'),
-      '/Rekaman_Packing_ECommerce/17/12/2026/#261217ORD01/'
+      '/Rekaman_Packing_ECommerce/17/12/2026/Proses Kirim/#261217ORD01/'
+    );
+    assert.equal(
+      buildDriveFolderPath('Rekaman_Packing_ECommerce', wib.dateFolderDDMMYYYY, '261217ORD01', undefined, 'Retur'),
+      '/Rekaman_Packing_ECommerce/17/12/2026/Retur/#261217ORD01/'
     );
 
     // Nama file Packing & Pickup berada di dalam folder order yang sama

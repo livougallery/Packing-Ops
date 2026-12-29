@@ -353,6 +353,7 @@ type ServerLogKejadianJenis =
   | 'Ubah PIN'
   | 'Aktifkan anggota'
   | 'Nonaktifkan anggota'
+  | 'Hapus akun karyawan'
   | 'Peringatan beda barang';
 
 interface ServerLogKejadianEntry {
@@ -2173,25 +2174,34 @@ function verifyRequestToken(
     };
   }
 
-  // Pastikan akun belum dinonaktifkan dan gunakan peran terkini di serverDaftarPacker bila terdaftar
+  // Pastikan akun masih terdaftar & aktif, serta gunakan peran terkini di serverDaftarPacker
   const activeEntry = serverDaftarPacker.find(
     (p) => p.nama.toLowerCase() === session!.nama.toLowerCase()
   );
-  if (activeEntry) {
-    if (activeEntry.status !== 'Aktif') {
-      serverSessionMap.delete(token);
-      return {
-        valid: false,
-        status: 403,
-        body: {
-          status: 'forbidden',
-          message: 'Akun packer sudah dinonaktifkan. Silakan login ulang.',
-        },
-      };
-    }
-    session.peran = normalizeRole(activeEntry.peran);
-    session.nama = activeEntry.nama;
+  if (!activeEntry) {
+    serverSessionMap.delete(token);
+    return {
+      valid: false,
+      status: 403,
+      body: {
+        status: 'forbidden',
+        message: 'Akun sudah dihapus atau tidak terdaftar. Silakan login ulang.',
+      },
+    };
   }
+  if (activeEntry.status !== 'Aktif') {
+    serverSessionMap.delete(token);
+    return {
+      valid: false,
+      status: 403,
+      body: {
+        status: 'forbidden',
+        message: 'Akun packer sudah dinonaktifkan. Silakan login ulang.',
+      },
+    };
+  }
+  session.peran = normalizeRole(activeEntry.peran);
+  session.nama = activeEntry.nama;
 
   if (requireAdmin && session.peran !== 'Admin') {
     return {
@@ -6424,6 +6434,112 @@ async function startServer() {
     return res.json({
       status: 'ok',
       message: `Kunci akun "${target.nama}" telah dibuka (Kolom F = 0, Kolom G dikosongkan).`,
+      packers: getSafePackerRolesList(),
+    });
+  });
+
+  /**
+   * Hapus akun karyawan yang sudah Nonaktif TANPA menghapus riwayat data scan (Data Packing / Pickup / Retur)
+   */
+  app.post('/api/admin/delete-packer', async (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const rawNama = typeof req.body?.nama === 'string' ? req.body.nama.trim() : '';
+    if (!rawNama || rawNama.length > 80) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Nama karyawan tidak valid.',
+      });
+    }
+
+    const targetIdx = serverDaftarPacker.findIndex(
+      (p) => p.nama.toLowerCase() === rawNama.toLowerCase()
+    );
+    if (targetIdx === -1) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Nama karyawan tidak ditemukan.',
+      });
+    }
+
+    const target = serverDaftarPacker[targetIdx];
+    if (target.nama.toLowerCase() === auth.session.nama.toLowerCase()) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Anda tidak dapat menghapus akun Anda sendiri.',
+      });
+    }
+
+    if (target.status !== 'Nonaktif') {
+      return res.status(400).json({
+        status: 'error',
+        message:
+          'Hanya akun karyawan berstatus Nonaktif yang dapat dihapus. Nonaktifkan akun terlebih dahulu.',
+      });
+    }
+
+    const targetRole = normalizeRole(target.peran);
+    if (targetRole === 'Admin') {
+      const otherActiveAdmins = serverDaftarPacker.filter(
+        (p) =>
+          p.nama.toLowerCase() !== target.nama.toLowerCase() &&
+          p.status === 'Aktif' &&
+          normalizeRole(p.peran) === 'Admin'
+      );
+      if (otherActiveAdmins.length === 0) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Penolakan: harus selalu tersisa minimal 1 akun Admin aktif.',
+        });
+      }
+    }
+
+    const deletedName = target.nama;
+    // Hapus HANYA entri akun dari Daftar Packer; seluruh riwayat Data Packing, Pickup, & Retur tetap utuh!
+    serverDaftarPacker.splice(targetIdx, 1);
+
+    // Cabut sesi aktif jika masih tersisa untuk akun yang dihapus
+    for (const [tok, sess] of serverSessionMap.entries()) {
+      if (sess.nama.toLowerCase() === deletedName.toLowerCase()) {
+        serverSessionMap.delete(tok);
+      }
+    }
+
+    const logEntry = appendServerLogKejadian(
+      auth.session.nama,
+      'Hapus akun karyawan',
+      '-',
+      '-',
+      `Akun nonaktif "${deletedName}" dihapus oleh ${auth.session.nama} (data scan tetap tersimpan)`
+    );
+
+    broadcastRealtimeSync('packer_deleted');
+
+    // Sinkronisasi opsional ke Apps Script Web App jika terpasang (best-effort)
+    const configuredGasUrl = getServerGasScriptUrl(req.body?.scriptUrl);
+    if (configuredGasUrl) {
+      const bearerHeader = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      void fetch(configuredGasUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'adminDeletePacker',
+          token: bearerHeader,
+          nama: deletedName,
+        }),
+      }).catch(() => {
+        // Sheet tetap tersinkron otomatis lewat schedulePushToGoogleSheet
+      });
+    }
+
+    return res.json({
+      status: 'ok',
+      message: `Akun "${deletedName}" berhasil dihapus. Semua data yang pernah discan tetap aman tersimpan.`,
+      logEntry,
+      logKejadian: serverLogKejadian,
       packers: getSafePackerRolesList(),
     });
   });

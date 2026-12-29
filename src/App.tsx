@@ -658,9 +658,12 @@ export function App() {
           localVideoUrl: srv.localVideoUrl || existing?.localVideoUrl || '',
         };
       });
-      // Pertahankan pickup offline yang belum terkirim ke server
+      // Pertahankan pickup offline atau yang sedang proses upload video agar tidak hilang saat refresh otomatis
       for (const localItem of prev) {
-        if (queuedIds.has(localItem.id) && !serverIds.has(localItem.id)) {
+        if (
+          (queuedIds.has(localItem.id) || localItem.uploadStatus === 'uploading') &&
+          !serverIds.has(localItem.id)
+        ) {
           merged.unshift(localItem);
         }
       }
@@ -2366,7 +2369,11 @@ export function App() {
         localVideoUrl = URL.createObjectURL(params.videoBlob);
       }
 
-      let finalRecord: PickupRecord = {
+      const canUploadNow =
+        Boolean(sessionToken) &&
+        (typeof navigator === 'undefined' || navigator.onLine);
+
+      const initialRecord: PickupRecord = {
         ...buildInstantPickupRecord({
           id: recordId,
           nomorOrder: params.nomorOrder,
@@ -2380,14 +2387,68 @@ export function App() {
         }),
         dateFolder,
         orderFolderName,
+        uploadStatus: canUploadNow ? 'uploading' : 'offline',
+        uploadProgressPct: canUploadNow ? 5 : 0,
       };
 
-      let syncedToServer = false;
+      // Langsung tampilkan kartu pickup Instant di List Pickup Berhasil SEKARANG JUGA
+      // tanpa menunggu proses upload video ke Drive selesai!
+      setPickupRecords((prev) => {
+        const next = [
+          initialRecord,
+          ...prev.filter((p) => p.id !== initialRecord.id),
+        ];
+        savePickupRecords(next);
+        return next;
+      });
+      triggerRealtimePickupHighlight([initialRecord.id]);
+      playSoundFeedback('pickup_ok', settings.enableSound);
 
-      if (
-        sessionToken &&
-        (typeof navigator === 'undefined' || navigator.onLine)
-      ) {
+      const updateInstantUploadState = (patch: Partial<PickupRecord>) => {
+        setPickupRecords((prev) => {
+          const next = prev.map((p) =>
+            p.id === recordId ? { ...p, ...patch } : p
+          );
+          savePickupRecords(next);
+          return next;
+        });
+      };
+
+      const enqueueOfflineInstant = (recForQueue: PickupRecord) => {
+        updateInstantUploadState({
+          uploadStatus: 'offline',
+          uploadProgressPct: 0,
+        });
+        setOfflinePickupQueue((prev) => {
+          const next: OfflinePickupQueueItem[] = [
+            ...prev.filter((q) => q.id !== recordId),
+            {
+              id: recordId,
+              kind: 'instant',
+              pickupRecord: {
+                ...recForQueue,
+                uploadStatus: 'offline',
+                uploadProgressPct: 0,
+              },
+              scannedCode: params.scannedCode,
+              mimeType,
+              queuedAtMs: Date.now(),
+            },
+          ];
+          saveOfflinePickupQueue(next);
+          return next;
+        });
+      };
+
+      if (!canUploadNow) {
+        enqueueOfflineInstant(initialRecord);
+        return initialRecord;
+      }
+
+      // Jalankan upload video Instant di latar belakang sambil memperbarui persentase progress di kartu
+      void (async () => {
+        let syncedToServer = false;
+        let syncedRecord: PickupRecord = initialRecord;
         try {
           let response: Response;
           const blob = params.videoBlob;
@@ -2422,7 +2483,24 @@ export function App() {
               if (!chunkResp.ok) {
                 throw new Error('Gagal mengirim bagian video pickup.');
               }
+
+              const pct = Math.min(
+                88,
+                Math.max(
+                  10,
+                  Math.round(((chunkIndex + 1) / Math.max(1, totalChunks)) * 85)
+                )
+              );
+              updateInstantUploadState({
+                uploadStatus: 'uploading',
+                uploadProgressPct: pct,
+              });
             }
+
+            updateInstantUploadState({
+              uploadStatus: 'uploading',
+              uploadProgressPct: 92,
+            });
 
             response = await fetch('/api/pickups/instant', {
               method: 'POST',
@@ -2450,7 +2528,15 @@ export function App() {
               }),
             });
           } else {
+            updateInstantUploadState({
+              uploadStatus: 'uploading',
+              uploadProgressPct: 35,
+            });
             const videoBase64 = blob ? await blobToBase64(blob) : '';
+            updateInstantUploadState({
+              uploadStatus: 'uploading',
+              uploadProgressPct: 68,
+            });
             response = await fetch('/api/pickups/instant', {
               method: 'POST',
               headers: {
@@ -2480,7 +2566,7 @@ export function App() {
           const data = await response.json().catch(() => null);
           if (response.ok && data?.status === 'ok' && data.pickupRecord) {
             syncedToServer = true;
-            finalRecord = {
+            syncedRecord = {
               ...data.pickupRecord,
               jenisPickup: 'Instant',
               sumber:
@@ -2491,47 +2577,35 @@ export function App() {
                 ),
               localVideoUrl:
                 localVideoUrl || data.pickupRecord.localVideoUrl || '',
+              uploadStatus: 'synced',
+              uploadProgressPct: 100,
             };
           }
         } catch {
           // Simpan ke antrean offline
         }
-      }
 
-      if (!syncedToServer) {
-        setOfflinePickupQueue((prev) => {
-          const next: OfflinePickupQueueItem[] = [
-            ...prev,
-            {
-              id: recordId,
-              kind: 'instant',
-              pickupRecord: finalRecord,
-              scannedCode: params.scannedCode,
-              mimeType,
-              queuedAtMs: Date.now(),
-            },
-          ];
-          saveOfflinePickupQueue(next);
-          return next;
-        });
-      }
+        if (syncedToServer) {
+          setPickupRecords((prev) => {
+            const next = prev.map((p) =>
+              p.id === recordId ? syncedRecord : p
+            );
+            savePickupRecords(next);
+            return next;
+          });
+        } else {
+          enqueueOfflineInstant(initialRecord);
+        }
+      })();
 
-      setPickupRecords((prev) => {
-        const next = [
-          finalRecord,
-          ...prev.filter((p) => p.id !== finalRecord.id),
-        ];
-        savePickupRecords(next);
-        return next;
-      });
-      triggerRealtimePickupHighlight([finalRecord.id]);
-      playSoundFeedback('pickup_ok', settings.enableSound);
-      return finalRecord;
+      return initialRecord;
     },
     [
       activePackerName,
       settings.packerName,
       settings.deviceName,
+      settings.driveRootFolderName,
+      settings.driveRootFolderId,
       settings.enableSound,
       sessionToken,
       triggerRealtimePickupHighlight,

@@ -36,5 +36,11 @@ test('GOOGLE_APPS_SCRIPT_CODE exposes schema v9, 9-column Data Packing, Data Pic
     )
   );
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('packingColumns: 9'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('photoRichBuilder.setLinkUrl(photoOffset, linkEnd, linkStr)'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('"Proses Kirim"'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('"Retur"'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('action === "adminDeletePacker"'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function deleteInactivePackerAccount('));
 });
+
 

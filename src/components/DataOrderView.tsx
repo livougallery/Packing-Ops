@@ -16,6 +16,8 @@ import {
   CloudUpload,
   Check,
   Package,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import {
   OrderRow,
@@ -38,6 +40,11 @@ import {
   type ReturRecord,
 } from '../utils/returLogic';
 import { SourceBadge } from './SourceBadge';
+import {
+  DATA_PAGE_SIZE_OPTIONS,
+  buildPaginationTokens,
+  paginateList,
+} from '../utils/pagination';
 
 interface DataOrderViewProps {
   orderRows: OrderRow[];
@@ -339,6 +346,61 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
     sumberFilter,
     pickupFilter,
   ]);
+
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('packbukti_data_page_size_v1') || '50');
+      if ((DATA_PAGE_SIZE_OPTIONS as readonly number[]).includes(saved)) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 50;
+  });
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    searchTerm,
+    packerFilter,
+    dateFrom,
+    dateTo,
+    nomorResiFilter,
+    nomorOrderFilter,
+    sumberFilter,
+    pickupFilter,
+    pageSize,
+  ]);
+
+  const paginated = useMemo(
+    () => paginateList(filteredRows, currentPage, pageSize),
+    [filteredRows, currentPage, pageSize]
+  );
+
+  const paginationTokens = useMemo(
+    () => buildPaginationTokens(paginated.currentPage, paginated.totalPages),
+    [paginated.currentPage, paginated.totalPages]
+  );
+
+  const handleChangePage = (nextPage: number) => {
+    const safeNext = Math.min(paginated.totalPages, Math.max(1, nextPage));
+    setCurrentPage(safeNext);
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollTop = 0;
+    }
+  };
+
+  const handleChangePageSize = (nextSize: number) => {
+    setPageSize(nextSize);
+    setCurrentPage(1);
+    try {
+      localStorage.setItem('packbukti_data_page_size_v1', String(nextSize));
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const handleResetFilters = () => {
     setPackerFilter('');
@@ -856,24 +918,49 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
       )}
 
       {/* Ringkasan Jumlah Hasil */}
-      <div className="flex items-center justify-between text-xs text-neutral-500 dark:text-neutral-400">
+      <div className="flex items-center justify-between gap-2 flex-wrap text-xs text-neutral-500 dark:text-neutral-400">
         <span data-testid="data-results-summary">
-          Menampilkan{' '}
-          <strong className="text-neutral-900 dark:text-white font-bold">
-            {filteredRows.length}
-          </strong>{' '}
-          dari {sortedRows.length} data packing
+          {filteredRows.length > 0 ? (
+            <>
+              Menampilkan{' '}
+              <strong className="text-neutral-900 dark:text-white font-bold tabular-nums">
+                {paginated.startIndex}–{paginated.endIndex}
+              </strong>{' '}
+              dari{' '}
+              <strong className="text-neutral-900 dark:text-white font-bold tabular-nums">
+                {filteredRows.length}
+              </strong>{' '}
+              data packing
+              {filteredRows.length !== sortedRows.length
+                ? ` (total ${sortedRows.length})`
+                : ''}
+            </>
+          ) : (
+            <>
+              Menampilkan{' '}
+              <strong className="text-neutral-900 dark:text-white font-bold">
+                0
+              </strong>{' '}
+              dari {sortedRows.length} data packing
+            </>
+          )}
+        </span>
+        <span
+          data-testid="data-page-indicator"
+          className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400 tabular-nums"
+        >
+          Halaman {paginated.currentPage} dari {paginated.totalPages}
         </span>
       </div>
 
       {/* TAMPILAN MOBILE (< md): Kartu Ringkas */}
       <div className="md:hidden space-y-2.5">
-        {filteredRows.length === 0 ? (
+        {paginated.items.length === 0 ? (
           <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-4 py-10 text-center text-neutral-500 dark:text-neutral-400 text-xs">
             Tidak ada data packing yang cocok.
           </div>
         ) : (
-          filteredRows.map((row, idx) => {
+          paginated.items.map((row, idx) => {
             const formattedDate = formatDateStringToDDMMYYYY(row.tanggalPacking);
             const formattedJam = formatTimeStringToHHMM(row.jamPacking);
             const pickup = findPickupForOrderRow(row, pickupRecords);
@@ -1089,7 +1176,7 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-200/80 dark:divide-neutral-800/80 text-xs">
-              {filteredRows.length === 0 ? (
+              {paginated.items.length === 0 ? (
                 <tr>
                   <td
                     colSpan={13}
@@ -1099,7 +1186,7 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredRows.map((row, idx) => {
+                paginated.items.map((row, idx) => {
                   const formattedDate = formatDateStringToDDMMYYYY(
                     row.tanggalPacking
                   );
@@ -1258,6 +1345,82 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
               )}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* Pagination Bar gaya POS Pancake */}
+      <div
+        data-testid="data-pagination-bar"
+        className="flex flex-wrap items-center justify-between sm:justify-end gap-2 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl px-3 py-2.5 shadow-xs"
+      >
+        <div className="flex items-center gap-1 flex-wrap">
+          <button
+            type="button"
+            data-testid="data-pagination-prev"
+            aria-label="Halaman sebelumnya"
+            disabled={paginated.currentPage <= 1}
+            onClick={() => handleChangePage(paginated.currentPage - 1)}
+            className="h-8 w-8 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center cursor-pointer transition-colors"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+
+          {paginationTokens.map((token, tIdx) => {
+            if (token === 'ellipsis-left' || token === 'ellipsis-right') {
+              return (
+                <span
+                  key={`${token}-${tIdx}`}
+                  className="h-8 min-w-[26px] px-1 inline-flex items-center justify-center text-xs font-semibold text-neutral-400 dark:text-neutral-500 select-none"
+                >
+                  •••
+                </span>
+              );
+            }
+            const isActive = token === paginated.currentPage;
+            return (
+              <button
+                key={`page-${token}`}
+                type="button"
+                data-testid={`data-pagination-page-${token}`}
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => handleChangePage(token)}
+                className={`h-8 min-w-[32px] px-2 rounded-lg text-xs font-semibold tabular-nums transition-colors cursor-pointer ${
+                  isActive
+                    ? 'border border-orange-500 bg-orange-500/12 text-orange-600 dark:text-orange-400 font-bold'
+                    : 'border border-transparent text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                }`}
+              >
+                {token}
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            data-testid="data-pagination-next"
+            aria-label="Halaman berikutnya"
+            disabled={paginated.currentPage >= paginated.totalPages}
+            onClick={() => handleChangePage(paginated.currentPage + 1)}
+            className="h-8 w-8 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center cursor-pointer transition-colors"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex items-center">
+          <select
+            aria-label="Jumlah data per halaman"
+            data-testid="data-pagination-page-size"
+            value={pageSize}
+            onChange={(e) => handleChangePageSize(Number(e.target.value))}
+            className="h-8 bg-neutral-50 dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 focus:border-orange-500 rounded-lg px-2.5 text-xs font-semibold text-neutral-800 dark:text-neutral-200 focus:outline-none cursor-pointer"
+          >
+            {DATA_PAGE_SIZE_OPTIONS.map((opt) => (
+              <option key={opt} value={opt}>
+                {opt} / halaman
+              </option>
+            ))}
+          </select>
         </div>
       </div>
 

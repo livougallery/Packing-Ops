@@ -111,9 +111,9 @@ function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
 }
 
 /**
- * Mendeteksi kotak stiker putih terang pada foto kemasan plastik/baju menggunakan analisis luminansi cepat,
- * lalu memotong & meningkatkan kontras secara lembut agar baik judul produk (tebal) maupun baris warna/ukuran (lebih tipis)
- * terbaca cepat & akurat.
+ * Mendeteksi kotak stiker putih terang pada foto kemasan plastik/baju menggunakan thumbnail cepat (360px),
+ * lalu memotong langsung dari gambar ASLI resolusi penuh (agar stiker yang dipegang jauh tetap tajam!)
+ * dan meningkatkan kontras + ketajaman lembut agar teks miring (italic) warna/ukuran terbaca akurat.
  */
 async function buildStickerPreprocessedCanvases(
   imageDataUrl: string,
@@ -125,33 +125,22 @@ async function buildStickerPreprocessedCanvases(
   const srcH = img.naturalHeight || img.height;
   if (!srcW || !srcH) return [];
 
-  // Skala kerja ringkas untuk stiker (680px -> 2x lebih cepat di HP) dan lebih tajam untuk label pengiriman (1400px)
-  const maxDim = mode === 'shipping_label' ? 1400 : 680;
-  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
-  const w = Math.max(64, Math.round(srcW * scale));
-  const h = Math.max(64, Math.round(srcH * scale));
-
-  const workCanvas = document.createElement('canvas');
-  workCanvas.width = w;
-  workCanvas.height = h;
-  const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
-  if (!workCtx) return [];
-  workCtx.drawImage(img, 0, 0, w, h);
-
-  const enhanceCanvas = (
+  const enhanceFullResCrop = (
     sx: number,
     sy: number,
     sw: number,
     sh: number,
-    targetMinWidth: number,
-    maxUpscale = 2.0
+    targetWidth: number,
+    maxUpscale = 3.2,
+    darkerInk = false
   ): HTMLCanvasElement => {
-    const upScale =
-      sw < targetMinWidth
-        ? Math.min(maxUpscale, targetMinWidth / Math.max(1, sw))
-        : 1;
-    const cw = Math.max(32, Math.round(sw * upScale));
-    const ch = Math.max(32, Math.round(sh * upScale));
+    const safeSw = Math.max(16, Math.min(srcW - sx, sw));
+    const safeSh = Math.max(16, Math.min(srcH - sy, sh));
+    const rawScale = targetWidth / safeSw;
+    const scaleFactor = Math.min(maxUpscale, Math.max(0.2, rawScale));
+    const cw = Math.max(48, Math.min(1500, Math.round(safeSw * scaleFactor)));
+    const ch = Math.max(32, Math.min(1500, Math.round(safeSh * scaleFactor)));
+
     const out = document.createElement('canvas');
     out.width = cw;
     out.height = ch;
@@ -159,7 +148,8 @@ async function buildStickerPreprocessedCanvases(
     if (!ctx) return out;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(workCanvas, sx, sy, sw, sh, 0, 0, cw, ch);
+    // Potong LANGSUNG dari gambar asli resolusi penuh (img), bukan dari canvas kecil yang sudah buram!
+    ctx.drawImage(img, sx, sy, safeSw, safeSh, 0, 0, cw, ch);
 
     const imgData = ctx.getImageData(0, 0, cw, ch);
     const d = imgData.data;
@@ -167,14 +157,29 @@ async function buildStickerPreprocessedCanvases(
     let sumL = 0;
     let countL = 0;
     const hist = new Uint32Array(256);
-    for (let i = 0; i < d.length; i += 4) {
-      const lum = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-      hist[lum] += 1;
-      sumL += lum;
-      countL += 1;
+    const lumBuf = new Float32Array(cw * ch);
+    const roiX0 = Math.floor(cw * 0.14);
+    const roiX1 = Math.max(roiX0 + 1, Math.ceil(cw * 0.86));
+    const roiY0 = Math.floor(ch * 0.12);
+    const roiY1 = Math.max(roiY0 + 1, Math.ceil(ch * 0.88));
+
+    for (let y = 0; y < ch; y += 1) {
+      const inY = y >= roiY0 && y < roiY1;
+      for (let x = 0; x < cw; x += 1) {
+        const p = y * cw + x;
+        const i = p * 4;
+        const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        lumBuf[p] = lum;
+        if (inY && x >= roiX0 && x < roiX1) {
+          hist[Math.min(255, Math.max(0, Math.round(lum)))] += 1;
+          sumL += lum;
+          countL += 1;
+        }
+      }
     }
+
     const lowTarget = Math.max(1, Math.floor(countL * 0.03));
-    const highTarget = Math.max(1, Math.floor(countL * 0.94));
+    const highTarget = Math.max(1, Math.floor(countL * 0.92));
     let acc = 0;
     let lowClip = 35;
     let highClip = 225;
@@ -193,25 +198,48 @@ async function buildStickerPreprocessedCanvases(
         break;
       }
     }
-    const span = Math.max(35, highClip - lowClip);
+    const span = Math.max(28, highClip - lowClip);
     const meanL = countL > 0 ? sumL / countL : 128;
+    // Ambang tinta relatif terhadap rentang yang sudah diregangkan (0..255),
+    // sehingga background gelap di tepi tidak pernah menaikkan/menurunkan ambang huruf stiker
+    const stretchedMean = Math.min(220, Math.max(115, ((meanL - lowClip) / span) * 255));
 
-    for (let i = 0; i < d.length; i += 4) {
-      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-      let stretched = ((lum - lowClip) / span) * 255;
-      if (stretched < 0) stretched = 0;
-      if (stretched > 255) stretched = 255;
-      // Kurva kontras lembut: gelapkan teks tipis warna/ukuran (< 84% mean) tanpa menghapus goresan tipis jadi putih
-      if (stretched < meanL * 0.84) {
-        stretched = Math.max(0, stretched * 0.72);
-      } else if (stretched > meanL * 1.06) {
-        stretched = Math.min(255, stretched * 1.04 + 6);
+    // Penajaman ringan (unsharp mask 5-titik) agar goresan huruf miring (italic) dari jarak jauh lebih tegas
+    const sharpenStrength = darkerInk ? 0.62 : 0.42;
+    const inkCut = darkerInk ? stretchedMean * 0.92 : stretchedMean * 0.86;
+    const inkMul = darkerInk ? 0.52 : 0.68;
+
+    for (let y = 0; y < ch; y += 1) {
+      const rowOffset = y * cw;
+      const upOffset = Math.max(0, y - 1) * cw;
+      const downOffset = Math.min(ch - 1, y + 1) * cw;
+      for (let x = 0; x < cw; x += 1) {
+        const p = rowOffset + x;
+        const cLum = lumBuf[p];
+        const avgNeighbor =
+          (lumBuf[upOffset + x] +
+            lumBuf[downOffset + x] +
+            lumBuf[rowOffset + Math.max(0, x - 1)] +
+            lumBuf[rowOffset + Math.min(cw - 1, x + 1)]) *
+          0.25;
+        const sharpened = cLum + (cLum - avgNeighbor) * sharpenStrength;
+
+        let stretched = ((sharpened - lowClip) / span) * 255;
+        if (stretched < 0) stretched = 0;
+        if (stretched > 255) stretched = 255;
+
+        if (stretched < inkCut) {
+          stretched = Math.max(0, stretched * inkMul);
+        } else if (stretched > stretchedMean * 1.03) {
+          stretched = Math.min(255, stretched * 1.05 + 8);
+        }
+        const val = Math.round(stretched);
+        const i = p * 4;
+        d[i] = val;
+        d[i + 1] = val;
+        d[i + 2] = val;
+        d[i + 3] = 255;
       }
-      const val = Math.round(stretched);
-      d[i] = val;
-      d[i + 1] = val;
-      d[i + 2] = val;
-      d[i + 3] = 255;
     }
     ctx.putImageData(imgData, 0, 0);
     return out;
@@ -219,83 +247,97 @@ async function buildStickerPreprocessedCanvases(
 
   if (mode === 'shipping_label') {
     const shippingCandidates: HTMLCanvasElement[] = [];
-    const bottomY = Math.floor(h * 0.45);
-    const bottomH = Math.max(64, h - bottomY);
+    const bottomY = Math.floor(srcH * 0.45);
+    const bottomH = Math.max(64, srcH - bottomY);
     shippingCandidates.push(
-      enhanceCanvas(0, bottomY, w, bottomH, 1450, 2.8)
+      enhanceFullResCrop(0, bottomY, srcW, bottomH, 1400, 2.8, false)
     );
 
-    const midBottomY = Math.floor(h * 0.28);
-    const midBottomH = Math.max(64, h - midBottomY);
+    const midBottomY = Math.floor(srcH * 0.28);
+    const midBottomH = Math.max(64, srcH - midBottomY);
     shippingCandidates.push(
-      enhanceCanvas(0, midBottomY, w, midBottomH, 1350, 2.5)
+      enhanceFullResCrop(0, midBottomY, srcW, midBottomH, 1300, 2.5, false)
     );
 
-    shippingCandidates.push(enhanceCanvas(0, 0, w, h, 1200, 2.0));
+    shippingCandidates.push(enhanceFullResCrop(0, 0, srcW, srcH, 1200, 2.0, false));
     return shippingCandidates;
   }
 
+  // Thumbnail super-ringan (360px) HANYA untuk mencari koordinat kotak stiker putih (<2ms!)
+  const detMaxDim = 360;
+  const detScale = Math.min(1, detMaxDim / Math.max(srcW, srcH));
+  const dw = Math.max(64, Math.round(srcW * detScale));
+  const dh = Math.max(64, Math.round(srcH * detScale));
+
+  const detCanvas = document.createElement('canvas');
+  detCanvas.width = dw;
+  detCanvas.height = dh;
+  const detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
+  if (!detCtx) return [];
+  detCtx.drawImage(img, 0, 0, dw, dh);
+
+  const detData = detCtx.getImageData(0, 0, dw, dh).data;
+
   // Cepat lewati frame gelap/tertutup (luminansi rata-rata < 14) agar hemat CPU
-  const fullData = workCtx.getImageData(0, 0, w, h).data;
   let quickLumSum = 0;
   let quickSamples = 0;
-  const stepPx = Math.max(4, Math.floor((w * h) / 600));
-  for (let p = 0; p < w * h; p += stepPx) {
+  const stepPx = Math.max(3, Math.floor((dw * dh) / 500));
+  for (let p = 0; p < dw * dh; p += stepPx) {
     const idx = p * 4;
-    quickLumSum += 0.299 * fullData[idx] + 0.587 * fullData[idx + 1] + 0.114 * fullData[idx + 2];
+    quickLumSum += 0.299 * detData[idx] + 0.587 * detData[idx + 1] + 0.114 * detData[idx + 2];
     quickSamples += 1;
   }
   if (quickSamples > 0 && quickLumSum / quickSamples < 14) {
     return [];
   }
 
-  // Deteksi kotak stiker putih terang di area tengah (grid 20x28 lebih cepat diproses)
-  const gridCols = 20;
-  const gridRows = 28;
-  const cellW = w / gridCols;
-  const cellH = h / gridRows;
+  // Grid lebih rapat (24x32) agar stiker yang dipegang jauh dari kamera tetap terdeteksi
+  const gridCols = 24;
+  const gridRows = 32;
+  const cellW = dw / gridCols;
+  const cellH = dh / gridRows;
 
   const cellBright = new Uint8Array(gridCols * gridRows);
-  for (let r = 2; r < gridRows - 3; r += 1) {
+  for (let r = 2; r < gridRows - 2; r += 1) {
     for (let c = 1; c < gridCols - 1; c += 1) {
       const x0 = Math.floor(c * cellW);
       const y0 = Math.floor(r * cellH);
-      const x1 = Math.min(w, Math.floor((c + 1) * cellW));
-      const y1 = Math.min(h, Math.floor((r + 1) * cellH));
+      const x1 = Math.min(dw, Math.floor((c + 1) * cellW));
+      const y1 = Math.min(dh, Math.floor((r + 1) * cellH));
       let brightPixels = 0;
       let totalPixels = 0;
-      for (let y = y0; y < y1; y += 3) {
-        for (let x = x0; x < x1; x += 3) {
-          const idx = (y * w + x) * 4;
-          const R = fullData[idx];
-          const G = fullData[idx + 1];
-          const B = fullData[idx + 2];
+      for (let y = y0; y < y1; y += 2) {
+        for (let x = x0; x < x1; x += 2) {
+          const idx = (y * dw + x) * 4;
+          const R = detData[idx];
+          const G = detData[idx + 1];
+          const B = detData[idx + 2];
           const lum = 0.299 * R + 0.587 * G + 0.114 * B;
           const maxC = Math.max(R, G, B);
           const minC = Math.min(R, G, B);
-          if (lum >= 128 && maxC - minC <= 58) {
+          if (lum >= 124 && maxC - minC <= 64) {
             brightPixels += 1;
           }
           totalPixels += 1;
         }
       }
-      if (totalPixels > 0 && brightPixels / totalPixels >= 0.44) {
+      if (totalPixels > 0 && brightPixels / totalPixels >= 0.4) {
         cellBright[r * gridCols + c] = 1;
       }
     }
   }
 
   const visited = new Uint8Array(gridCols * gridRows);
-  let bestBlob: {
+  const blobs: Array<{
     minC: number;
     maxC: number;
     minR: number;
     maxR: number;
     score: number;
     area: number;
-  } | null = null;
+  }> = [];
 
-  for (let r = 2; r < gridRows - 3; r += 1) {
+  for (let r = 2; r < gridRows - 2; r += 1) {
     for (let c = 1; c < gridCols - 1; c += 1) {
       const idx = r * gridCols + c;
       if (!cellBright[idx] || visited[idx]) continue;
@@ -325,7 +367,7 @@ async function buildStickerPreprocessedCanvases(
           [cr, cc + 1],
         ];
         for (const [nr, nc] of neighbors) {
-          if (nr < 2 || nr >= gridRows - 3 || nc < 1 || nc >= gridCols - 1) continue;
+          if (nr < 2 || nr >= gridRows - 2 || nc < 1 || nc >= gridCols - 1) continue;
           const nIdx = nr * gridCols + nc;
           if (cellBright[nIdx] && !visited[nIdx]) {
             visited[nIdx] = 1;
@@ -337,42 +379,56 @@ async function buildStickerPreprocessedCanvases(
       const bw = maxC - minC + 1;
       const bh = maxR - minR + 1;
       const fillRatio = area / Math.max(1, bw * bh);
-      if (area >= 8 && bw >= 3 && bh >= 2 && fillRatio >= 0.42) {
+      // Terima juga blob kecil (area >= 4, bw >= 2, bh >= 1) untuk stiker jarak jauh!
+      // Dan abaikan blob yang hampir memenuhi seluruh frame (> 85% area) yang biasanya background terang
+      const isWholeBackground = area > gridCols * gridRows * 0.78;
+      if (!isWholeBackground && area >= 4 && bw >= 2 && bh >= 1 && fillRatio >= 0.36) {
         const centerDist = Math.abs((minC + maxC) / 2 - gridCols / 2) / gridCols;
-        const score = area * (1.2 - centerDist * 0.5) * fillRatio;
-        if (!bestBlob || score > bestBlob.score) {
-          bestBlob = { minC, maxC, minR, maxR, score, area };
-        }
+        const aspect = bw / Math.max(1, bh);
+        // Stiker baju umumnya berbentuk persegi panjang mendatar (aspect ~ 1.1 - 3.6)
+        const stickerAspectBonus = aspect >= 0.9 && aspect <= 4.2 ? 1.25 : 0.85;
+        const score = area * (1.25 - centerDist * 0.45) * fillRatio * stickerAspectBonus;
+        blobs.push({ minC, maxC, minR, maxR, score, area });
       }
     }
   }
 
+  blobs.sort((a, b) => b.score - a.score);
+  const bestBlob = blobs[0] || null;
   const canvases: HTMLCanvasElement[] = [];
 
   if (bestBlob) {
-    // Padding bawah lebih lebar (1.45 sel) agar baris ke-2 (Warna . Ukuran) & baris ke-3 (SKU) TIDAK pernah terpotong!
-    const padX = Math.round(cellW * 0.9);
-    const padYTop = Math.round(cellH * 0.85);
-    const padYBottom = Math.round(cellH * 1.45);
-    const sx = Math.max(0, Math.floor(bestBlob.minC * cellW) - padX);
-    const sy = Math.max(0, Math.floor(bestBlob.minR * cellH) - padYTop);
-    const ex = Math.min(w, Math.ceil((bestBlob.maxC + 1) * cellW) + padX);
-    const ey = Math.min(h, Math.ceil((bestBlob.maxR + 1) * cellH) + padYBottom);
+    // Konversi koordinat blob langsung ke gambar ASLI resolusi penuh (srcW x srcH)
+    const srcCellW = srcW / gridCols;
+    const srcCellH = srcH / gridRows;
+    const isFarSmallBlob = bestBlob.area <= 24;
+    const padX = Math.round(srcCellW * (isFarSmallBlob ? 0.35 : 0.75));
+    const padYTop = Math.round(srcCellH * (isFarSmallBlob ? 0.35 : 0.75));
+    const padYBottom = Math.round(srcCellH * (isFarSmallBlob ? 0.55 : 1.35));
+    const sx = Math.max(0, Math.floor(bestBlob.minC * srcCellW) - padX);
+    const sy = Math.max(0, Math.floor(bestBlob.minR * srcCellH) - padYTop);
+    const ex = Math.min(srcW, Math.ceil((bestBlob.maxC + 1) * srcCellW) + padX);
+    const ey = Math.min(srcH, Math.ceil((bestBlob.maxR + 1) * srcCellH) + padYBottom);
     const sw = ex - sx;
     const sh = ey - sy;
-    if (sw >= 72 && sh >= 36) {
-      canvases.push(enhanceCanvas(sx, sy, sw, sh, 480, 1.8));
+    if (sw >= 36 && sh >= 20) {
+      const targetW1 = isFarSmallBlob ? 760 : 620;
+      const targetW2 = isFarSmallBlob ? 840 : 680;
+      const maxUp = isFarSmallBlob ? 4.4 : 3.2;
+      // Pass 1: crop resolusi penuh dengan kontras lembut + penajaman
+      canvases.push(enhanceFullResCrop(sx, sy, sw, sh, targetW1, maxUp, false));
+      // Pass 2 (cadangan): tinta lebih gelap jika Pass 1 belum menangkap baris ke-2 (italic)
+      canvases.push(enhanceFullResCrop(sx, sy, sw, sh, targetW2, maxUp + 0.4, true));
     }
   }
 
-  // Untuk autoCheck real-time yang super cepat: cukup 1 pass jika blob stiker sudah ditemukan!
-  // Untuk cek manual atau jika belum menemukan blob terang: sertakan juga crop area tengah (520px).
+  // Cadangan area tengah gambar resolusi penuh jika blob tidak ketemu atau mode cek manual
   if (!fastSinglePass || canvases.length === 0) {
-    const cx = Math.floor(w * 0.06);
-    const cy = Math.floor(h * 0.14);
-    const cw = Math.floor(w * 0.88);
-    const ch = Math.floor(h * 0.72);
-    canvases.push(enhanceCanvas(cx, cy, cw, ch, 520, 1.5));
+    const cx = Math.floor(srcW * 0.08);
+    const cy = Math.floor(srcH * 0.14);
+    const cw = Math.floor(srcW * 0.84);
+    const ch = Math.floor(srcH * 0.72);
+    canvases.push(enhanceFullResCrop(cx, cy, cw, ch, 680, 2.0, false));
   }
 
   return canvases;
@@ -427,13 +483,30 @@ export async function verifyPackedItemsWithLocalOcr(
         evalResult.detectedItems.some((it) => it.color && it.color !== '-') &&
         !(bestResult?.detectedItems.some((it) => it.color && it.color !== '-'));
 
-      if (!bestResult || evalResult.detectedItems.length > bestResult.detectedItems.length || hasBetterColor) {
+      const isStrongerStatus =
+        (evalResult.status === 'match' && bestResult?.status !== 'match') ||
+        (evalResult.status === 'mismatch' &&
+          bestResult?.status === 'unclear');
+
+      if (
+        !bestResult ||
+        isStrongerStatus ||
+        evalResult.detectedItems.length > bestResult.detectedItems.length ||
+        hasBetterColor
+      ) {
         bestResult = evalResult;
       }
 
-      // Langsung selesai begitu produk + warna terbaca jelas (atau pada autoCheck begitu produk terbaca)
+      // Langsung selesai begitu match atau produk+warna terbaca jelas (atau produk salah langsung ketahuan)
       const gotColor = evalResult.detectedItems.some((it) => it.color && it.color !== '-');
-      if (evalResult.detectedItems.length > 0 && (gotColor || options?.autoCheck)) {
+      if (
+        evalResult.status === 'match' ||
+        (evalResult.status === 'mismatch' && (gotColor || evalResult.detectedItems.length > 0))
+      ) {
+        break;
+      }
+      // Pada autoCheck, batasi maksimal 2 pass agar tetap responsif & cepat
+      if (options?.autoCheck && i >= 1) {
         break;
       }
     }

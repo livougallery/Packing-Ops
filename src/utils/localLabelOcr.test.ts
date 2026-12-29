@@ -185,4 +185,46 @@ test('parseProductStickerOcrText strips trailing 2-letter artifacts and extracts
   assert.match(parsedCustom.detectedItems[0].color, /Eucalyptus/i);
 });
 
+test('evaluateLocalOcrPackingResult: Carriere Dress matching product with unreadable italic line 2 returns unclear instead of false red mismatch', () => {
+  const known = [
+    {
+      productName: 'Carriere Dress',
+      color: 'Chocolate',
+      size: 'One Size',
+      qty: 1,
+    },
+  ];
+
+  // Kasus 1: Hanya baris judul "Carriere Dress" yang terbaca di frame jauh (baris 2 italic terlewat -> color='-')
+  const partialResult = evaluateLocalOcrPackingResult('Carriere Dress\nCSC-DRS-06 061126', known, {
+    autoCheck: true,
+  });
+  assert.equal(partialResult.status, 'unclear');
+
+  // Kasus 2: Baris ke-2 italic terbaca dengan typo kecil "chocoiate . one slze" -> langsung MATCH!
+  const italicTypoResult = evaluateLocalOcrPackingResult(
+    'Carriere Dress\nchocoiate . one slze\nCSC-DRS-06 061126',
+    known,
+    { autoCheck: true }
+  );
+  assert.equal(italicTypoResult.status, 'match');
+
+  // Kasus 3: Produk berbeda (Rhea Top) tetap langsung MISMATCH walaupun warna tidak terbaca
+  const wrongProductResult = evaluateLocalOcrPackingResult(
+    'Rhea Top\nCSC-TOP-02',
+    known,
+    { autoCheck: true }
+  );
+  assert.equal(wrongProductResult.status, 'mismatch');
+
+  // Kasus 4: Nama produk sama tapi warna berbeda terbaca (Seaweed vs Chocolate) -> tetap langsung MISMATCH!
+  const wrongColorResult = evaluateLocalOcrPackingResult(
+    'Carriere Dress\nSeaweed . one size\nCSC-DRS-06',
+    known,
+    { autoCheck: true }
+  );
+  assert.equal(wrongColorResult.status, 'mismatch');
+});
+
+
 

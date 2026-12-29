@@ -58,6 +58,94 @@ export interface TimestampedRecordingPipeline {
   stop: () => void;
 }
 
+export interface WatermarkDrawParams {
+  nowDate?: Date;
+  modeLabel?: 'PACKING' | 'PICKUP' | 'RETUR' | string;
+  identifier?: string;
+  officerName?: string;
+  deviceName?: string;
+}
+
+/**
+ * Menggambar watermark timestamp WIB tajam di pojok kiri bawah canvas (digunakan untuk video & foto retur).
+ */
+export function drawWibTimestampWatermark(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  params: WatermarkDrawParams = {}
+): void {
+  const baseUnit = Math.min(w, h);
+  const primaryFontSize = Math.max(16, Math.round(baseUnit * 0.032));
+  const secondaryFontSize = Math.max(12, Math.round(baseUnit * 0.022));
+  const padX = Math.max(12, Math.round(baseUnit * 0.02));
+  const padY = Math.max(8, Math.round(baseUnit * 0.013));
+  const margin = Math.max(14, Math.round(baseUnit * 0.025));
+
+  const { primaryLine, secondaryLine } = buildVideoWatermarkLines({
+    nowDate: params.nowDate || new Date(),
+    modeLabel: params.modeLabel,
+    identifier: params.identifier,
+    officerName: params.officerName,
+    deviceName: params.deviceName,
+  });
+
+  ctx.save();
+  ctx.textBaseline = 'top';
+  ctx.font = `700 ${primaryFontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+  const primaryWidth = ctx.measureText(primaryLine).width;
+
+  let secondaryWidth = 0;
+  if (secondaryLine) {
+    ctx.font = `600 ${secondaryFontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    secondaryWidth = ctx.measureText(secondaryLine).width;
+  }
+
+  const lineGap = secondaryLine ? Math.max(4, Math.round(primaryFontSize * 0.22)) : 0;
+  const boxW = Math.min(
+    w - margin * 2,
+    Math.ceil(Math.max(primaryWidth, secondaryWidth)) + padX * 2
+  );
+  const boxH =
+    padY * 2 + primaryFontSize + (secondaryLine ? lineGap + secondaryFontSize : 0);
+  const boxX = margin;
+  const boxY = Math.max(margin, h - margin - boxH);
+  const radius = Math.max(8, Math.round(baseUnit * 0.014));
+
+  // Latar belakang gelap semi-transparan dengan border tipis
+  ctx.fillStyle = 'rgba(9, 9, 11, 0.78)';
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(boxX, boxY, boxW, boxH, radius);
+  } else {
+    ctx.rect(boxX, boxY, boxW, boxH);
+  }
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+  ctx.lineWidth = Math.max(1, Math.round(baseUnit * 0.002));
+  ctx.stroke();
+
+  // Teks utama timestamp WIB (putih tajam dengan bayangan halus)
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
+  ctx.shadowBlur = 3;
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `700 ${primaryFontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+  ctx.fillText(primaryLine, boxX + padX, boxY + padY, boxW - padX * 2);
+
+  if (secondaryLine) {
+    ctx.fillStyle = '#fed7aa';
+    ctx.font = `600 ${secondaryFontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.fillText(
+      secondaryLine,
+      boxX + padX,
+      boxY + padY + primaryFontSize + lineGap,
+      boxW - padX * 2
+    );
+  }
+  ctx.restore();
+}
+
 /**
  * Membungkus MediaStream kamera asli ke pipeline canvas beresolusi asli (HQ)
  * dengan stempel waktu WIB real-time yang terbakar permanen di dalam rekaman video.
@@ -161,76 +249,13 @@ export function createTimestampedRecordingStream(params: {
       ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
 
-    // Gambar watermark timestamp WIB tajam di pojok kiri bawah agar jelas untuk bukti klaim
-    // tanpa tertutup notch/Dynamic Island di bagian atas
-    const w = canvas.width;
-    const h = canvas.height;
-    const baseUnit = Math.min(w, h);
-    const primaryFontSize = Math.max(16, Math.round(baseUnit * 0.032));
-    const secondaryFontSize = Math.max(12, Math.round(baseUnit * 0.022));
-    const padX = Math.max(12, Math.round(baseUnit * 0.02));
-    const padY = Math.max(8, Math.round(baseUnit * 0.013));
-    const margin = Math.max(14, Math.round(baseUnit * 0.025));
-
-    const { primaryLine, secondaryLine } = buildVideoWatermarkLines({
+    drawWibTimestampWatermark(ctx, canvas.width, canvas.height, {
       nowDate: new Date(nowMs),
       modeLabel,
       identifier: getIdentifier(),
       officerName,
       deviceName,
     });
-
-    ctx.save();
-    ctx.textBaseline = 'top';
-    ctx.font = `700 ${primaryFontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
-    const primaryWidth = ctx.measureText(primaryLine).width;
-
-    let secondaryWidth = 0;
-    if (secondaryLine) {
-      ctx.font = `600 ${secondaryFontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-      secondaryWidth = ctx.measureText(secondaryLine).width;
-    }
-
-    const lineGap = secondaryLine ? Math.max(4, Math.round(primaryFontSize * 0.22)) : 0;
-    const boxW = Math.min(w - margin * 2, Math.ceil(Math.max(primaryWidth, secondaryWidth)) + padX * 2);
-    const boxH =
-      padY * 2 + primaryFontSize + (secondaryLine ? lineGap + secondaryFontSize : 0);
-    const boxX = margin;
-    const boxY = Math.max(margin, h - margin - boxH);
-    const radius = Math.max(8, Math.round(baseUnit * 0.014));
-
-    // Latar belakang gelap semi-transparan dengan border tipis
-    ctx.fillStyle = 'rgba(9, 9, 11, 0.76)';
-    ctx.beginPath();
-    if (typeof ctx.roundRect === 'function') {
-      ctx.roundRect(boxX, boxY, boxW, boxH, radius);
-    } else {
-      ctx.rect(boxX, boxY, boxW, boxH);
-    }
-    ctx.fill();
-
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-    ctx.lineWidth = Math.max(1, Math.round(baseUnit * 0.002));
-    ctx.stroke();
-
-    // Teks utama timestamp WIB (putih tajam dengan bayangan halus)
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
-    ctx.shadowBlur = 3;
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `700 ${primaryFontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
-    ctx.fillText(primaryLine, boxX + padX, boxY + padY, boxW - padX * 2);
-
-    if (secondaryLine) {
-      ctx.fillStyle = '#fed7aa';
-      ctx.font = `600 ${secondaryFontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-      ctx.fillText(
-        secondaryLine,
-        boxX + padX,
-        boxY + padY + primaryFontSize + lineGap,
-        boxW - padX * 2
-      );
-    }
-    ctx.restore();
   };
 
   drawFrame();

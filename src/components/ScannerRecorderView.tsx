@@ -1097,10 +1097,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     async (options?: { autoCheck?: boolean }) => {
       const isAuto = Boolean(options?.autoCheck);
       if (!sessionToken || isCheckingItemsLiveRef.current) return;
-      // Frame lebih ringan (640px) untuk auto-check agar pengecekan stiker di HP jauh lebih cepat
+      // Tangkap resolusi penuh (1440px) agar stiker yang dipegang jauh tetap tajam saat dipotong oleh OCR lokal
       const frame = isAuto
-        ? captureLiveCameraFrame(640, 0.74)
-        : captureLiveCameraFrame(960, 0.84);
+        ? captureLiveCameraFrame(1440, 0.85)
+        : captureLiveCameraFrame(1440, 0.9);
       if (!frame) {
         if (!isAuto) {
           setQcModalOpen(true);
@@ -3638,6 +3638,19 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     </span>
                     <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 truncate">
                       {item.nomorResi || '-'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-start justify-between gap-2 mt-1">
+                    <span className="text-neutral-500 dark:text-neutral-400 shrink-0">
+                      Product
+                    </span>
+                    <span
+                      data-testid="successful-package-product"
+                      title={item.product || ''}
+                      className="font-medium text-neutral-800 dark:text-neutral-200 text-right line-clamp-2 leading-snug min-w-0"
+                    >
+                      {item.product || '-'}
                     </span>
                   </div>
 

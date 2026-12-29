@@ -61,8 +61,10 @@ import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
 import { SourceBadge } from './SourceBadge';
 import {
   createTimestampedRecordingStream,
+  drawWibTimestampWatermark,
   formatVideoTimestampWib,
   type TimestampedRecordingPipeline,
+  type WatermarkDrawParams,
 } from '../utils/videoTimestampStream';
 import type {
   ScanFrameWorkerRequest,
@@ -113,7 +115,10 @@ interface DraftPhoto {
   stage?: ReturPhotoStage;
 }
 
-async function compressFileToJpegDataUrl(file: File): Promise<string> {
+async function compressFileToJpegDataUrl(
+  file: File,
+  watermark?: WatermarkDrawParams
+): Promise<string> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -136,13 +141,21 @@ async function compressFileToJpegDataUrl(file: File): Promise<string> {
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Browser tidak mendukung pemrosesan foto.');
     ctx.drawImage(img, 0, 0, dstW, dstH);
-    return canvas.toDataURL('image/jpeg', 0.82);
+    drawWibTimestampWatermark(ctx, dstW, dstH, {
+      modeLabel: 'RETUR',
+      ...watermark,
+      nowDate: watermark?.nowDate || new Date(),
+    });
+    return canvas.toDataURL('image/jpeg', 0.84);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
 }
 
-function captureVideoFrameAsJpeg(videoEl: HTMLVideoElement): string | null {
+function captureVideoFrameAsJpeg(
+  videoEl: HTMLVideoElement,
+  watermark?: WatermarkDrawParams
+): string | null {
   const vw = videoEl.videoWidth;
   const vh = videoEl.videoHeight;
   if (!vw || !vh) return null;
@@ -156,7 +169,12 @@ function captureVideoFrameAsJpeg(videoEl: HTMLVideoElement): string | null {
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
   ctx.drawImage(videoEl, 0, 0, w, h);
-  return canvas.toDataURL('image/jpeg', 0.84);
+  drawWibTimestampWatermark(ctx, w, h, {
+    modeLabel: 'RETUR',
+    ...watermark,
+    nowDate: watermark?.nowDate || new Date(),
+  });
+  return canvas.toDataURL('image/jpeg', 0.86);
 }
 
 export const ReturView: React.FC<ReturViewProps> = ({
@@ -849,7 +867,14 @@ export const ReturView: React.FC<ReturViewProps> = ({
       setFormError('Kamera belum siap. Gunakan tombol Upload Foto dari Galeri.');
       return;
     }
-    const dataUrl = captureVideoFrameAsJpeg(videoEl);
+    const now = new Date();
+    const dataUrl = captureVideoFrameAsJpeg(videoEl, {
+      nowDate: now,
+      modeLabel: 'RETUR',
+      identifier: activeNomorOrder || activeNomorResi || activeScannedCode,
+      officerName: activePackerName || settings.packerName,
+      deviceName: settings.deviceName,
+    });
     if (!dataUrl) {
       setFormError('Frame kamera belum siap. Coba lagi sesaat.');
       return;
@@ -859,7 +884,6 @@ export const ReturView: React.FC<ReturViewProps> = ({
     window.setTimeout(() => setShutterFlash(false), 180);
     playSoundFeedback('start', settings.enableSound);
 
-    const now = new Date();
     const id = `rph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const fileName = buildReturPhotoFileName(
       now,
@@ -902,8 +926,14 @@ export const ReturView: React.FC<ReturViewProps> = ({
     const added: DraftPhoto[] = [];
     for (let i = 0; i < filesToProcess.length; i++) {
       try {
-        const dataUrl = await compressFileToJpegDataUrl(filesToProcess[i]);
         const now = new Date();
+        const dataUrl = await compressFileToJpegDataUrl(filesToProcess[i], {
+          nowDate: now,
+          modeLabel: 'RETUR',
+          identifier: activeNomorOrder || activeNomorResi || activeScannedCode,
+          officerName: activePackerName || settings.packerName,
+          deviceName: settings.deviceName,
+        });
         const id = `rph_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`;
         const fileName = buildReturPhotoFileName(
           now,
