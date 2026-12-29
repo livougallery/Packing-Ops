@@ -226,5 +226,45 @@ test('evaluateLocalOcrPackingResult: Carriere Dress matching product with unread
   assert.equal(wrongColorResult.status, 'mismatch');
 });
 
+test('Rhea Top / Midnight Black / S/M membaca warna+ukuran italic dengan akurat dan memblokir noise Pre', () => {
+  const knownLXL = [
+    { productName: 'Rhea Top', color: 'Midnight Black', size: 'L/XL', qty: 1 },
+  ];
+  const knownSM = [
+    { productName: 'Rhea Top', color: 'Midnight Black', size: 'S/M', qty: 1 },
+  ];
+
+  const italicMismatch = evaluateLocalOcrPackingResult(
+    'Rhea Top\nmidnight black . S/n\nCSC-TOP-12 091126',
+    knownLXL,
+    { autoCheck: true }
+  );
+  assert.equal(italicMismatch.status, 'mismatch');
+  assert.equal(italicMismatch.detectedItems[0]?.productName, 'Rhea Top');
+  assert.equal(italicMismatch.detectedItems[0]?.color, 'Midnight Black');
+  assert.equal(italicMismatch.detectedItems[0]?.size, 'S/M');
+
+  const italicMatch = evaluateLocalOcrPackingResult(
+    'Rhea Top\nmidnight black . S/n\nCSC-TOP-12 091126',
+    knownSM,
+    { autoCheck: true }
+  );
+  assert.equal(italicMatch.status, 'match');
+
+  const noiseParsed = parseProductStickerOcrText(
+    'Rhea Top\nPre . —\nCSC-TOP-12 091126',
+    knownLXL
+  );
+  assert.equal(noiseParsed.detectedItems[0]?.productName, 'Rhea Top');
+  assert.notEqual(noiseParsed.detectedItems[0]?.color.toLowerCase(), 'pre');
+
+  const missingSizeResult = evaluateLocalOcrPackingResult(
+    'Rhea Top\nmidnight black\nCSC-TOP-12 091126',
+    knownLXL,
+    { autoCheck: true }
+  );
+  assert.equal(missingSizeResult.status, 'unclear');
+});
+
 
 

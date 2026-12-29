@@ -722,9 +722,24 @@ export function App() {
         return;
       }
       if (res.ok && data && data.status === 'ok' && Array.isArray(data.returs)) {
-        const next = data.returs as ReturRecord[];
-        setReturRecords(next);
-        saveReturRecords(next);
+        const serverList = data.returs as ReturRecord[];
+        setReturRecords((prev) => {
+          const uploadingLocal = prev.filter((item) => item.uploadStatus === 'uploading');
+          let merged = [...serverList];
+          for (const localItem of uploadingLocal) {
+            const alreadyOnServer = merged.some(
+              (s) =>
+                s.id === localItem.id ||
+                (localItem.nomorOrder &&
+                  s.nomorOrder.toLowerCase() === localItem.nomorOrder.toLowerCase())
+            );
+            if (!alreadyOnServer) {
+              merged = [localItem, ...merged];
+            }
+          }
+          saveReturRecords(merged);
+          return merged;
+        });
       }
     } catch {
       // Gunakan cache lokal jika offline
@@ -1379,38 +1394,46 @@ export function App() {
             .replace(/[^a-zA-Z0-9_-]/g, '')
             .slice(0, 28)}_${Date.now()}`;
 
-          for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-            const start = chunkIndex * chunkSize;
-            const end = Math.min(blob.size, start + chunkSize);
-            const slice = blob.slice(start, end);
-            const chunkBase64 = await blobSliceToBase64(slice);
+          let nextPackingChunk = 0;
+          const packingWorkers = Math.min(3, totalChunks);
+          await Promise.all(
+            Array.from({ length: packingWorkers }, async () => {
+              while (true) {
+                const chunkIndex = nextPackingChunk++;
+                if (chunkIndex >= totalChunks) break;
+                const start = chunkIndex * chunkSize;
+                const end = Math.min(blob.size, start + chunkSize);
+                const slice = blob.slice(start, end);
+                const chunkBase64 = await blobSliceToBase64(slice);
 
-            const chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                uploadId,
-                chunkIndex,
-                totalChunks,
-                chunkBase64,
-                fileName: latestBeforeFetch.fileName,
-                mimeType,
-              }),
-            });
+                const chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    uploadId,
+                    chunkIndex,
+                    totalChunks,
+                    chunkBase64,
+                    fileName: latestBeforeFetch.fileName,
+                    mimeType,
+                  }),
+                });
 
-            if (!chunkResp.ok) {
-              const rawChunkErr = await chunkResp.text().catch(() => '');
-              const parsedChunkErr = parseUploadHttpResponse(
-                rawChunkErr,
-                false,
-                chunkResp.status
-              );
-              throw new Error(
-                parsedChunkErr.errorMessage ||
-                  `Gagal mengirim bagian video ke-${chunkIndex + 1} dari ${totalChunks}`
-              );
-            }
-          }
+                if (!chunkResp.ok) {
+                  const rawChunkErr = await chunkResp.text().catch(() => '');
+                  const parsedChunkErr = parseUploadHttpResponse(
+                    rawChunkErr,
+                    false,
+                    chunkResp.status
+                  );
+                  throw new Error(
+                    parsedChunkErr.errorMessage ||
+                      `Gagal mengirim bagian video ke-${chunkIndex + 1} dari ${totalChunks}`
+                  );
+                }
+              }
+            })
+          );
 
           response = await fetch('/api/gas-proxy/upload', {
             method: 'POST',
@@ -2460,42 +2483,54 @@ export function App() {
               .replace(/[^a-zA-Z0-9_-]/g, '')
               .slice(0, 24)}_${Date.now()}`;
 
-            for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-              const start = chunkIndex * chunkSize;
-              const end = Math.min(blob.size, start + chunkSize);
-              const chunkBase64 = await blobSliceToBase64(
-                blob.slice(start, end)
-              );
+            let nextPickupChunk = 0;
+            let uploadedPickupChunks = 0;
+            const pickupWorkers = Math.min(3, totalChunks);
+            await Promise.all(
+              Array.from({ length: pickupWorkers }, async () => {
+                while (true) {
+                  const chunkIndex = nextPickupChunk++;
+                  if (chunkIndex >= totalChunks) break;
+                  const start = chunkIndex * chunkSize;
+                  const end = Math.min(blob.size, start + chunkSize);
+                  const chunkBase64 = await blobSliceToBase64(
+                    blob.slice(start, end)
+                  );
 
-              const chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  uploadId,
-                  chunkIndex,
-                  totalChunks,
-                  chunkBase64,
-                  fileName,
-                  mimeType,
-                }),
-              });
+                  const chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      uploadId,
+                      chunkIndex,
+                      totalChunks,
+                      chunkBase64,
+                      fileName,
+                      mimeType,
+                    }),
+                  });
 
-              if (!chunkResp.ok) {
-                throw new Error('Gagal mengirim bagian video pickup.');
-              }
+                  if (!chunkResp.ok) {
+                    throw new Error('Gagal mengirim bagian video pickup.');
+                  }
 
-              const pct = Math.min(
-                88,
-                Math.max(
-                  10,
-                  Math.round(((chunkIndex + 1) / Math.max(1, totalChunks)) * 85)
-                )
-              );
-              updateInstantUploadState({
-                uploadStatus: 'uploading',
-                uploadProgressPct: pct,
-              });
-            }
+                  uploadedPickupChunks += 1;
+                  const pct = Math.min(
+                    88,
+                    Math.max(
+                      10,
+                      Math.round(
+                        (uploadedPickupChunks / Math.max(1, totalChunks)) * 85
+                      )
+                    )
+                  );
+                  updateInstantUploadState({
+                    uploadStatus: 'uploading',
+                    uploadProgressPct: pct,
+                  });
+                }
+              })
+            );
 
             updateInstantUploadState({
               uploadStatus: 'uploading',
@@ -2628,151 +2663,246 @@ export function App() {
 
       let localVideoUrl = '';
       if (payload.videoBlob) {
-        await saveVideoBlobToIdb(recordId, payload.videoBlob);
         localVideoUrl = URL.createObjectURL(payload.videoBlob);
+        // Simpan video ke IndexedDB secara paralel tanpa menahan tombol Simpan di UI
+        void saveVideoBlobToIdb(recordId, payload.videoBlob).catch(() => {});
       }
+
+      const wibNow = getWibDateTimeParts(new Date());
+      const optimisticPhotos = [
+        ...payload.retainedPhotos,
+        ...payload.newPhotos.map((p) => ({
+          id: p.id,
+          fileName: p.fileName,
+          url: '',
+          localDataUrl: p.dataUrl,
+          capturedAt: `${wibNow.tanggalDDMMYYYY} ${wibNow.jamMenit}`,
+          stage: p.stage,
+        })),
+      ];
 
       if (
         sessionToken &&
         (typeof navigator === 'undefined' || navigator.onLine)
       ) {
-        try {
-          const blob = payload.videoBlob;
-          let uploadId = '';
-          let totalChunks = 0;
-          let videoBase64 = '';
+        const optimisticRec: ReturRecord = {
+          id: recordId,
+          nomorOrder: payload.nomorOrder,
+          nomorResi: payload.nomorResi,
+          scannedCode: payload.scannedCode,
+          sumber: detectOrderSource(payload.nomorOrder, payload.nomorResi),
+          kondisi: payload.kondisi,
+          catatan: payload.catatan,
+          photos: optimisticPhotos,
+          videoUrl: '',
+          videoFileName: payload.videoFileName,
+          videoDurationSeconds: payload.videoDurationSeconds,
+          localVideoUrl,
+          namaPetugas: currentPetugas,
+          perangkat: currentPerangkat,
+          tanggalRetur: wibNow.tanggalDDMMYYYY,
+          jamRetur: wibNow.jamMenit,
+          timestampMs: Date.now(),
+          uploadStatus: 'uploading',
+          uploadProgressPct: 12,
+        };
 
-          if (blob && blob.size > 3 * 1024 * 1024) {
-            const chunkSize = DEFAULT_UPLOAD_CHUNK_BYTES;
-            totalChunks = computeUploadChunksCount(blob.size, chunkSize);
-            uploadId = `retup_${recordId
-              .replace(/[^a-zA-Z0-9_-]/g, '')
-              .slice(0, 24)}_${Date.now()}`;
+        // Langsung tampilkan kartu retur di daftar hari ini agar UI langsung selesai (<300ms)
+        setReturRecords((prev) => {
+          const next = upsertReturRecord(prev, optimisticRec);
+          saveReturRecords(next);
+          return next;
+        });
 
-            for (let idx = 0; idx < totalChunks; idx++) {
-              const start = idx * chunkSize;
-              const end = Math.min(blob.size, start + chunkSize);
-              const chunkBase64 = await blobSliceToBase64(
-                blob.slice(start, end)
-              );
-              const chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  uploadId,
-                  chunkIndex: idx,
-                  totalChunks,
-                  chunkBase64,
-                  fileName: payload.videoFileName || 'retur.mp4',
-                  mimeType: sanitizeVideoMimeType(
-                    payload.videoMimeType || 'video/webm',
-                    payload.videoFileName || 'retur.mp4'
-                  ),
-                }),
-              });
-              if (!chunkResp.ok) {
-                throw new Error('Gagal mengirim bagian video retur.');
-              }
-            }
-          } else if (blob && blob.size > 0) {
-            videoBase64 = await blobToBase64(blob);
-          }
+        const updateOptimisticProgress = (
+          patch: Partial<Pick<ReturRecord, 'uploadStatus' | 'uploadProgressPct'>>
+        ) => {
+          setReturRecords((prev) => {
+            const next = prev.map((item) =>
+              item.id === recordId ? { ...item, ...patch } : item
+            );
+            saveReturRecords(next);
+            return next;
+          });
+        };
 
-          const allPhotosPayload = [
-            ...payload.retainedPhotos.map((p) => ({
-              id: p.id,
-              fileName: p.fileName,
-              url: p.url,
-              capturedAt: p.capturedAt,
-              stage: p.stage,
-            })),
-            ...payload.newPhotos.map((p) => ({
-              id: p.id,
-              fileName: p.fileName,
-              dataUrl: p.dataUrl,
-              stage: p.stage,
-            })),
-          ];
+        // Jalankan unggah chunk video (3 paralel) + simpan server di latar belakang
+        const activeToken = sessionToken;
+        const rootFolderName = settings.driveRootFolderName;
+        const rootFolderId = settings.driveRootFolderId || '';
 
-          const returRequestBody = JSON.stringify({
-            id: recordId,
-            scriptUrl: getConfiguredScriptUrl(),
-            nomorOrder: payload.nomorOrder,
-            nomorResi: payload.nomorResi,
-            scannedCode: payload.scannedCode,
-            kondisi: payload.kondisi,
-            catatan: payload.catatan,
-            perangkat: currentPerangkat,
-            driveRootFolderName: settings.driveRootFolderName,
-            driveRootFolderId: settings.driveRootFolderId || '',
-            photos: allPhotosPayload,
-            videoBase64: uploadId ? '' : videoBase64,
-            uploadId: uploadId || undefined,
-            totalChunks: uploadId ? totalChunks : undefined,
-            videoFileName: payload.videoFileName,
-            videoDurationSeconds: payload.videoDurationSeconds,
-            mimeType: sanitizeVideoMimeType(
+        void (async () => {
+          try {
+            const blob = payload.videoBlob;
+            let uploadId = '';
+            let totalChunks = 0;
+            let videoBase64 = '';
+            const safeVideoMime = sanitizeVideoMimeType(
               payload.videoMimeType || 'video/webm',
               payload.videoFileName || 'retur.mp4'
-            ),
-          });
-
-          const sendReturPost = async (authToken: string) => {
-            const res = await fetch('/api/returs', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${authToken}`,
-                'x-packbukti-token': authToken,
-              },
-              body: returRequestBody,
-            });
-            const data = await res.json().catch(() => null);
-            return { res, data };
-          };
-
-          let { res, data } = await sendReturPost(sessionToken);
-          if (!res.ok && isSessionExpiredHttpError(res.status, data?.message)) {
-            const refreshedToken = await requestInlineReauth(
-              'Sesi login Anda berakhir sebelum menyimpan. Masukkan PIN 6 digit untuk langsung menyimpan bukti retur ini (foto & video tetap aman).'
             );
-            if (!refreshedToken) {
-              return {
-                ok: false,
-                error:
-                  'Konfirmasi PIN dibatalkan. Foto dan video retur Anda masih tersimpan di layar ini.',
-              };
+
+            if (blob && blob.size > 3 * 1024 * 1024) {
+              const chunkSize = DEFAULT_UPLOAD_CHUNK_BYTES;
+              totalChunks = computeUploadChunksCount(blob.size, chunkSize);
+              uploadId = `retup_${recordId
+                .replace(/[^a-zA-Z0-9_-]/g, '')
+                .slice(0, 24)}_${Date.now()}`;
+
+              let nextIdx = 0;
+              let doneChunks = 0;
+              const concurrency = Math.min(3, totalChunks);
+              await Promise.all(
+                Array.from({ length: concurrency }, async () => {
+                  while (true) {
+                    const idx = nextIdx++;
+                    if (idx >= totalChunks) break;
+                    const start = idx * chunkSize;
+                    const end = Math.min(blob.size, start + chunkSize);
+                    const chunkBase64 = await blobSliceToBase64(
+                      blob.slice(start, end)
+                    );
+                    const chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        uploadId,
+                        chunkIndex: idx,
+                        totalChunks,
+                        chunkBase64,
+                        fileName: payload.videoFileName || 'retur.mp4',
+                        mimeType: safeVideoMime,
+                      }),
+                    });
+                    if (!chunkResp.ok) {
+                      throw new Error('Gagal mengirim bagian video retur.');
+                    }
+                    doneChunks += 1;
+                    const pct = Math.min(
+                      85,
+                      15 + Math.round((doneChunks / Math.max(1, totalChunks)) * 70)
+                    );
+                    updateOptimisticProgress({
+                      uploadStatus: 'uploading',
+                      uploadProgressPct: pct,
+                    });
+                  }
+                })
+              );
+            } else if (blob && blob.size > 0) {
+              videoBase64 = await blobToBase64(blob);
+              updateOptimisticProgress({
+                uploadStatus: 'uploading',
+                uploadProgressPct: 55,
+              });
             }
-            ({ res, data } = await sendReturPost(refreshedToken));
-          }
 
-          if (res.ok && data?.status === 'ok' && data.returRecord) {
-            const savedList = Array.isArray(data.returs)
-              ? (data.returs as ReturRecord[])
-              : upsertReturRecord(returRecords, data.returRecord as ReturRecord);
-            const enrichedList = savedList.map((item) =>
-              item.id === (data.returRecord as ReturRecord).id && localVideoUrl
-                ? { ...item, localVideoUrl }
-                : item
-            );
-            setReturRecords(enrichedList);
-            saveReturRecords(enrichedList);
-            return { ok: true, record: data.returRecord as ReturRecord };
+            updateOptimisticProgress({
+              uploadStatus: 'uploading',
+              uploadProgressPct: 90,
+            });
+
+            const allPhotosPayload = [
+              ...payload.retainedPhotos.map((p) => ({
+                id: p.id,
+                fileName: p.fileName,
+                url: p.url,
+                capturedAt: p.capturedAt,
+                stage: p.stage,
+              })),
+              ...payload.newPhotos.map((p) => ({
+                id: p.id,
+                fileName: p.fileName,
+                dataUrl: p.dataUrl,
+                stage: p.stage,
+              })),
+            ];
+
+            const returRequestBody = JSON.stringify({
+              id: recordId,
+              scriptUrl: getConfiguredScriptUrl(),
+              nomorOrder: payload.nomorOrder,
+              nomorResi: payload.nomorResi,
+              scannedCode: payload.scannedCode,
+              kondisi: payload.kondisi,
+              catatan: payload.catatan,
+              perangkat: currentPerangkat,
+              driveRootFolderName: rootFolderName,
+              driveRootFolderId: rootFolderId,
+              photos: allPhotosPayload,
+              videoBase64: uploadId ? '' : videoBase64,
+              uploadId: uploadId || undefined,
+              totalChunks: uploadId ? totalChunks : undefined,
+              videoFileName: payload.videoFileName,
+              videoDurationSeconds: payload.videoDurationSeconds,
+              mimeType: safeVideoMime,
+            });
+
+            const sendReturPost = async (authToken: string) => {
+              const res = await fetch('/api/returs', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${authToken}`,
+                  'x-packbukti-token': authToken,
+                },
+                body: returRequestBody,
+              });
+              const data = await res.json().catch(() => null);
+              return { res, data };
+            };
+
+            let { res, data } = await sendReturPost(activeToken);
+            if (!res.ok && isSessionExpiredHttpError(res.status, data?.message)) {
+              const refreshedToken = await requestInlineReauth(
+                'Sesi login Anda berakhir sebelum unggahan retur selesai. Masukkan PIN 6 digit untuk menyelesaikan sinkronisasi.'
+              );
+              if (refreshedToken) {
+                ({ res, data } = await sendReturPost(refreshedToken));
+              }
+            }
+
+            if (res.ok && data?.status === 'ok' && data.returRecord) {
+              const serverSaved = data.returRecord as ReturRecord;
+              const serverList = Array.isArray(data.returs)
+                ? (data.returs as ReturRecord[])
+                : null;
+              setReturRecords((prev) => {
+                const base = serverList
+                  ? serverList
+                  : upsertReturRecord(prev, serverSaved);
+                // Pertahankan retur lain yang masih uploading & sisipkan preview lokal video
+                const otherUploading = prev.filter(
+                  (it) => it.uploadStatus === 'uploading' && it.id !== recordId && it.id !== serverSaved.id
+                );
+                let combined = base.map((item) =>
+                  (item.id === serverSaved.id || item.id === recordId) && localVideoUrl
+                    ? { ...item, localVideoUrl, uploadStatus: 'synced' as const }
+                    : item
+                );
+                for (const up of otherUploading) {
+                  if (!combined.some((c) => c.id === up.id)) {
+                    combined = [up, ...combined];
+                  }
+                }
+                saveReturRecords(combined);
+                return combined;
+              });
+            } else {
+              updateOptimisticProgress({
+                uploadStatus: 'failed',
+                uploadProgressPct: undefined,
+              });
+            }
+          } catch {
+            updateOptimisticProgress({
+              uploadStatus: 'failed',
+              uploadProgressPct: undefined,
+            });
           }
-          return {
-            ok: false,
-            error:
-              data?.message || 'Gagal menyimpan bukti retur ke server.',
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            error:
-              err instanceof Error
-                ? err.message
-                : 'Gagal menghubungi server saat menyimpan retur.',
-          };
-        }
+        })();
+
+        return { ok: true, record: optimisticRec };
       }
 
       // Fallback penyimpanan lokal jika sedang offline

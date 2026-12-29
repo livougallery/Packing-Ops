@@ -64,7 +64,8 @@ export interface ReturRecord {
   tanggalRetur: string; // DD/MM/YYYY
   jamRetur: string; // HH:mm
   timestampMs: number;
-  uploadStatus: 'synced' | 'pending' | 'failed';
+  uploadStatus: 'synced' | 'uploading' | 'pending' | 'failed';
+  uploadProgressPct?: number;
 }
 
 export interface ResolvedReturIdentity {

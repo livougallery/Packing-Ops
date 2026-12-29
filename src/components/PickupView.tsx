@@ -118,13 +118,6 @@ export const PickupView: React.FC<PickupViewProps> = ({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraErrorGuidance, setCameraErrorGuidance] =
     useState<CameraErrorGuidance | null>(null);
-  const [courierHandoffDetectedBanner, setCourierHandoffDetectedBanner] =
-    useState<string | null>(null);
-  const handoffCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const isCheckingHandoffRef = useRef(false);
-  const handoffStopTriggeredRef = useRef(false);
-  const handoffAiUnavailableRef = useRef(false);
-  const handoffRateLimitUntilMsRef = useRef(0);
   const [cameraRetryCounter, setCameraRetryCounter] = useState(0);
   const [scannerEngine, setScannerEngine] = useState<
     'init' | 'native' | 'worker-wasm' | 'worker-js'
@@ -388,11 +381,10 @@ export const PickupView: React.FC<PickupViewProps> = ({
    * simpan video & data pickup ke daftar pickup berhasil, dan kembalikan scanner ke kondisi siap scan.
    */
   const finishInstantRecordingAndSave = useCallback(
-    async (reason: 'manual_stop' | 'timeout' | 'courier_handoff') => {
+    async (reason: 'manual_stop' | 'timeout') => {
       if (!isRecordingRef.current || isFinishingRecordingRef.current) return;
       isFinishingRecordingRef.current = true;
       setIsSavingInstant(true);
-      setCourierHandoffDetectedBanner(null);
 
       const currentPkg = activeInstantPackageRef.current;
       const finalDuration = Math.max(1, elapsedSecondsRef.current);
@@ -474,9 +466,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
             key: Date.now(),
             outcome: 'success',
             message:
-              reason === 'courier_handoff'
-                ? 'Paket diterima kurir · Video tersimpan'
-                : reason === 'timeout'
+              reason === 'timeout'
                 ? 'Batas 10 menit tercapai · Berhasil'
                 : 'Berhasil',
             scannedCode:
@@ -508,119 +498,6 @@ export const PickupView: React.FC<PickupViewProps> = ({
       triggerFlash,
     ]
   );
-
-  // Deteksi otomatis serah terima paket Instant ke kurir agar video berhenti & tersimpan otomatis
-  useEffect(() => {
-    if (!isRecording || !sessionToken) return;
-    handoffStopTriggeredRef.current = false;
-    handoffAiUnavailableRef.current = false;
-    handoffRateLimitUntilMsRef.current = 0;
-    setCourierHandoffDetectedBanner(null);
-
-    const captureFrameForHandoff = (): string | null => {
-      const video = videoPreviewRef.current;
-      if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
-        return null;
-      }
-      try {
-        const maxDim = 960;
-        let width = video.videoWidth;
-        let height = video.videoHeight;
-        if (width > maxDim || height > maxDim) {
-          const ratio = Math.min(maxDim / width, maxDim / height);
-          width = Math.max(1, Math.round(width * ratio));
-          height = Math.max(1, Math.round(height * ratio));
-        }
-        const canvas = handoffCanvasRef.current || document.createElement('canvas');
-        handoffCanvasRef.current = canvas;
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return null;
-        ctx.drawImage(video, 0, 0, width, height);
-        return canvas.toDataURL('image/jpeg', 0.8);
-      } catch {
-        return null;
-      }
-    };
-
-    let autoStopTimer: number | null = null;
-    const pollCourierHandoff = async () => {
-      if (
-        !isRecordingRef.current ||
-        isFinishingRecordingRef.current ||
-        handoffStopTriggeredRef.current ||
-        handoffAiUnavailableRef.current ||
-        isCheckingHandoffRef.current ||
-        elapsedSecondsRef.current < 4 ||
-        Date.now() < handoffRateLimitUntilMsRef.current
-      ) {
-        return;
-      }
-      const frame = captureFrameForHandoff();
-      if (!frame) return;
-
-      isCheckingHandoffRef.current = true;
-      try {
-        const res = await fetch('/api/pickup-verify/check-handoff', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${sessionToken}`,
-            'x-packbukti-token': sessionToken,
-          },
-          body: JSON.stringify({ imageDataUrl: frame }),
-        });
-        const data = await res.json().catch(() => null);
-        if (!res.ok) {
-          if (res.status === 429) {
-            handoffRateLimitUntilMsRef.current = Date.now() + 10_000;
-          } else if (res.status === 503 || res.status === 403) {
-            handoffAiUnavailableRef.current = true;
-          }
-          return;
-        }
-        if (
-          data?.handoffDetected &&
-          isRecordingRef.current &&
-          !handoffStopTriggeredRef.current
-        ) {
-          handoffStopTriggeredRef.current = true;
-          setCourierHandoffDetectedBanner(
-            'Paket diterima kurir · Menyimpan video otomatis...'
-          );
-          playSoundFeedback('pickup_ok', isSoundActive);
-          triggerFlash('green');
-          autoStopTimer = window.setTimeout(() => {
-            if (isRecordingRef.current) {
-              void finishInstantRecordingAndSave('courier_handoff');
-            }
-          }, 1200);
-        }
-      } catch {
-        // Abaikan error jaringan sesekali, lanjutkan rekam normal
-      } finally {
-        isCheckingHandoffRef.current = false;
-      }
-    };
-
-    const intervalId = window.setInterval(() => {
-      void pollCourierHandoff();
-    }, 2600);
-
-    return () => {
-      window.clearInterval(intervalId);
-      if (autoStopTimer !== null) {
-        window.clearTimeout(autoStopTimer);
-      }
-    };
-  }, [
-    isRecording,
-    sessionToken,
-    isSoundActive,
-    triggerFlash,
-    finishInstantRecordingAndSave,
-  ]);
 
   const startMediaRecorderWithStream = useCallback(
     (stream: MediaStream) => {
@@ -1795,25 +1672,6 @@ export const PickupView: React.FC<PickupViewProps> = ({
                     </span>
                   </div>
                 </div>
-
-                {courierHandoffDetectedBanner ? (
-                  <div
-                    data-testid="pickup-courier-handoff-banner"
-                    role="status"
-                    aria-live="assertive"
-                    className="max-w-md mx-auto w-full rounded-xl bg-emerald-700/95 backdrop-blur-md border border-emerald-300 text-white px-3.5 py-2 shadow-xl flex items-center gap-2 text-xs font-bold"
-                  >
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>{courierHandoffDetectedBanner}</span>
-                  </div>
-                ) : (
-                  <div
-                    data-testid="pickup-instant-autostop-hint"
-                    className="max-w-md mx-auto w-fit rounded-full bg-neutral-950/75 backdrop-blur-md border border-white/15 text-neutral-100 px-3 py-1 text-[11px] font-medium shadow"
-                  >
-                    Rekam sampai kurir · Berhenti otomatis saat diterima kurir
-                  </div>
-                )}
 
                 {reminderBanner && (
                   <div

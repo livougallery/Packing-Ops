@@ -135,7 +135,7 @@ export interface SheetReturRow {
   tanggalRetur: string;
   jamRetur: string;
   timestampMs: number;
-  uploadStatus: 'synced' | 'pending' | 'failed';
+  uploadStatus: 'synced' | 'uploading' | 'pending' | 'failed';
 }
 
 export interface SheetPackerRow {

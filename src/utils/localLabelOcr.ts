@@ -56,7 +56,12 @@ export function normalizeOcrWordTypos(raw: string): string {
     .replace(/\bbl[uv0o]ck\b/gi, 'black')
     .replace(/\bbiack\b/gi, 'black')
     .replace(/\bblcak\b/gi, 'black')
+    .replace(/\bblatk\b/gi, 'black')
     .replace(/\bblak\b/gi, 'black')
+    .replace(/\bm[il1]dn[il1]g?ht\b/gi, 'midnight')
+    .replace(/\bmidniqht\b/gi, 'midnight')
+    .replace(/\becl[il1]pse\b/gi, 'eclipse')
+    .replace(/\bespres[s5]o\b/gi, 'espresso')
     .replace(/\bbeaut[yv]\b/gi, 'beauty')
     .replace(/\bbeuty\b/gi, 'beauty')
     .replace(/\bwh1te\b/gi, 'white')
@@ -78,10 +83,10 @@ export function normalizeOcrWordTypos(raw: string): string {
     .replace(/\bones[il1]ze\b/gi, 'one size')
     .replace(/\ball\s*-?\s*s[il1t5]ze\b/gi, 'all size')
     .replace(/\bfree\s*-?\s*s[il1t5]ze\b/gi, 'free size')
-    .replace(/\bl\s*\/\s*xl\b/gi, 'L/XL')
-    .replace(/\bs\s*\/\s*m\b/gi, 'S/M')
-    .replace(/\bm\s*\/\s*l\b/gi, 'M/L')
-    .replace(/\bxs\s*\/\s*s\b/gi, 'XS/S')
+    .replace(/\b[l1i|]\s*[\\/]\s*x[l1i|]\b/gi, 'L/XL')
+    .replace(/\b[s5]\s*[\\/]\s*(?:m|rn|nn|iv|n|w|h|v|ii|jm|im|al)\b/gi, 'S/M')
+    .replace(/\b(?:m|rn)\s*[\\/]\s*[l1i|]\b/gi, 'M/L')
+    .replace(/\bx[s5]\s*[\\/]\s*[s5]\b/gi, 'XS/S')
     .replace(/\bt[\s-]?sh[il1]rt\b/gi, 'T-Shirt')
     .replace(/\bp[ao]nts\b/gi, 'Pants')
     .replace(/\bdr3ss\b/gi, 'Dress')
@@ -108,24 +113,40 @@ function levenshteinDistance(a: string, b: string): number {
 }
 
 const KNOWN_COLOR_KEYWORDS = [
+  'midnight black',
+  'eclipse black',
   'beauty black',
   'jet black',
   'deep black',
   'linen white',
   'broken white',
+  'dove white',
+  'pearl white',
+  'cream white',
+  'natural white',
   'off white',
   'pure white',
   'warm white',
   'soft white',
+  'warm ivory',
+  'soft cream',
+  'oat milk',
+  'soft beige',
   'cashmere beige',
+  'smoked espresso',
+  'dark chocolate',
   'deep cocoa',
   'dark choco',
   'dark brown',
   'light brown',
   'dark navy',
+  'midnight blue',
   'light blue',
   'powder blue',
   'ice blue',
+  'muted sage',
+  'ash grey',
+  'charcoal grey',
   'soft grey',
   'soft pink',
   'baby pink',
@@ -339,11 +360,41 @@ export function isStickerSkuLine(line: string): boolean {
   return remainder.length <= 5;
 }
 
+const NON_COLOR_OCR_NOISE_WORDS = new Set([
+  'pre',
+  'pro',
+  'pos',
+  'pcs',
+  'qty',
+  'sku',
+  'tag',
+  'top',
+  'set',
+  'new',
+  'the',
+  'and',
+  'for',
+  'for',
+  'with',
+  'item',
+  'size',
+  'code',
+  'made',
+  'pack',
+  'rec',
+  'wib',
+  'cek',
+  'ok',
+]);
+
 /**
  * Cek apakah sebuah baris mengandung info Warna dan/atau Ukuran khas baris ke-2 stiker produk,
- * misalnya: "beauty black . one size", "Pt ip os beauty bluck . one size .", "black / S", "Seaweed, M/L".
+ * misalnya: "beauty black . one size", "midnight black . S/M", "black / S", "Seaweed, M/L".
  */
-export function extractColorAndSizeFromStickerLine(rawLine: string): {
+export function extractColorAndSizeFromStickerLine(
+  rawLine: string,
+  knownLabelItems?: PackingItemSpec[]
+): {
   matched: boolean;
   color: string;
   size: string;
@@ -356,7 +407,7 @@ export function extractColorAndSizeFromStickerLine(rawLine: string): {
   const lower = normalized.toLowerCase();
 
   // 1. Cari ukuran (size) terlebih dahulu
-  // Perhatikan format stiker titik/koma: "beauty black . one size" atau "black . S"
+  // Perhatikan format stiker titik/koma: "beauty black . one size" atau "midnight black . S/M"
   let size = normalizeSizeName(normalized);
   if (!size) {
     // Coba pecah berdasarkan pemisah titik/koma/garis miring untuk ukuran 1 huruf di segmen akhir
@@ -373,9 +424,24 @@ export function extractColorAndSizeFromStickerLine(rawLine: string): {
     }
   }
 
-  // 2. Cari kata kunci warna yang dikenali (utamakan frasa terpanjang seperti "beauty black" / "linen white")
+  // 2. Prioritaskan frasa warna dari pesanan POS (jika tersedia) agar warna 2-kata khusus toko terbaca utuh
   let color = '';
-  for (const kw of KNOWN_COLOR_KEYWORDS) {
+  const posColors: string[] = [];
+  if (Array.isArray(knownLabelItems)) {
+    for (const item of knownLabelItems) {
+      const rawColor = String(item.color || '')
+        .split('/')[0]
+        .trim()
+        .toLowerCase();
+      if (rawColor && rawColor !== '-' && rawColor.length >= 3 && !posColors.includes(rawColor)) {
+        posColors.push(rawColor);
+      }
+    }
+    posColors.sort((a, b) => b.length - a.length);
+  }
+
+  const allColorKeywords = [...posColors, ...KNOWN_COLOR_KEYWORDS];
+  for (const kw of allColorKeywords) {
     const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const rx = new RegExp(`\\b${escaped}\\b`, 'i');
     if (rx.test(lower)) {
@@ -384,38 +450,64 @@ export function extractColorAndSizeFromStickerLine(rawLine: string): {
     }
   }
 
-  // 2b. Toleransi typo OCR pada kata warna (>= 5 huruf; maks 2 typo untuk kata panjang >= 8 huruf seperti "chocolate")
+  // 2b. Toleransi typo OCR pada frasa warna 2-kata (mis. "midnignt black" -> "midnight black") & 1-kata
   if (!color) {
     const lineWords = lower
       .replace(/[^a-z\s]/g, ' ')
       .split(/\s+/)
-      .filter((w) => w.length >= 4);
-    const singleWordColors = KNOWN_COLOR_KEYWORDS.filter(
-      (kw) => !kw.includes(' ') && kw.length >= 5
-    );
-    const matchedColors: string[] = [];
-    for (const w of lineWords) {
-      if (w.length < 5) continue;
-      for (const kw of singleWordColors) {
-        const maxDist = kw.length >= 8 ? 2 : 1;
+      .filter((w) => w.length >= 3);
+
+    // Cek frasa 2-kata dari POS & kamus warna
+    const twoWordColors = allColorKeywords.filter((kw) => kw.split(/\s+/).length === 2);
+    for (let wi = 0; wi < lineWords.length - 1 && !color; wi += 1) {
+      const w1 = lineWords[wi];
+      const w2 = lineWords[wi + 1];
+      for (const phrase of twoWordColors) {
+        const [p1, p2] = phrase.split(/\s+/);
+        const d1 = p1.length >= 7 ? 2 : 1;
+        const d2 = p2.length >= 7 ? 2 : 1;
         if (
-          Math.abs(w.length - kw.length) <= maxDist &&
-          w[0] === kw[0] &&
-          levenshteinDistance(w, kw) <= maxDist
+          Math.abs(w1.length - p1.length) <= d1 &&
+          Math.abs(w2.length - p2.length) <= d2 &&
+          w1[0] === p1[0] &&
+          w2[0] === p2[0] &&
+          levenshteinDistance(w1, p1) <= d1 &&
+          levenshteinDistance(w2, p2) <= d2
         ) {
-          matchedColors.push(kw);
+          color = phrase;
           break;
         }
       }
-      if (matchedColors.length >= 2) break;
     }
-    if (matchedColors.length > 0) {
-      color = matchedColors.join(' ');
+
+    if (!color) {
+      const singleWordColors = KNOWN_COLOR_KEYWORDS.filter(
+        (kw) => !kw.includes(' ') && kw.length >= 5
+      );
+      const matchedColors: string[] = [];
+      for (const w of lineWords) {
+        if (w.length < 5) continue;
+        for (const kw of singleWordColors) {
+          const maxDist = kw.length >= 8 ? 2 : 1;
+          if (
+            Math.abs(w.length - kw.length) <= maxDist &&
+            w[0] === kw[0] &&
+            levenshteinDistance(w, kw) <= maxDist
+          ) {
+            matchedColors.push(kw);
+            break;
+          }
+        }
+        if (matchedColors.length >= 2) break;
+      }
+      if (matchedColors.length > 0) {
+        color = matchedColors.join(' ');
+      }
     }
   }
 
   // Jika belum ketemu keyword warna baku tetapi ada format eksplisit "<warna> . <size>" atau "<warna> / <size>"
-  if (!color && size) {
+  if (!color && size && /[.,/|•·]/.test(normalized)) {
     const sepParts = normalized
       .split(/[.,/|•·]+/)
       .map((s) => s.trim())
@@ -425,9 +517,10 @@ export function extractColorAndSizeFromStickerLine(rawLine: string): {
         .replace(/^[^a-zA-Z]+/, '')
         .replace(/[^a-zA-Z\s-]+$/, '')
         .trim();
-      // Bersihkan token noise 1-2 huruf di depan hasil refleksi plastik (mis. "Pt ip os ")
       const words = candidateColor.split(/\s+/).filter(Boolean);
-      const meaningful = words.filter((w) => w.length >= 3);
+      const meaningful = words.filter(
+        (w) => w.length >= 4 && !NON_COLOR_OCR_NOISE_WORDS.has(w.toLowerCase())
+      );
       if (meaningful.length >= 1 && meaningful.length <= 3) {
         color = meaningful.slice(-2).join(' ').toLowerCase();
       }
@@ -545,11 +638,14 @@ export function cleanStickerProductNameLine(
 
 function isLikelyProductTitleCandidate(line: string): boolean {
   const cleaned = cleanStickerProductNameLine(line);
-  if (!cleaned || cleaned.length < 3 || cleaned.length > 65) return false;
+  if (!cleaned || cleaned.length < 4 || cleaned.length > 65) return false;
   if (isAppHudNoiseLine(line) || isShippingLabelNoiseLine(line)) return false;
   if (isStickerSkuLine(line)) return false;
   const words = cleaned.split(/\s+/).filter((w) => /[a-zA-Z]{2,}/.test(w));
   if (words.length === 0 || words.length > 7) return false;
+  if (words.length === 1 && NON_COLOR_OCR_NOISE_WORDS.has(words[0].toLowerCase())) {
+    return false;
+  }
   // Hindari baris yang penuh huruf acak / rasio simbol terlalu tinggi
   const alphaCount = (line.match(/[a-zA-Z]/g) || []).length;
   const nonSpaceCount = line.replace(/\s+/g, '').length;
@@ -601,7 +697,7 @@ export function parseProductStickerOcrText(
       skuCode = extractStickerSku(line);
     }
 
-    const parsedVar = extractColorAndSizeFromStickerLine(line);
+    const parsedVar = extractColorAndSizeFromStickerLine(line, knownLabelItems);
     if (parsedVar.matched) {
       // Prioritaskan baris yang memiliki warna DAN ukuran sekaligus (paling akurat!)
       const isStronger =
@@ -642,17 +738,36 @@ export function parseProductStickerOcrText(
       : -1;
 
   if (searchAboveIdx > 0) {
+    let bestTitleScore = -1;
     for (let j = searchAboveIdx - 1; j >= Math.max(0, searchAboveIdx - 3); j -= 1) {
       const line = candidateLines[j];
       if (!isLikelyProductTitleCandidate(line)) continue;
-      // Jangan ambil baris warna/ukuran lain sebagai nama produk
-      const varCheck = extractColorAndSizeFromStickerLine(line);
+      const varCheck = extractColorAndSizeFromStickerLine(line, knownLabelItems);
       if (varCheck.matched && varCheck.color && varCheck.size) continue;
       const cleaned = cleanStickerProductNameLine(line, knownLabelItems);
-      if (cleaned) {
+      if (!cleaned) continue;
+      const words = cleaned.split(/\s+/).filter(Boolean);
+      let score = 10;
+      if (words.length >= 2) score += 20;
+      if (
+        /\b(?:t-?shirt|tee|shirt|pants|dress|top|blouse|skirt|jacket|hoodie|cardigan|knit|vest|shorts|outer|sweater|tunic|set|celana|baju|kaos|kemeja|jaket|rok)\b/i.test(
+          cleaned
+        )
+      ) {
+        score += 30;
+      }
+      if (
+        Array.isArray(knownLabelItems) &&
+        knownLabelItems.some((lbl) => productNamesMatch(lbl.productName, cleaned))
+      ) {
+        score += 40;
+      }
+      // Prefer baris lebih dekat bila skor setara
+      score -= (searchAboveIdx - 1 - j) * 2;
+      if (score > bestTitleScore) {
+        bestTitleScore = score;
         productName = cleaned;
         productNameIdx = j;
-        break;
       }
     }
   }
@@ -693,15 +808,16 @@ export function parseProductStickerOcrText(
       ) {
         continue;
       }
-      const nextParsed = extractColorAndSizeFromStickerLine(nextLine);
+      const nextParsed = extractColorAndSizeFromStickerLine(nextLine, knownLabelItems);
       if (nextParsed.color && !variantInfo.color) {
         variantInfo = { ...variantInfo, matched: true, color: nextParsed.color };
       }
       if (nextParsed.size && !variantInfo.size) {
         variantInfo = { ...variantInfo, matched: true, size: nextParsed.size };
       }
-      // Cadangan bila warna adalah nama warna khusus toko yang belum masuk kamus, namun ada pemisah "." / "/" / "•"
-      if (!variantInfo.color) {
+      // Cadangan bila warna adalah nama warna khusus toko yang belum masuk kamus,
+      // namun wajib punya ukuran + pemisah eksplisit dan bukan kata sampah OCR seperti "Pre"
+      if (!variantInfo.color && variantInfo.size && /[.,/|•·]/.test(nextLine)) {
         const cleanedBelow = normalizeOcrWordTypos(nextLine);
         const segs = cleanedBelow
           .split(/[.,/|•·]+/)
@@ -712,13 +828,15 @@ export function parseProductStickerOcrText(
           )
           .filter(Boolean);
         const firstAlphaSeg = segs.find((seg) => {
-          const ws = seg.split(/\s+/).filter((w) => w.length >= 3);
+          const ws = seg
+            .split(/\s+/)
+            .filter((w) => w.length >= 4 && !NON_COLOR_OCR_NOISE_WORDS.has(w.toLowerCase()));
           return ws.length >= 1 && ws.length <= 3 && !normalizeSizeName(seg);
         });
         if (firstAlphaSeg) {
           const words = firstAlphaSeg
             .split(/\s+/)
-            .filter((w) => w.length >= 3)
+            .filter((w) => w.length >= 4 && !NON_COLOR_OCR_NOISE_WORDS.has(w.toLowerCase()))
             .slice(-2);
           if (words.length > 0) {
             variantInfo = {
@@ -934,20 +1052,22 @@ export function evaluateLocalOcrPackingResult(
     autoCheck: Boolean(options?.autoCheck),
   });
 
-  // Cegah false-mismatch: jika NAMA PRODUK sudah COCOK dengan pesanan POS, namun baris ke-2 (warna & ukuran miring)
-  // belum terbaca di frame kamera ini (color='-' & size=''), anggap 'unclear' agar kamera tetap mencoba membaca
-  // baris warna/ukuran tanpa menyalakan alarm merah palsu!
+  // Cegah false-mismatch: jika NAMA PRODUK sudah COCOK dengan pesanan POS dan SEMUA mismatch
+  // hanya disebabkan kolom warna/ukuran yang belum terbaca ('-'), anggap 'unclear' agar kamera
+  // lanjut memfokuskan bacaan tanpa memicu alarm merah palsu!
   // Sebaliknya, jika nama produk BERBEDA ATAU warna/ukuran yang terbaca BERBEDA, tetap langsung nyalakan alarm merah.
   if (comparison.status === 'mismatch' && knownLabelItems.length > 0) {
-    const allMatchNameButMissingVariant = parsed.detectedItems.every((det) => {
-      const missingColor = !det.color || det.color.trim() === '-' || det.color.trim() === '';
-      const missingSize = !det.size || det.size.trim() === '';
-      if (!missingColor || !missingSize) return false;
-      return knownLabelItems.some((lbl) =>
-        productNamesMatch(lbl.productName, det.productName)
+    const allNamesMatchPos = parsed.detectedItems.every((det) =>
+      knownLabelItems.some((lbl) => productNamesMatch(lbl.productName, det.productName))
+    );
+    const allMismatchesAreUnread =
+      comparison.mismatches.length > 0 &&
+      comparison.mismatches.every(
+        (m) =>
+          (m.field === 'color' || m.field === 'size') &&
+          (!m.detectedValue || m.detectedValue.trim() === '-' || m.detectedValue.trim() === '')
       );
-    });
-    if (allMatchNameButMissingVariant) {
+    if (allNamesMatchPos && allMismatchesAreUnread) {
       return evaluatePackingComparison(knownLabelItems, [], {
         isUnclear: true,
         autoCheck: Boolean(options?.autoCheck),

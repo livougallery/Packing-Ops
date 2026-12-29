@@ -447,7 +447,9 @@ export async function verifyPackedItemsWithLocalOcr(
   itemsImageDataUrl: string,
   knownLabelItems: PackingItemSpec[],
   options?: { autoCheck?: boolean }
-): Promise<PackingVerificationResult & { ocrEngine: 'local-ocr'; elapsedMs: number }> {
+): Promise<
+  PackingVerificationResult & { ocrEngine: 'local-ocr'; elapsedMs: number; rawOcrText?: string }
+> {
   return enqueueOcrTask(async () => {
     const t0 = Date.now();
     const candidates = await buildStickerPreprocessedCanvases(
@@ -470,6 +472,20 @@ export async function verifyPackedItemsWithLocalOcr(
     await ensureWorkerPsm(worker, '6');
 
     let bestResult: PackingVerificationResult | null = null;
+    let bestRawText = '';
+    let bestCompleteness = -1;
+
+    const scoreCompleteness = (res: PackingVerificationResult): number => {
+      let score = 0;
+      if (res.status === 'match') score += 100;
+      else if (res.status === 'mismatch') score += 50;
+      for (const it of res.detectedItems) {
+        if (it.productName) score += 10;
+        if (it.color && it.color !== '-') score += 15;
+        if (it.size && it.size.trim()) score += 20;
+      }
+      return score;
+    };
 
     for (let i = 0; i < candidates.length; i += 1) {
       const canvas = candidates[i];
@@ -479,33 +495,25 @@ export async function verifyPackedItemsWithLocalOcr(
         autoCheck: options?.autoCheck,
       });
 
-      const hasBetterColor =
-        evalResult.detectedItems.some((it) => it.color && it.color !== '-') &&
-        !(bestResult?.detectedItems.some((it) => it.color && it.color !== '-'));
-
-      const isStrongerStatus =
-        (evalResult.status === 'match' && bestResult?.status !== 'match') ||
-        (evalResult.status === 'mismatch' &&
-          bestResult?.status === 'unclear');
-
-      if (
-        !bestResult ||
-        isStrongerStatus ||
-        evalResult.detectedItems.length > bestResult.detectedItems.length ||
-        hasBetterColor
-      ) {
+      const completeness = scoreCompleteness(evalResult);
+      if (!bestResult || completeness > bestCompleteness) {
         bestResult = evalResult;
+        bestRawText = rawText;
+        bestCompleteness = completeness;
       }
 
-      // Langsung selesai begitu match atau produk+warna terbaca jelas (atau produk salah langsung ketahuan)
-      const gotColor = evalResult.detectedItems.some((it) => it.color && it.color !== '-');
+      const hasFullVariantRead = evalResult.detectedItems.some(
+        (it) => Boolean(it.color && it.color !== '-') && Boolean(it.size && it.size.trim())
+      );
+      const hasWrongProductMismatch =
+        evalResult.status === 'mismatch' &&
+        evalResult.mismatches.some((m) => m.field === 'product');
       if (
         evalResult.status === 'match' ||
-        (evalResult.status === 'mismatch' && (gotColor || evalResult.detectedItems.length > 0))
+        (evalResult.status === 'mismatch' && (hasFullVariantRead || hasWrongProductMismatch))
       ) {
         break;
       }
-      // Pada autoCheck, batasi maksimal 2 pass agar tetap responsif & cepat
       if (options?.autoCheck && i >= 1) {
         break;
       }
@@ -521,6 +529,7 @@ export async function verifyPackedItemsWithLocalOcr(
       ...finalResult,
       ocrEngine: 'local-ocr' as const,
       elapsedMs: Date.now() - t0,
+      rawOcrText: bestRawText,
     };
   });
 }

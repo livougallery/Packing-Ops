@@ -5459,58 +5459,73 @@ async function startServer() {
         };
 
         const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
-        if (effectiveScriptUrl) {
-          try {
-            let pickupVideoBase64 = '';
-            if (savedVideoPath && fs.existsSync(savedVideoPath)) {
-              const stat = fs.statSync(savedVideoPath);
-              if (stat.size <= 30 * 1024 * 1024) {
-                pickupVideoBase64 = (await fs.promises.readFile(savedVideoPath)).toString('base64');
-              }
-            }
-            const gasResp = await fetch(effectiveScriptUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-              body: JSON.stringify({
-                action: 'recordPickup',
-                token: auth.session.token,
-                pickupData: {
-                  id: pickupRecord.id,
-                  nomorOrder: pickupRecord.nomorOrder,
-                  nomorResi: pickupRecord.nomorResi,
-                  jenisPickup: 'Instant',
-                  namaPetugas: pickupRecord.namaPetugas,
-                  waktuPickup: pickupRecord.waktuPickup,
-                  tanggalPickup: pickupRecord.tanggalPickup,
-                  jamPickup: pickupRecord.jamPickup,
-                  perangkat: pickupRecord.perangkat,
-                  fileName: resolvedFileName,
-                  dateFolder: resolvedDateFolder,
-                  orderFolderName: resolvedOrderFolderName,
-                  ...resolveEffectiveDriveFolder(
-                    req.body?.driveRootFolderName,
-                    req.body?.driveRootFolderId
-                  ),
-                  mimeType: mimeType || 'video/webm',
-                  videoBase64: pickupVideoBase64,
-                },
-              }),
-            });
-            const gasText = await gasResp.text();
-            const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
-            if (parsed.ok && parsed.data) {
-              recordGasSchemaFromResponse(parsed.data);
-            }
-            if (parsed.ok && parsed.data && typeof parsed.data.fileUrl === 'string' && parsed.data.fileUrl.trim()) {
-              pickupRecord.videoUrl = parsed.data.fileUrl.trim();
-            }
-          } catch {
-            // Tetap simpan lokal bila Drive sedang sibuk
-          }
-        }
+        const driveFolderPayload = resolveEffectiveDriveFolder(
+          req.body?.driveRootFolderName,
+          req.body?.driveRootFolderId
+        );
 
         serverPickupRecords.unshift(pickupRecord);
         broadcastRealtimeSync('pickup_instant_added');
+
+        // Sinkronkan video pickup Instant ke Google Drive + Sheet di latar belakang
+        // agar endpoint langsung membalas (<100ms) dan tidak memblokir server lock.
+        if (effectiveScriptUrl) {
+          void (async () => {
+            try {
+              let pickupVideoBase64 = '';
+              if (savedVideoPath && fs.existsSync(savedVideoPath)) {
+                const stat = await fs.promises.stat(savedVideoPath);
+                if (stat.size <= 30 * 1024 * 1024) {
+                  pickupVideoBase64 = (await fs.promises.readFile(savedVideoPath)).toString('base64');
+                }
+              }
+              const gasResp = await fetch(effectiveScriptUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify({
+                  action: 'recordPickup',
+                  token: auth.session.token,
+                  pickupData: {
+                    id: pickupRecord.id,
+                    nomorOrder: pickupRecord.nomorOrder,
+                    nomorResi: pickupRecord.nomorResi,
+                    jenisPickup: 'Instant',
+                    namaPetugas: pickupRecord.namaPetugas,
+                    waktuPickup: pickupRecord.waktuPickup,
+                    tanggalPickup: pickupRecord.tanggalPickup,
+                    jamPickup: pickupRecord.jamPickup,
+                    perangkat: pickupRecord.perangkat,
+                    fileName: resolvedFileName,
+                    dateFolder: resolvedDateFolder,
+                    orderFolderName: resolvedOrderFolderName,
+                    ...driveFolderPayload,
+                    mimeType: mimeType || 'video/webm',
+                    videoBase64: pickupVideoBase64,
+                  },
+                }),
+              });
+              const gasText = await gasResp.text();
+              const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+              if (parsed.ok && parsed.data) {
+                recordGasSchemaFromResponse(parsed.data);
+              }
+              if (
+                parsed.ok &&
+                parsed.data &&
+                typeof parsed.data.fileUrl === 'string' &&
+                parsed.data.fileUrl.trim()
+              ) {
+                const target = serverPickupRecords.find((p) => p.id === pickupRecord.id);
+                if (target) {
+                  target.videoUrl = parsed.data.fileUrl.trim();
+                  broadcastRealtimeSync('pickup_instant_added');
+                }
+              }
+            } catch {
+              // Tetap tersimpan lokal bila Drive sedang sibuk
+            }
+          })();
+        }
 
         return res.json({
           status: 'ok',
@@ -5700,7 +5715,78 @@ async function startServer() {
     try {
       fs.mkdirSync(RETUR_MEDIA_TMP_ROOT, { recursive: true });
 
-      // 1. Simpan semua foto retur ke disk sementara & siapkan payload untuk Drive
+      // 1. Simpan semua foto retur ke disk sementara secara PARALEL & siapkan payload untuk Drive
+      const photoResults = await Promise.all(
+        incomingPhotos.map(async (rawPhotoObj, i) => {
+          const rawPhoto = rawPhotoObj || {};
+          const photoId =
+            typeof rawPhoto.id === 'string' &&
+            /^[a-zA-Z0-9_-]{4,64}$/.test(rawPhoto.id)
+              ? rawPhoto.id
+              : `rph_${Date.now()}_${i + 1}_${Math.random().toString(36).slice(2, 5)}`;
+
+          const parsedImg = parseAndValidateImageDataUrl(rawPhoto.dataUrl);
+          if (parsedImg.valid && parsedImg.base64Data) {
+            const imgExt =
+              parsedImg.mimeType === 'image/png'
+                ? 'png'
+                : parsedImg.mimeType === 'image/webp'
+                ? 'webp'
+                : 'jpg';
+            const safeDiskFile = `${photoId}.${imgExt}`;
+            const imgBuf = Buffer.from(parsedImg.base64Data, 'base64');
+            await fs.promises.writeFile(
+              path.join(RETUR_MEDIA_TMP_ROOT, safeDiskFile),
+              imgBuf
+            );
+            const displayFileName =
+              typeof rawPhoto.fileName === 'string' && rawPhoto.fileName.trim()
+                ? rawPhoto.fileName.trim()
+                : buildReturPhotoFileName(now, cleanOrder || cleanResi || cleanScan, i + 1);
+            const photoStage =
+              rawPhoto.stage === 'before' || rawPhoto.stage === 'after'
+                ? rawPhoto.stage
+                : undefined;
+            return {
+              saved: {
+                id: photoId,
+                fileName: displayFileName,
+                url: `/api/returs/media/${safeDiskFile}`,
+                capturedAt: `${tanggalRetur} ${jamRetur}`,
+                ...(photoStage ? { stage: photoStage } : {}),
+              } as ReturPhotoItem,
+              gasPayload: {
+                fileName: displayFileName,
+                mimeType: parsedImg.mimeType || 'image/jpeg',
+                base64: parsedImg.base64Data,
+              },
+            };
+          } else if (typeof rawPhoto.url === 'string' && rawPhoto.url.trim()) {
+            const photoStage =
+              rawPhoto.stage === 'before' || rawPhoto.stage === 'after'
+                ? rawPhoto.stage
+                : undefined;
+            return {
+              saved: {
+                id: photoId,
+                fileName:
+                  typeof rawPhoto.fileName === 'string' && rawPhoto.fileName.trim()
+                    ? rawPhoto.fileName.trim()
+                    : `Retur_Foto_${i + 1}.jpg`,
+                url: rawPhoto.url.trim(),
+                capturedAt:
+                  typeof rawPhoto.capturedAt === 'string' && rawPhoto.capturedAt.trim()
+                    ? rawPhoto.capturedAt.trim()
+                    : `${tanggalRetur} ${jamRetur}`,
+                ...(photoStage ? { stage: photoStage } : {}),
+              } as ReturPhotoItem,
+              gasPayload: null,
+            };
+          }
+          return null;
+        })
+      );
+
       const savedPhotos: ReturPhotoItem[] = [];
       const gasPhotosPayload: Array<{
         fileName: string;
@@ -5708,68 +5794,10 @@ async function startServer() {
         base64: string;
         url?: string;
       }> = [];
-
-      for (let i = 0; i < incomingPhotos.length; i++) {
-        const rawPhoto = incomingPhotos[i] || {};
-        const photoId =
-          typeof rawPhoto.id === 'string' &&
-          /^[a-zA-Z0-9_-]{4,64}$/.test(rawPhoto.id)
-            ? rawPhoto.id
-            : `rph_${Date.now()}_${i + 1}_${Math.random().toString(36).slice(2, 5)}`;
-
-        const parsedImg = parseAndValidateImageDataUrl(rawPhoto.dataUrl);
-        if (parsedImg.valid && parsedImg.base64Data) {
-          const imgExt =
-            parsedImg.mimeType === 'image/png'
-              ? 'png'
-              : parsedImg.mimeType === 'image/webp'
-              ? 'webp'
-              : 'jpg';
-          const safeDiskFile = `${photoId}.${imgExt}`;
-          const imgBuf = Buffer.from(parsedImg.base64Data, 'base64');
-          await fs.promises.writeFile(
-            path.join(RETUR_MEDIA_TMP_ROOT, safeDiskFile),
-            imgBuf
-          );
-          const displayFileName =
-            typeof rawPhoto.fileName === 'string' && rawPhoto.fileName.trim()
-              ? rawPhoto.fileName.trim()
-              : buildReturPhotoFileName(now, cleanOrder || cleanResi || cleanScan, i + 1);
-          const photoStage =
-            rawPhoto.stage === 'before' || rawPhoto.stage === 'after'
-              ? rawPhoto.stage
-              : undefined;
-          savedPhotos.push({
-            id: photoId,
-            fileName: displayFileName,
-            url: `/api/returs/media/${safeDiskFile}`,
-            capturedAt: `${tanggalRetur} ${jamRetur}`,
-            ...(photoStage ? { stage: photoStage } : {}),
-          });
-          gasPhotosPayload.push({
-            fileName: displayFileName,
-            mimeType: parsedImg.mimeType || 'image/jpeg',
-            base64: parsedImg.base64Data,
-          });
-        } else if (typeof rawPhoto.url === 'string' && rawPhoto.url.trim()) {
-          const photoStage =
-            rawPhoto.stage === 'before' || rawPhoto.stage === 'after'
-              ? rawPhoto.stage
-              : undefined;
-          savedPhotos.push({
-            id: photoId,
-            fileName:
-              typeof rawPhoto.fileName === 'string' && rawPhoto.fileName.trim()
-                ? rawPhoto.fileName.trim()
-                : `Retur_Foto_${i + 1}.jpg`,
-            url: rawPhoto.url.trim(),
-            capturedAt:
-              typeof rawPhoto.capturedAt === 'string' && rawPhoto.capturedAt.trim()
-                ? rawPhoto.capturedAt.trim()
-                : `${tanggalRetur} ${jamRetur}`,
-            ...(photoStage ? { stage: photoStage } : {}),
-          });
-        }
+      for (const item of photoResults) {
+        if (!item) continue;
+        savedPhotos.push(item.saved);
+        if (item.gasPayload) gasPhotosPayload.push(item.gasPayload);
       }
 
       // 2. Simpan video retur (jika ada)
@@ -5785,17 +5813,20 @@ async function startServer() {
       if (hasChunkedUpload) {
         chunkDir = getSafeChunkDir(uploadId);
         const total = Number(totalChunks);
-        const buffers: Buffer[] = [];
+        const chunkPaths = Array.from({ length: total }, (_, i) =>
+          path.join(chunkDir, `chunk_${i}.bin`)
+        );
         for (let i = 0; i < total; i++) {
-          const p = path.join(chunkDir, `chunk_${i}.bin`);
-          if (!fs.existsSync(p)) {
+          if (!fs.existsSync(chunkPaths[i])) {
             return res.status(400).json({
               status: 'error',
               message: `Bagian video retur ke-${i + 1} dari ${total} belum diterima server.`,
             });
           }
-          buffers.push(await fs.promises.readFile(p));
         }
+        const buffers = await Promise.all(
+          chunkPaths.map((p) => fs.promises.readFile(p))
+        );
         const merged = Buffer.concat(buffers);
         if (merged.length > 0) {
           const diskVideoName = `${recordId}_vid.${videoExt}`;
@@ -5814,80 +5845,14 @@ async function startServer() {
         }
       }
 
-      // 3. Sinkronkan ke Google Drive + Sheet via GAS jika URL GAS dikonfigurasi
+      // 3. Simpan langsung ke state server & balas cepat ke UI (<100ms), lalu sinkronkan Drive + Sheet di latar belakang!
       const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
-      if (effectiveScriptUrl) {
-        try {
-          let returVideoBase64 = '';
-          if (savedVideoPath && fs.existsSync(savedVideoPath)) {
-            const stat = fs.statSync(savedVideoPath);
-            if (stat.size <= 30 * 1024 * 1024) {
-              returVideoBase64 = (await fs.promises.readFile(savedVideoPath)).toString('base64');
-            }
-          }
-          const gasResp = await fetch(effectiveScriptUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({
-              action: 'recordRetur',
-              token: auth.session.token,
-              returData: {
-                id: recordId,
-                nomorOrder: cleanOrder,
-                nomorResi: cleanResi,
-                kondisi: String(kondisi || '').trim(),
-                catatan: String(catatan || '').trim(),
-                namaPetugas: auth.session.nama,
-                tanggalRetur,
-                jamRetur,
-                dateFolder:
-                  matchedPackingDateForRetur ||
-                  getWibDateTimeParts(now).dateFolderDDMMYYYY,
-                orderFolderName: buildDriveOrderFolderName(
-                  cleanOrder,
-                  cleanResi || cleanScan
-                ),
-                ...resolveEffectiveDriveFolder(
-                  req.body?.driveRootFolderName,
-                  req.body?.driveRootFolderId
-                ),
-                perangkat: String(perangkat || '').trim() || '-',
-                photos: gasPhotosPayload,
-                videoBase64: returVideoBase64,
-                videoFileName: resolvedVideoFileName,
-                mimeType: cleanMime,
-              },
-            }),
-          });
-          const gasText = await gasResp.text();
-          const parsedGas = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
-          if (parsedGas.ok && parsedGas.data) {
-            recordGasSchemaFromResponse(parsedGas.data);
-            if (
-              typeof parsedGas.data.videoUrl === 'string' &&
-              parsedGas.data.videoUrl.trim().startsWith('http')
-            ) {
-              resolvedVideoUrl = parsedGas.data.videoUrl.trim();
-            }
-            if (Array.isArray(parsedGas.data.photoUrls)) {
-              const driveUrls = parsedGas.data.photoUrls.filter(
-                (u): u is string => typeof u === 'string' && u.trim().startsWith('http')
-              );
-              for (let idx = 0; idx < savedPhotos.length && idx < driveUrls.length; idx++) {
-                // Keep server media URL for instant inline preview if Drive link is not direct image,
-                // or keep Drive link if needed; server URL already works cleanly inline.
-                if (!savedPhotos[idx].url) {
-                  savedPhotos[idx].url = driveUrls[idx];
-                }
-              }
-            }
-          }
-        } catch {
-          // Tetap simpan lokal & Google Sheet langsung meski GAS sedang tidak tersedia
-        }
-      }
+      const driveFolderPayload = resolveEffectiveDriveFolder(
+        req.body?.driveRootFolderName,
+        req.body?.driveRootFolderId
+      );
 
-      return await withServerScriptLock(async () => {
+      const savedItem = await withServerScriptLock(async () => {
         const incomingRecord: ReturRecord = {
           id: recordId,
           nomorOrder: cleanOrder,
@@ -5914,7 +5879,7 @@ async function startServer() {
         serverReturRecords.length = 0;
         serverReturRecords.push(...mergedList);
 
-        const savedItem =
+        const match =
           serverReturRecords.find(
             (r) =>
               r.id === recordId ||
@@ -5923,13 +5888,101 @@ async function startServer() {
           ) || incomingRecord;
 
         broadcastRealtimeSync('retur_updated');
+        return match;
+      });
 
-        return res.json({
-          status: 'ok',
-          returRecord: savedItem,
-          returs: serverReturRecords,
-          message: 'Bukti foto & video retur berhasil disimpan.',
-        });
+      // Jalankan unggah ke Google Drive & Spreadsheet di latar belakang agar user tidak menunggu 20-45 detik
+      if (effectiveScriptUrl) {
+        const bgDateFolder =
+          matchedPackingDateForRetur ||
+          getWibDateTimeParts(now).dateFolderDDMMYYYY;
+        const bgOrderFolderName = buildDriveOrderFolderName(
+          cleanOrder,
+          cleanResi || cleanScan
+        );
+        const bgKondisi = String(kondisi || '').trim();
+        const bgCatatan = String(catatan || '').trim();
+        const bgPerangkat = String(perangkat || '').trim() || '-';
+        const bgPetugas = auth.session.nama;
+        const bgToken = auth.session.token;
+        const bgSavedVideoPath = savedVideoPath;
+
+        void (async () => {
+          try {
+            let returVideoBase64 = '';
+            if (bgSavedVideoPath && fs.existsSync(bgSavedVideoPath)) {
+              const stat = await fs.promises.stat(bgSavedVideoPath);
+              if (stat.size <= 30 * 1024 * 1024) {
+                returVideoBase64 = (await fs.promises.readFile(bgSavedVideoPath)).toString('base64');
+              }
+            }
+            const gasResp = await fetch(effectiveScriptUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({
+                action: 'recordRetur',
+                token: bgToken,
+                returData: {
+                  id: recordId,
+                  nomorOrder: cleanOrder,
+                  nomorResi: cleanResi,
+                  kondisi: bgKondisi,
+                  catatan: bgCatatan,
+                  namaPetugas: bgPetugas,
+                  tanggalRetur,
+                  jamRetur,
+                  dateFolder: bgDateFolder,
+                  orderFolderName: bgOrderFolderName,
+                  ...driveFolderPayload,
+                  perangkat: bgPerangkat,
+                  photos: gasPhotosPayload,
+                  videoBase64: returVideoBase64,
+                  videoFileName: resolvedVideoFileName,
+                  mimeType: cleanMime,
+                },
+              }),
+            });
+            const gasText = await gasResp.text();
+            const parsedGas = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+            if (parsedGas.ok && parsedGas.data) {
+              recordGasSchemaFromResponse(parsedGas.data);
+              const driveVideoUrl =
+                typeof parsedGas.data.videoUrl === 'string' &&
+                parsedGas.data.videoUrl.trim().startsWith('http')
+                  ? parsedGas.data.videoUrl.trim()
+                  : '';
+              const driveUrls = Array.isArray(parsedGas.data.photoUrls)
+                ? parsedGas.data.photoUrls.filter(
+                    (u): u is string => typeof u === 'string' && u.trim().startsWith('http')
+                  )
+                : [];
+              if (driveVideoUrl || driveUrls.length > 0) {
+                await withServerScriptLock(async () => {
+                  const target = serverReturRecords.find((r) => r.id === savedItem.id);
+                  if (!target) return;
+                  if (driveVideoUrl) {
+                    target.videoUrl = driveVideoUrl;
+                  }
+                  for (let idx = 0; idx < target.photos.length && idx < driveUrls.length; idx++) {
+                    if (!target.photos[idx].url) {
+                      target.photos[idx].url = driveUrls[idx];
+                    }
+                  }
+                  broadcastRealtimeSync('retur_updated');
+                });
+              }
+            }
+          } catch {
+            // Tetap tersimpan lokal di server meski GAS Drive/Sheet sedang sibuk
+          }
+        })();
+      }
+
+      return res.json({
+        status: 'ok',
+        returRecord: savedItem,
+        returs: serverReturRecords,
+        message: 'Bukti foto & video retur berhasil disimpan.',
       });
     } catch (error) {
       const message =

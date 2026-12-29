@@ -3375,22 +3375,28 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                                 key={`rec-prod-${idx}-${item.productName}`}
                                 data-testid="active-product-item-row"
                                 data-checked={isChecked ? 'true' : 'false'}
+                                data-verified={isChecked ? 'true' : 'false'}
                                 className="flex items-center gap-1.5 text-xs"
                               >
                                 <span
                                   data-testid={`product-auto-status-${idx}`}
+                                  data-verified={isChecked ? 'true' : 'false'}
                                   aria-label={
                                     isChecked
                                       ? `${item.productName} cocok otomatis`
-                                      : `Pesanan POS ${item.productName}`
+                                      : `Menunggu cek kamera untuk ${item.productName}`
                                   }
                                   className={`w-5 h-5 rounded-full inline-flex items-center justify-center shrink-0 transition-colors ${
                                     isChecked
                                       ? 'bg-emerald-500 text-white shadow-xs'
-                                      : 'border border-emerald-400/80 bg-emerald-500/20 text-emerald-300'
+                                      : 'border border-white/45 bg-white/10 text-white/50'
                                   }`}
                                 >
-                                  <Check className="w-3 h-3 stroke-[3]" />
+                                  {isChecked ? (
+                                    <Check className="w-3 h-3 stroke-[3]" />
+                                  ) : (
+                                    <span className="w-1.5 h-1.5 rounded-full bg-white/60" />
+                                  )}
                                 </span>
                                 <button
                                   type="button"

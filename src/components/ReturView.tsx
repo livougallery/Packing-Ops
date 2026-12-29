@@ -128,8 +128,8 @@ async function compressFileToJpegDataUrl(
       el.src = objectUrl;
     });
 
-    const maxDim = 1280;
-    const srcW = img.naturalWidth || img.width || 1280;
+    const maxDim = 1200;
+    const srcW = img.naturalWidth || img.width || 1200;
     const srcH = img.naturalHeight || img.height || 720;
     const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
     const dstW = Math.max(160, Math.round(srcW * scale));
@@ -146,7 +146,7 @@ async function compressFileToJpegDataUrl(
       ...watermark,
       nowDate: watermark?.nowDate || new Date(),
     });
-    return canvas.toDataURL('image/jpeg', 0.84);
+    return canvas.toDataURL('image/jpeg', 0.8);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
@@ -159,7 +159,7 @@ function captureVideoFrameAsJpeg(
   const vw = videoEl.videoWidth;
   const vh = videoEl.videoHeight;
   if (!vw || !vh) return null;
-  const maxDim = 1280;
+  const maxDim = 1200;
   const scale = Math.min(1, maxDim / Math.max(vw, vh));
   const w = Math.max(160, Math.round(vw * scale));
   const h = Math.max(160, Math.round(vh * scale));
@@ -174,7 +174,7 @@ function captureVideoFrameAsJpeg(
     ...watermark,
     nowDate: watermark?.nowDate || new Date(),
   });
-  return canvas.toDataURL('image/jpeg', 0.86);
+  return canvas.toDataURL('image/jpeg', 0.8);
 }
 
 export const ReturView: React.FC<ReturViewProps> = ({
@@ -2510,6 +2510,26 @@ export const ReturView: React.FC<ReturViewProps> = ({
                       >
                         {displayValue}
                       </button>
+                      {rec.uploadStatus === 'uploading' && (
+                        <span
+                          data-testid="retur-card-uploading-badge"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-semibold shrink-0"
+                        >
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          Mengunggah
+                          {typeof rec.uploadProgressPct === 'number'
+                            ? ` ${rec.uploadProgressPct}%`
+                            : '...'}
+                        </span>
+                      )}
+                      {rec.uploadStatus === 'failed' && (
+                        <span
+                          data-testid="retur-card-failed-badge"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-red-500/15 text-red-600 dark:text-red-400 text-[10px] font-semibold shrink-0"
+                        >
+                          Gagal sinkron
+                        </span>
+                      )}
                       <button
                         type="button"
                         data-testid={`retur-add-media-btn-${rec.id}`}
