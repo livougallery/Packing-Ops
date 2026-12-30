@@ -12,10 +12,14 @@ import {
   X,
   Bell,
   Loader2,
+  Flashlight,
+  FlashlightOff,
 } from 'lucide-react';
 import {
   AppSettings,
   PackerRole,
+  PolaNomorRow,
+  DEFAULT_POLA_NOMOR_ROWS,
   PickupRecord,
   PickupScanEvaluation,
   PICKUP_SCAN_COOLDOWN_SECONDS,
@@ -31,6 +35,7 @@ import {
   hasRequiredNativeBarcodeFormats,
   evaluateConsecutiveBarcodeRead,
   isHighConfidenceShippingBarcode,
+  detectNumberTypeByPola,
   classifyCameraStartupError,
   formatDurationMMSS,
   detectOrderSource,
@@ -48,6 +53,8 @@ import {
   applyContinuousAutofocus,
   getTargetCameraDimensions,
   getTargetVideoBitrate,
+  isCameraTorchSupported,
+  setCameraTorch,
 } from '../utils/hardware';
 import { getVideoBlobFromIdb } from '../utils/storage';
 import { SourceBadge } from './SourceBadge';
@@ -77,6 +84,7 @@ interface PickupViewProps {
   activePackerRole: PackerRole;
   sessionToken?: string | null;
   settings: AppSettings;
+  polaRows?: PolaNomorRow[];
   pickupRecords: PickupRecord[];
   onPickupScan: (rawResi: string) => Promise<PickupScanEvaluation>;
   onCompleteInstantPickup: (
@@ -98,13 +106,15 @@ interface ActiveInstantPackage {
 }
 
 const PICKUP_WARNING_DURATION_MS = 4000;
-const PICKUP_SUCCESS_DURATION_MS = 2200;
+const PICKUP_SUCCESS_DURATION_MS = 3800;
+const PICKUP_REGULER_SAME_CODE_COOLDOWN_SECONDS = 6;
 const PICKUP_REMINDER_DURATION_MS = 4500;
 
 export const PickupView: React.FC<PickupViewProps> = ({
   activePackerName,
   sessionToken = null,
   settings,
+  polaRows = DEFAULT_POLA_NOMOR_ROWS,
   pickupRecords,
   onPickupScan,
   onCompleteInstantPickup,
@@ -115,6 +125,8 @@ export const PickupView: React.FC<PickupViewProps> = ({
   realtimeHighlightedPickupIds = [],
 }) => {
   const [cameraReady, setCameraReady] = useState(false);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchEnabled, setTorchEnabled] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraErrorGuidance, setCameraErrorGuidance] =
     useState<CameraErrorGuidance | null>(null);
@@ -323,10 +335,18 @@ export const PickupView: React.FC<PickupViewProps> = ({
       clearFeedbackBanner();
 
       if (evalResult.outcome === 'success') {
+        playSoundFeedback('pickup_ok', isSoundActive);
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          try {
+            navigator.vibrate([70, 35, 70]);
+          } catch {
+            // ignore unsupported haptic
+          }
+        }
         setScanFeedbackBanner({
           key: Date.now(),
           outcome: 'success',
-          message: evalResult.message,
+          message: 'Resi Reguler Berhasil Di-scan!',
           scannedCode: evalResult.scannedCode,
           detectedType: evalResult.detectedType,
           nomorOrder: evalResult.pickupRecord.nomorOrder,
@@ -643,6 +663,24 @@ export const PickupView: React.FC<PickupViewProps> = ({
     isTourActiveRef.current = isTourActive;
   }, [isTourActive]);
 
+  const lastSuccessScanRef = useRef<{ code: string; timestamp: number } | null>(
+    null
+  );
+  const polaRowsRef = useRef(polaRows);
+  useEffect(() => {
+    polaRowsRef.current = polaRows;
+  }, [polaRows]);
+
+  const isFastInstantConfirmBarcode = useCallback((rawVal: string): boolean => {
+    const clean = String(rawVal || '').trim();
+    if (clean.length < 6) return false;
+    if (isHighConfidenceShippingBarcode(clean)) return true;
+    // Pola nomor pesanan/resi yang dikonfigurasi (Shopee/TikTok/Tokopedia/Grab/GoSend/dll.)
+    // langsung dikonfirmasi pada frame pertama agar pembacaan Instant & Reguler super cepat
+    const detected = detectNumberTypeByPola(clean, polaRowsRef.current);
+    return detected === 'nomorOrder' || detected === 'nomorResi';
+  }, []);
+
   const handleBarcodeDetected = useCallback(
     async (rawCode: string) => {
       // Selama tur interaktif aktif, jangan jalankan scan atau rekaman sungguhan
@@ -654,6 +692,18 @@ export const PickupView: React.FC<PickupViewProps> = ({
       if (isProcessingScanRef.current) return;
 
       const nowMs = Date.now();
+      // Cegah resi Reguler yang BARU saja berhasil di-scan langsung memicu peringatan "Sudah di-pickup"
+      // saat packer sedang menurunkan paket (cooldown 6 detik khusus kode yang sama, kode berbeda tetap 0ms!)
+      if (
+        isWithinScanCooldown(
+          cleanCode,
+          lastSuccessScanRef.current,
+          nowMs,
+          PICKUP_REGULER_SAME_CODE_COOLDOWN_SECONDS
+        )
+      ) {
+        return;
+      }
       if (
         isWithinScanCooldown(
           cleanCode,
@@ -676,6 +726,12 @@ export const PickupView: React.FC<PickupViewProps> = ({
             scannedCode: result.scannedCode || cleanCode,
           });
         } else {
+          if (result.outcome === 'success') {
+            lastSuccessScanRef.current = {
+              code: cleanCode,
+              timestamp: Date.now(),
+            };
+          }
           showScanFeedback(result);
         }
       } finally {
@@ -823,6 +879,8 @@ export const PickupView: React.FC<PickupViewProps> = ({
 
         void applyContinuousAutofocus(stream);
         mediaStreamRef.current = stream;
+        setTorchSupported(isCameraTorchSupported(stream));
+        setTorchEnabled(false);
         if (videoPreviewRef.current) {
           const videoEl = videoPreviewRef.current;
           videoEl.setAttribute('playsinline', 'true');
@@ -896,7 +954,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
                 results[0].rawValue
               ) {
                 const rawVal = String(results[0].rawValue || '').trim();
-                if (isHighConfidenceShippingBarcode(rawVal)) {
+                if (isFastInstantConfirmBarcode(rawVal)) {
                   consecutiveReadRef.current = null;
                   void handleBarcodeDetectedRef.current(rawVal);
                 } else {
@@ -916,7 +974,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
             } finally {
               nativeBusy = false;
             }
-          }, 65);
+          }, 45);
         } else {
           setScannerEngine('worker-wasm');
           const worker = new Worker(
@@ -936,7 +994,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               setScannerEngine(resp.engine);
             }
             if (resp.code) {
-              if (isHighConfidenceShippingBarcode(resp.code)) {
+              if (isFastInstantConfirmBarcode(resp.code)) {
                 consecutiveReadRef.current = null;
                 void handleBarcodeDetectedRef.current(resp.code);
               } else {
@@ -985,13 +1043,34 @@ export const PickupView: React.FC<PickupViewProps> = ({
             const vh = v.videoHeight;
             if (!vw || !vh) return;
 
-            const useCenterCrop = frameRequestCounter % 2 === 1;
-            const srcX = useCenterCrop ? Math.round(vw * 0.08) : 0;
-            const srcY = useCenterCrop ? Math.round(vh * 0.19) : 0;
-            const srcW = useCenterCrop ? Math.round(vw * 0.84) : vw;
-            const srcH = useCenterCrop ? Math.round(vh * 0.62) : vh;
+            // Rotasi 3 zona cepat: (0) area tengah-atas tempat barcode SPX/resi utama, (1) area tengah-bawah tempat QR/No.Pesanan, (2) frame penuh
+            const cropPhase = frameRequestCounter % 3;
+            const srcX =
+              cropPhase === 0
+                ? Math.round(vw * 0.06)
+                : cropPhase === 1
+                ? Math.round(vw * 0.08)
+                : 0;
+            const srcY =
+              cropPhase === 0
+                ? Math.round(vh * 0.14)
+                : cropPhase === 1
+                ? Math.round(vh * 0.34)
+                : 0;
+            const srcW =
+              cropPhase === 0
+                ? Math.round(vw * 0.88)
+                : cropPhase === 1
+                ? Math.round(vw * 0.84)
+                : vw;
+            const srcH =
+              cropPhase === 0
+                ? Math.round(vh * 0.46)
+                : cropPhase === 1
+                ? Math.round(vh * 0.50)
+                : vh;
 
-            const maxDim = 720;
+            const maxDim = 800;
             const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
             const scanW = Math.max(160, Math.round(srcW * scale));
             const scanH = Math.max(160, Math.round(srcH * scale));
@@ -1032,7 +1111,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
             } catch {
               scanWorkerBusyRef.current = false;
             }
-          }, 60);
+          }, 42);
         }
       } catch (err) {
         if (!isMounted) return;
@@ -1075,12 +1154,22 @@ export const PickupView: React.FC<PickupViewProps> = ({
         }
       }
       stopRotatedCanvasPipeline();
+      setTorchSupported(false);
+      setTorchEnabled(false);
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
         mediaStreamRef.current = null;
       }
     };
   }, [isCameraOverlayActive, cameraRetryCounter, stopRotatedCanvasPipeline]);
+
+  const handleToggleTorch = useCallback(async () => {
+    const nextState = !torchEnabled;
+    const ok = await setCameraTorch(mediaStreamRef.current, nextState);
+    if (ok) {
+      setTorchEnabled(nextState);
+    }
+  }, [torchEnabled]);
 
   // Dukungan scanner barcode fisik USB (keyboard wedge) saat standby/scan dan tidak sedang merekam
   useEffect(() => {
@@ -1433,17 +1522,19 @@ export const PickupView: React.FC<PickupViewProps> = ({
             data-outcome={scanFeedbackBanner.outcome}
             role="status"
             aria-live="assertive"
-            className={`mt-2.5 max-w-md rounded-xl px-3.5 py-2.5 border shadow-xs ${
+            className={`mt-2.5 max-w-md rounded-2xl px-4 py-3 border-2 shadow-sm ${
               scanFeedbackBanner.outcome === 'success'
-                ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100'
+                ? 'bg-emerald-600 border-emerald-400 text-white'
                 : scanFeedbackBanner.outcome === 'not_found'
                 ? 'bg-red-50 dark:bg-red-950/60 border-red-300 dark:border-red-700 text-red-900 dark:text-red-100'
                 : 'bg-orange-50 dark:bg-orange-950/60 border-orange-300 dark:border-orange-700 text-orange-900 dark:text-orange-100'
             }`}
           >
-            <div className="flex items-start gap-2">
+            <div className="flex items-start gap-2.5">
               {scanFeedbackBanner.outcome === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center shrink-0 mt-0.5">
+                  <CheckCircle2 className="w-5 h-5 text-white" />
+                </div>
               ) : scanFeedbackBanner.outcome === 'not_found' ? (
                 <XCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
               ) : (
@@ -1452,18 +1543,33 @@ export const PickupView: React.FC<PickupViewProps> = ({
               <div className="min-w-0 flex-1 space-y-0.5">
                 <div
                   data-testid="pickup-feedback-title"
-                  className="text-xs font-bold leading-tight"
+                  className={
+                    scanFeedbackBanner.outcome === 'success'
+                      ? 'text-sm font-extrabold leading-tight tracking-tight'
+                      : 'text-xs font-bold leading-tight'
+                  }
                 >
                   {scanFeedbackBanner.message}
                 </div>
                 {scanFeedbackBanner.outcome === 'success' ? (
-                  <div
-                    data-testid="pickup-feedback-detail"
-                    className="text-[11px] font-mono truncate opacity-90"
-                  >
-                    Order: {scanFeedbackBanner.nomorOrder || '-'} · Resi:{' '}
-                    {scanFeedbackBanner.nomorResi || '-'}
-                  </div>
+                  <>
+                    <div
+                      data-testid="pickup-feedback-detail"
+                      className="text-xs font-mono font-semibold truncate text-emerald-50"
+                    >
+                      {scanFeedbackBanner.nomorResi
+                        ? `Resi: ${scanFeedbackBanner.nomorResi}`
+                        : `Order: ${scanFeedbackBanner.nomorOrder || '-'}`}
+                      {scanFeedbackBanner.nomorResi &&
+                      scanFeedbackBanner.nomorOrder &&
+                      scanFeedbackBanner.nomorOrder !== scanFeedbackBanner.nomorResi
+                        ? ` · Order: ${scanFeedbackBanner.nomorOrder}`
+                        : ''}
+                    </div>
+                    <div className="text-[11px] font-medium text-emerald-100">
+                      Sudah tercatat · Lanjut scan paket berikutnya
+                    </div>
+                  </>
                 ) : (
                   <div
                     data-testid="pickup-feedback-detail"
@@ -1519,26 +1625,57 @@ export const PickupView: React.FC<PickupViewProps> = ({
             >
               {/* Scrim Atas: Status Scan + Tombol Tutup (aman di bawah Dynamic Island iPhone) */}
               <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 pointer-events-auto">
-                <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-3">
-                  <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white">
-                    <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />
-                    <span>
-                      {cameraReady
-                        ? 'Arahkan ke barcode Order / Resi'
-                        : 'Menyiapkan kamera...'}
+                <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="inline-flex items-center gap-1.5 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white min-w-0">
+                      <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />
+                      <span className="truncate">
+                        {cameraReady ? 'Scan Order / Resi' : 'Menyiapkan...'}
+                      </span>
+                    </div>
+                    <span
+                      data-testid="pickup-live-today-counter"
+                      className="inline-flex items-center gap-1 bg-emerald-500/20 backdrop-blur-md border border-emerald-400/40 px-2.5 py-1.5 rounded-full text-[11px] font-bold text-emerald-200 tabular-nums shrink-0"
+                    >
+                      <span>Hari ini</span>
+                      <span className="font-mono text-white">
+                        {successfulPickups.length}
+                      </span>
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    data-testid="pickup-close-fullscreen-scanner-btn"
-                    aria-label="Tutup kamera"
-                    onClick={handleCloseFullscreenScan}
-                    className="h-11 px-4 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 active:bg-neutral-800 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
-                  >
-                    <X className="w-4 h-4" />
-                    <span>Tutup</span>
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {torchSupported && (
+                      <button
+                        type="button"
+                        data-testid="pickup-torch-btn"
+                        aria-label={torchEnabled ? 'Matikan senter' : 'Nyalakan senter'}
+                        aria-pressed={torchEnabled}
+                        onClick={() => void handleToggleTorch()}
+                        className={`h-11 w-11 rounded-xl backdrop-blur-md border inline-flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                          torchEnabled
+                            ? 'bg-amber-400/95 border-amber-200 text-neutral-950 shadow-lg'
+                            : 'bg-neutral-950/85 hover:bg-neutral-900 border-white/25 text-white'
+                        }`}
+                      >
+                        {torchEnabled ? (
+                          <Flashlight className="w-4 h-4" />
+                        ) : (
+                          <FlashlightOff className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="pickup-close-fullscreen-scanner-btn"
+                      aria-label="Tutup kamera"
+                      onClick={handleCloseFullscreenScan}
+                      className="h-11 px-4 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 active:bg-neutral-800 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                      <span>Tutup</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1657,19 +1794,41 @@ export const PickupView: React.FC<PickupViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex flex-col items-end gap-1 min-w-0 shrink-0">
-                    <span
-                      data-testid="pickup-device-label"
-                      className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
-                    >
-                      {deviceLabelText}
-                    </span>
-                    <span
-                      data-testid="pickup-live-wib-timestamp"
-                      className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
-                    >
-                      {liveWibClock}
-                    </span>
+                  <div className="flex items-start gap-2 min-w-0 shrink-0">
+                    {torchSupported && (
+                      <button
+                        type="button"
+                        data-testid="pickup-recording-torch-btn"
+                        aria-label={torchEnabled ? 'Matikan senter' : 'Nyalakan senter'}
+                        aria-pressed={torchEnabled}
+                        onClick={() => void handleToggleTorch()}
+                        className={`pointer-events-auto h-9 w-9 rounded-full backdrop-blur-md border inline-flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                          torchEnabled
+                            ? 'bg-amber-400/95 border-amber-200 text-neutral-950 shadow-md'
+                            : 'bg-neutral-950/75 hover:bg-neutral-900 border-white/20 text-white'
+                        }`}
+                      >
+                        {torchEnabled ? (
+                          <Flashlight className="w-4 h-4" />
+                        ) : (
+                          <FlashlightOff className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                    <div className="flex flex-col items-end gap-1 min-w-0 shrink-0">
+                      <span
+                        data-testid="pickup-device-label"
+                        className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
+                      >
+                        {deviceLabelText}
+                      </span>
+                      <span
+                        data-testid="pickup-live-wib-timestamp"
+                        className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
+                      >
+                        {liveWibClock}
+                      </span>
+                    </div>
                   </div>
                 </div>
 
@@ -1751,43 +1910,54 @@ export const PickupView: React.FC<PickupViewProps> = ({
               data-outcome={scanFeedbackBanner.outcome}
               role="status"
               aria-live="assertive"
-              className={`absolute top-[max(calc(env(safe-area-inset-top)+4.75rem),7.5rem)] sm:top-20 inset-x-4 z-30 max-w-md mx-auto pointer-events-none rounded-xl px-3 py-2 border-2 shadow-2xl ${
+              className={`absolute top-[max(calc(env(safe-area-inset-top)+4.75rem),7.5rem)] sm:top-20 inset-x-4 z-30 max-w-md mx-auto pointer-events-none rounded-2xl border-2 shadow-2xl ${
                 scanFeedbackBanner.outcome === 'success'
-                  ? 'bg-emerald-950/95 border-emerald-400 text-emerald-50'
+                  ? 'bg-emerald-600/95 border-emerald-200 text-white px-4 py-3.5'
                   : scanFeedbackBanner.outcome === 'not_found'
-                  ? 'bg-red-950/95 border-red-400 text-red-50'
-                  : 'bg-neutral-950/95 border-orange-400 text-orange-50'
+                  ? 'bg-red-950/95 border-red-400 text-red-50 px-3.5 py-2.5'
+                  : 'bg-neutral-950/95 border-orange-400 text-orange-50 px-3.5 py-2.5'
               }`}
             >
-              <div className="flex items-start gap-2">
+              <div className="flex items-start gap-3">
                 {scanFeedbackBanner.outcome === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <span className="w-7 h-7 rounded-full bg-white text-emerald-600 inline-flex items-center justify-center shrink-0 mt-0.5 shadow-sm">
+                    <CheckCircle2 className="w-5 h-5 stroke-[2.5]" />
+                  </span>
                 ) : scanFeedbackBanner.outcome === 'not_found' ? (
-                  <XCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <XCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
                 ) : (
-                  <AlertTriangle className="w-4 h-4 text-orange-400 shrink-0 mt-0.5" />
+                  <AlertTriangle className="w-5 h-5 text-orange-400 shrink-0 mt-0.5" />
                 )}
-                <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="min-w-0 flex-1 space-y-1">
                   <div
                     data-testid="pickup-feedback-title"
-                    className={`text-xs font-bold leading-tight ${
+                    className={`font-bold leading-tight ${
                       scanFeedbackBanner.outcome === 'success'
-                        ? 'text-emerald-300'
+                        ? 'text-sm text-white tracking-wide'
                         : scanFeedbackBanner.outcome === 'not_found'
-                        ? 'text-red-300'
-                        : 'text-orange-300'
+                        ? 'text-xs text-red-300'
+                        : 'text-xs text-orange-300'
                     }`}
                   >
                     {scanFeedbackBanner.message}
                   </div>
                   {scanFeedbackBanner.outcome === 'success' ? (
-                    <div
-                      data-testid="pickup-feedback-detail"
-                      className="text-[11px] font-mono truncate text-emerald-100"
-                    >
-                      Order: {scanFeedbackBanner.nomorOrder || '-'} · Resi:{' '}
-                      {scanFeedbackBanner.nomorResi || '-'}
-                    </div>
+                    <>
+                      <div
+                        data-testid="pickup-feedback-detail"
+                        className="text-xs font-mono font-semibold truncate text-emerald-50"
+                      >
+                        {scanFeedbackBanner.nomorResi
+                          ? `Resi: ${scanFeedbackBanner.nomorResi}`
+                          : `Order: ${scanFeedbackBanner.nomorOrder || scanFeedbackBanner.scannedCode || '-'}`}
+                      </div>
+                      <div
+                        data-testid="pickup-feedback-next-hint"
+                        className="text-[11px] font-medium text-emerald-100/95"
+                      >
+                        Sudah tercatat · Lanjut scan paket berikutnya
+                      </div>
+                    </>
                   ) : (
                     <div
                       data-testid="pickup-feedback-detail"

@@ -371,4 +371,35 @@ export function getDeviceDescription(): string {
   else if (/Firefox|FxiOS/i.test(ua)) browser = 'Firefox';
   return `${platform} ${browser}`;
 }
+
+export function isCameraTorchSupported(stream: MediaStream | null): boolean {
+  if (!stream) return false;
+  try {
+    const track = stream.getVideoTracks()[0];
+    if (!track || typeof track.getCapabilities !== 'function') return false;
+    const caps = track.getCapabilities() as MediaTrackCapabilities & {
+      torch?: boolean;
+    };
+    return Boolean(caps && caps.torch);
+  } catch {
+    return false;
+  }
+}
+
+export async function setCameraTorch(
+  stream: MediaStream | null,
+  enabled: boolean
+): Promise<boolean> {
+  if (!stream) return false;
+  try {
+    const track = stream.getVideoTracks()[0];
+    if (!track || typeof track.applyConstraints !== 'function') return false;
+    await track.applyConstraints({
+      advanced: [{ torch: enabled } as MediaTrackConstraintSet],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 // [AKHIR BAGIAN YANG DIGANTI DI src/utils/hardware.ts]

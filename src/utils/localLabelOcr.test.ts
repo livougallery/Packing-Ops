@@ -266,5 +266,40 @@ test('Rhea Top / Midnight Black / S/M membaca warna+ukuran italic dengan akurat 
   assert.equal(missingSizeResult.status, 'unclear');
 });
 
+test('Order multi-produk (2 item): Lune Top Eclipse Black (One Size) tidak dianggap Produk Salah saat dicek satu per satu', () => {
+  const twoItems = [
+    { productName: 'Rhea Top', color: 'Linen White', size: 'S/M', qty: 1 },
+    { productName: 'Lune Top', color: 'Eclipse Black', size: 'One Size', qty: 1 },
+  ];
+
+  // Kasus tepat seperti Gambar ke-2: kamera membaca Lune Top + Eclipse Black tanpa teks "One Size"
+  const luneResult = evaluateLocalOcrPackingResult(
+    'Lune Top\neclipse black\nCSC-TOP-08 051126',
+    twoItems,
+    { autoCheck: true }
+  );
+  assert.notEqual(luneResult.status, 'mismatch');
+  assert.equal(luneResult.mismatches.length, 0);
+  assert.equal(luneResult.detectedItems[0]?.productName, 'Lune Top');
+  assert.equal(luneResult.detectedItems[0]?.color, 'Eclipse Black');
+  assert.equal(luneResult.detectedItems[0]?.size, 'One Size');
+
+  // Kasus item ke-1 (Rhea Top) warna benar tapi ukuran belum terbaca -> 'unclear' (BUKAN mismatch "Lune Top: -")
+  const rheaUnreadSize = evaluateLocalOcrPackingResult(
+    'Rhea Top\nlinen white\nCSC-TOP-12 091126',
+    twoItems,
+    { autoCheck: true }
+  );
+  assert.equal(rheaUnreadSize.status, 'unclear');
+
+  // Kasus item benar-benar SALAH ukuran (L/XL padahal pesanan S/M) -> tetap langsung MISMATCH!
+  const rheaWrongSize = evaluateLocalOcrPackingResult(
+    'Rhea Top\nlinen white . L/XL\nCSC-TOP-12 091126',
+    twoItems,
+    { autoCheck: true }
+  );
+  assert.equal(rheaWrongSize.status, 'mismatch');
+});
+
 
 

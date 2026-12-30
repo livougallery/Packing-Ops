@@ -532,12 +532,25 @@ export function evaluatePackingComparison(
     // Jika stiker yang ditunjukkan TIDAK cocok dengan item mana pun (salah produk/warna/ukuran) -> langsung alarm merah!
     let matchedCount = 0;
     for (const det of detectedItems) {
-      const exactMatch = labelItems.find(
-        (lbl) =>
-          productNamesMatch(lbl.productName, det.productName) &&
-          colorsMatch(lbl.color, det.color) &&
-          sizesMatch(lbl, det)
-      );
+      const detSize = extractItemSize(det);
+      const exactMatch = labelItems.find((lbl) => {
+        if (!productNamesMatch(lbl.productName, det.productName)) return false;
+        if (!colorsMatch(lbl.color, det.color)) return false;
+        if (sizesMatch(lbl, det)) return true;
+        // Untuk item One Size, jika nama produk + warna sudah persis cocok dan tidak ada ukuran bertentangan yang terbaca,
+        // pastikan tidak ada item lain di order dengan produk+warna sama tetapi ukuran berbeda
+        if (!detSize && extractItemSize(lbl) === 'onesize') {
+          const hasOtherSizeSameVariant = labelItems.some(
+            (other) =>
+              other !== lbl &&
+              productNamesMatch(other.productName, lbl.productName) &&
+              colorsMatch(other.color, lbl.color) &&
+              extractItemSize(other) !== 'onesize'
+          );
+          return !hasOtherSizeSameVariant;
+        }
+        return false;
+      });
       if (exactMatch) {
         if (det.qty > exactMatch.qty) {
           const diff = det.qty - exactMatch.qty;
@@ -554,10 +567,18 @@ export function evaluatePackingComparison(
         continue;
       }
 
-      // Cek apakah nama produk cocok tapi warna atau ukurannya salah
-      const sameProduct = labelItems.find((lbl) =>
+      // Cek apakah nama produk cocok tapi warna atau ukurannya salah — pilih kandidat paling mirip
+      const sameProductCandidates = labelItems.filter((lbl) =>
         productNamesMatch(lbl.productName, det.productName)
       );
+      const sameProduct =
+        sameProductCandidates.sort((a, b) => {
+          const scoreA =
+            (colorsMatch(a.color, det.color) ? 2 : 0) + (sizesMatch(a, det) ? 1 : 0);
+          const scoreB =
+            (colorsMatch(b.color, det.color) ? 2 : 0) + (sizesMatch(b, det) ? 1 : 0);
+          return scoreB - scoreA;
+        })[0] || null;
       if (sameProduct) {
         if (!colorsMatch(sameProduct.color, det.color)) {
           mismatches.push({
@@ -570,13 +591,13 @@ export function evaluatePackingComparison(
         }
         if (!sizesMatch(sameProduct, det)) {
           const lblSize = formatSizeDisplay(extractItemSize(sameProduct));
-          const detSize = formatSizeDisplay(extractItemSize(det));
+          const detSizeFmt = formatSizeDisplay(detSize);
           mismatches.push({
             field: 'size',
             severity: 'critical',
             labelValue: `${sameProduct.productName}: ${lblSize}`,
-            detectedValue: `${det.productName}: ${detSize}`,
-            message: `Ukuran "${sameProduct.productName}" berbeda: pesanan ${lblSize}, di kamera terbaca ${detSize}.`,
+            detectedValue: `${det.productName}: ${detSizeFmt}`,
+            message: `Ukuran "${sameProduct.productName}" berbeda: pesanan ${lblSize}, di kamera terbaca ${detSizeFmt}.`,
           });
         }
       } else {

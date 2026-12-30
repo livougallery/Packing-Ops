@@ -42,6 +42,8 @@ import {
   Loader2,
   CheckCircle2,
   Check,
+  Flashlight,
+  FlashlightOff,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -87,6 +89,9 @@ import {
   applyContinuousAutofocus,
   getTargetCameraDimensions,
   getTargetVideoBitrate,
+  isCameraTorchSupported,
+  setCameraTorch,
+  triggerHaptic,
 } from '../utils/hardware';
 import { SourceBadge } from './SourceBadge';
 import { PackingQualityCheckModal } from './PackingQualityCheckModal';
@@ -175,6 +180,7 @@ interface ScannerRecorderViewProps {
     hooks: { before: () => void; after: () => void } | null
   ) => void;
   onOpenHistory: () => void;
+  onRetryPendingUploads?: () => void;
   isTourActive?: boolean;
   realtimeHighlightedKeys?: string[];
 }
@@ -198,6 +204,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   onRecordingStateChange,
   onRegisterPhotoPickerHooks,
   onOpenHistory,
+  onRetryPendingUploads,
   isTourActive = false,
   realtimeHighlightedKeys = [],
 }) => {
@@ -209,6 +216,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   );
   const durationReminderTimerRef = useRef<number | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchEnabled, setTorchEnabled] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraErrorGuidance, setCameraErrorGuidance] =
     useState<CameraErrorGuidance | null>(null);
@@ -2090,6 +2099,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
 
         void applyContinuousAutofocus(stream);
         mediaStreamRef.current = stream;
+        setTorchSupported(isCameraTorchSupported(stream));
+        setTorchEnabled(false);
         if (videoPreviewRef.current) {
           const videoEl = videoPreviewRef.current;
           videoEl.setAttribute('playsinline', 'true');
@@ -2407,6 +2418,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         window.clearInterval(timerIntervalRef.current);
       }
       stopRotatedCanvasPipeline();
+      setTorchSupported(false);
+      setTorchEnabled(false);
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
         mediaStreamRef.current = null;
@@ -2685,6 +2698,38 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     [verifiedProductIndices]
   );
 
+  const prevVerifiedCountRef = useRef(0);
+  useEffect(() => {
+    if (!isRecording) {
+      prevVerifiedCountRef.current = 0;
+      return;
+    }
+    const currentCount = verifiedProductIndexSet.size;
+    if (currentCount > prevVerifiedCountRef.current && qcLabelItems.length > 0) {
+      if (currentCount >= qcLabelItems.length) {
+        playSoundFeedback('pickup_ok', isSoundActive);
+        triggerHaptic('stop');
+      } else {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          try {
+            navigator.vibrate(45);
+          } catch {
+            // ignore unsupported haptic
+          }
+        }
+      }
+    }
+    prevVerifiedCountRef.current = currentCount;
+  }, [isRecording, verifiedProductIndexSet.size, qcLabelItems.length, isSoundActive]);
+
+  const handleToggleTorch = useCallback(async () => {
+    const nextState = !torchEnabled;
+    const ok = await setCameraTorch(mediaStreamRef.current, nextState);
+    if (ok) {
+      setTorchEnabled(nextState);
+    }
+  }, [torchEnabled]);
+
   void isCameraPausedForPhotoPicker;
   void frameBorderClass;
 
@@ -2885,16 +2930,38 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    data-testid="close-fullscreen-scanner-btn"
-                    aria-label="Tutup kamera"
-                    onClick={handleCloseFullscreenScan}
-                    className="h-11 px-4 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 active:bg-neutral-800 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
-                  >
-                    <X className="w-4 h-4" />
-                    <span>Tutup</span>
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {torchSupported && (
+                      <button
+                        type="button"
+                        data-testid="scanner-torch-btn"
+                        aria-label={torchEnabled ? 'Matikan senter' : 'Nyalakan senter'}
+                        aria-pressed={torchEnabled}
+                        onClick={() => void handleToggleTorch()}
+                        className={`h-11 w-11 rounded-xl backdrop-blur-md border inline-flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                          torchEnabled
+                            ? 'bg-amber-400/95 border-amber-200 text-neutral-950 shadow-lg'
+                            : 'bg-neutral-950/85 hover:bg-neutral-900 border-white/25 text-white'
+                        }`}
+                      >
+                        {torchEnabled ? (
+                          <Flashlight className="w-4 h-4" />
+                        ) : (
+                          <FlashlightOff className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="close-fullscreen-scanner-btn"
+                      aria-label="Tutup kamera"
+                      onClick={handleCloseFullscreenScan}
+                      className="h-11 px-4 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 active:bg-neutral-800 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                      <span>Tutup</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -3046,19 +3113,41 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex flex-col items-end gap-1 min-w-0 shrink-0">
-                    <span
-                      data-testid="recording-device-label"
-                      className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
-                    >
-                      {settings.deviceName || 'Perangkat'}
-                    </span>
-                    <span
-                      data-testid="recording-live-wib-timestamp"
-                      className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
-                    >
-                      {liveWibClock}
-                    </span>
+                  <div className="flex items-start gap-2 min-w-0 shrink-0">
+                    {torchSupported && (
+                      <button
+                        type="button"
+                        data-testid="recording-torch-btn"
+                        aria-label={torchEnabled ? 'Matikan senter' : 'Nyalakan senter'}
+                        aria-pressed={torchEnabled}
+                        onClick={() => void handleToggleTorch()}
+                        className={`pointer-events-auto h-9 w-9 rounded-full backdrop-blur-md border inline-flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                          torchEnabled
+                            ? 'bg-amber-400/95 border-amber-200 text-neutral-950 shadow-md'
+                            : 'bg-neutral-950/75 hover:bg-neutral-900 border-white/20 text-white'
+                        }`}
+                      >
+                        {torchEnabled ? (
+                          <Flashlight className="w-4 h-4" />
+                        ) : (
+                          <FlashlightOff className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                    <div className="flex flex-col items-end gap-1 min-w-0 shrink-0">
+                      <span
+                        data-testid="recording-device-label"
+                        className="text-xs font-medium text-neutral-100 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-3 py-1 rounded-full truncate max-w-[180px]"
+                      >
+                        {settings.deviceName || 'Perangkat'}
+                      </span>
+                      <span
+                        data-testid="recording-live-wib-timestamp"
+                        className="font-mono text-[11px] font-semibold text-amber-200 bg-neutral-950/75 backdrop-blur-md border border-white/15 px-2.5 py-0.5 rounded-full tabular-nums whitespace-nowrap"
+                      >
+                        {liveWibClock}
+                      </span>
+                    </div>
                   </div>
                 </div>
 
@@ -3401,7 +3490,11 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => setQcModalOpen(true)}
-                                  className="min-w-0 text-left font-semibold leading-snug truncate transition-colors cursor-pointer text-emerald-300 hover:text-emerald-200"
+                                  className={`min-w-0 text-left font-semibold leading-snug truncate transition-colors cursor-pointer ${
+                                    isChecked
+                                      ? 'text-emerald-300 hover:text-emerald-200'
+                                      : 'text-white hover:text-neutral-200'
+                                  }`}
                                 >
                                   {formatSingleLabelItem(item)}
                                 </button>
@@ -3677,6 +3770,18 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                             </span>
                           </span>
                         )}
+                      {rec && rec.uploadStatus === 'failed' && (
+                        <button
+                          type="button"
+                          data-testid="retry-failed-upload-btn"
+                          title={rec.errorMessage || 'Upload gagal — klik untuk kirim ulang'}
+                          onClick={() => onRetryPendingUploads?.()}
+                          className="px-1.5 py-0.5 rounded bg-red-500/15 hover:bg-red-500/25 text-red-600 dark:text-red-300 text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+                        >
+                          <RefreshCw className="w-2.5 h-2.5" />
+                          <span>Sync Ulang</span>
+                        </button>
+                      )}
                       {directVideoUrl ? (
                         <button
                           type="button"

@@ -1394,6 +1394,20 @@ export function App() {
             .replace(/[^a-zA-Z0-9_-]/g, '')
             .slice(0, 28)}_${Date.now()}`;
 
+          const fetchWithTimeout = async (
+            url: string,
+            init: RequestInit,
+            timeoutMs: number
+          ): Promise<Response> => {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+              return await fetch(url, { ...init, signal: controller.signal });
+            } finally {
+              window.clearTimeout(timer);
+            }
+          };
+
           let nextPackingChunk = 0;
           const packingWorkers = Math.min(3, totalChunks);
           await Promise.all(
@@ -1406,18 +1420,22 @@ export function App() {
                 const slice = blob.slice(start, end);
                 const chunkBase64 = await blobSliceToBase64(slice);
 
-                const chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    uploadId,
-                    chunkIndex,
-                    totalChunks,
-                    chunkBase64,
-                    fileName: latestBeforeFetch.fileName,
-                    mimeType,
-                  }),
-                });
+                const chunkResp = await fetchWithTimeout(
+                  '/api/gas-proxy/upload-chunk',
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      uploadId,
+                      chunkIndex,
+                      totalChunks,
+                      chunkBase64,
+                      fileName: latestBeforeFetch.fileName,
+                      mimeType,
+                    }),
+                  },
+                  25_000
+                );
 
                 if (!chunkResp.ok) {
                   const rawChunkErr = await chunkResp.text().catch(() => '');
@@ -1435,33 +1453,44 @@ export function App() {
             })
           );
 
-          response = await fetch('/api/gas-proxy/upload', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              scriptUrl: targetScriptUrl,
-              metadata: uploadMetadata,
-              uploadId,
-              totalChunks,
-              mimeType,
-            }),
-          });
+          response = await fetchWithTimeout(
+            '/api/gas-proxy/upload',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                scriptUrl: targetScriptUrl,
+                metadata: uploadMetadata,
+                uploadId,
+                totalChunks,
+                mimeType,
+              }),
+            },
+            45_000
+          );
         } else {
           if (blob) {
             mimeType = sanitizeVideoMimeType(blob.type || mimeType, latestBeforeFetch.fileName);
             base64Video = await blobToBase64(blob);
           }
 
-          response = await fetch('/api/gas-proxy/upload', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              scriptUrl: targetScriptUrl,
-              metadata: uploadMetadata,
-              videoBase64: base64Video,
-              mimeType,
-            }),
-          });
+          const inlineController = new AbortController();
+          const inlineTimer = window.setTimeout(() => inlineController.abort(), 45_000);
+          try {
+            response = await fetch('/api/gas-proxy/upload', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: inlineController.signal,
+              body: JSON.stringify({
+                scriptUrl: targetScriptUrl,
+                metadata: uploadMetadata,
+                videoBase64: base64Video,
+                mimeType,
+              }),
+            });
+          } finally {
+            window.clearTimeout(inlineTimer);
+          }
         }
 
         const rawResponseText = await response.text().catch(() => '');
@@ -3235,6 +3264,7 @@ export function App() {
                 setPreviousMainTab('orders');
                 setActiveTab('orders');
               }}
+              onRetryPendingUploads={() => void runUploadQueueWorker(true)}
             />
           )}
 
@@ -3244,6 +3274,7 @@ export function App() {
               activePackerRole={activePackerRole}
               sessionToken={sessionToken}
               settings={settings}
+              polaRows={polaRows}
               pickupRecords={pickupRecords}
               onPickupScan={handlePickupScan}
               onCompleteInstantPickup={handleCompleteInstantPickup}

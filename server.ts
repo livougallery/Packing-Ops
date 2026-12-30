@@ -597,6 +597,7 @@ const serverPickupRecords: ServerPickupRecord[] = [];
 const serverReturRecords: ReturRecord[] = [];
 const PICKUP_VIDEO_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_pickup_videos');
 const RETUR_MEDIA_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_retur_media');
+const PACKING_VIDEO_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_packing_videos');
 const PERSISTENT_DB_PATH = path.join(os.tmpdir(), 'packbukti_realtime_db_v1.json');
 const PERSISTENT_VAULT_KEY_PATH = path.join(os.tmpdir(), '.packbukti_vault_v1.key');
 let cachedDeterministicVaultKey: Buffer | null = null;
@@ -5214,37 +5215,43 @@ async function startServer() {
       };
     });
 
+    // Jalankan sinkronisasi Google Sheet pickup Reguler di latar belakang agar scan pickup langsung merespons (<30ms)
     if (scanResult.savedPickup) {
       const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
       if (effectiveScriptUrl) {
-        try {
-          const gasResp = await fetch(effectiveScriptUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({
-              action: 'recordPickup',
-              token: auth.session.token,
-              pickupData: {
-                id: scanResult.savedPickup.id,
-                nomorOrder: scanResult.savedPickup.nomorOrder,
-                nomorResi: scanResult.savedPickup.nomorResi,
-                jenisPickup: 'Reguler',
-                namaPetugas: scanResult.savedPickup.namaPetugas,
-                tanggalPickup: scanResult.savedPickup.tanggalPickup,
-                jamPickup: scanResult.savedPickup.jamPickup,
-                perangkat: scanResult.savedPickup.perangkat,
-                linkVideo: '',
-              },
-            }),
-          });
-          const gasText = await gasResp.text();
-          const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
-          if (parsed.ok && parsed.data) {
-            recordGasSchemaFromResponse(parsed.data);
+        const bgPickup = scanResult.savedPickup;
+        const bgToken = auth.session.token;
+        void (async () => {
+          try {
+            const gasResp = await fetch(effectiveScriptUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              signal: AbortSignal.timeout(25_000),
+              body: JSON.stringify({
+                action: 'recordPickup',
+                token: bgToken,
+                pickupData: {
+                  id: bgPickup.id,
+                  nomorOrder: bgPickup.nomorOrder,
+                  nomorResi: bgPickup.nomorResi,
+                  jenisPickup: 'Reguler',
+                  namaPetugas: bgPickup.namaPetugas,
+                  tanggalPickup: bgPickup.tanggalPickup,
+                  jamPickup: bgPickup.jamPickup,
+                  perangkat: bgPickup.perangkat,
+                  linkVideo: '',
+                },
+              }),
+            });
+            const gasText = await gasResp.text();
+            const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+            if (parsed.ok && parsed.data) {
+              recordGasSchemaFromResponse(parsed.data);
+            }
+          } catch {
+            // Tetap tersimpan di server lokal
           }
-        } catch {
-          // Tetap tersimpan di server lokal
-        }
+        })();
       }
     }
 
@@ -6960,292 +6967,256 @@ async function startServer() {
 
     try {
       const targetMimeType = sanitizeVideoMimeType(mimeType, normalizedMeta.fileName);
+      const videoExt = targetMimeType.includes('webm') ? 'webm' : 'mp4';
+      const rawRecId = String(normalizedMeta.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+      const localVideoId =
+        rawRecId && rawRecId.length >= 4
+          ? rawRecId.slice(0, 64)
+          : `rec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-      if (hasChunkedUpload) {
-        const chunkMeta: Array<{ path: string; size: number; start: number; end: number }> = [];
-        let runningOffset = 0;
-        for (const cp of chunkPaths) {
-          const st = fs.statSync(cp);
-          chunkMeta.push({
-            path: cp,
-            size: st.size,
-            start: runningOffset,
-            end: runningOffset + st.size - 1,
-          });
-          runningOffset += st.size;
+      fs.mkdirSync(PACKING_VIDEO_TMP_ROOT, { recursive: true });
+      const savedLocalVideoPath = path.join(PACKING_VIDEO_TMP_ROOT, `${localVideoId}.${videoExt}`);
+
+      if (hasChunkedUpload && chunkPaths.length > 0) {
+        const buffers = await Promise.all(chunkPaths.map((p) => fs.promises.readFile(p)));
+        const mergedBuf = Buffer.concat(buffers);
+        if (mergedBuf.length > 0) {
+          await fs.promises.writeFile(savedLocalVideoPath, mergedBuf);
+          totalUploadedBytes = mergedBuf.length;
         }
+      } else if (cleanInlineVideoBase64.length > 0) {
+        const vidBuf = Buffer.from(cleanInlineVideoBase64, 'base64');
+        if (vidBuf.length > 0) {
+          await fs.promises.writeFile(savedLocalVideoPath, vidBuf);
+          totalUploadedBytes = vidBuf.length;
+        }
+      }
 
-        const readAlignedSliceFromChunks = async (
-          rangeStart: number,
-          rangeEnd: number
-        ): Promise<Buffer> => {
-          const targetLen = rangeEnd - rangeStart + 1;
-          const out = Buffer.allocUnsafe(targetLen);
-          let outOffset = 0;
-          for (const cm of chunkMeta) {
-            if (cm.end < rangeStart) continue;
-            if (cm.start > rangeEnd) break;
-            const overlapStart = Math.max(rangeStart, cm.start);
-            const overlapEnd = Math.min(rangeEnd, cm.end);
-            const readLen = overlapEnd - overlapStart + 1;
-            const fileOffset = overlapStart - cm.start;
-            const fh = await fs.promises.open(cm.path, 'r');
+      if (chunkDir) {
+        cleanupChunkDir(chunkDir);
+        chunkDir = '';
+      }
+
+      const immediateVideoUrl = fs.existsSync(savedLocalVideoPath)
+        ? `/api/recordings/video/${localVideoId}`
+        : '';
+
+      // Langsung simpan ke Data Packing server & balas cepat ke HP (<150ms) agar tidak pernah stuck di "Mengunggah"
+      if (immediateVideoUrl) {
+        await syncUploadedRowToServerCache(immediateVideoUrl);
+      }
+
+      // Sinkronkan video ke Google Drive & Spreadsheet di latar belakang dengan timeout ketat
+      const bgFilePath = savedLocalVideoPath;
+      const bgTotalBytes = totalUploadedBytes;
+      const bgMeta = { ...normalizedMeta };
+      const bgMime = targetMimeType;
+      const bgGasUrl = effectiveGasUrl;
+
+      void (async () => {
+        try {
+          if (!fs.existsSync(bgFilePath) || bgTotalBytes <= 0) return;
+
+          const readFileRange = async (start: number, end: number): Promise<Buffer> => {
+            const len = end - start + 1;
+            const buf = Buffer.allocUnsafe(len);
+            const fh = await fs.promises.open(bgFilePath, 'r');
             try {
-              let bytesReadTotal = 0;
-              while (bytesReadTotal < readLen) {
-                const { bytesRead } = await fh.read(
-                  out,
-                  outOffset + bytesReadTotal,
-                  readLen - bytesReadTotal,
-                  fileOffset + bytesReadTotal
-                );
+              let offset = 0;
+              while (offset < len) {
+                const { bytesRead } = await fh.read(buf, offset, len - offset, start + offset);
                 if (bytesRead <= 0) break;
-                bytesReadTotal += bytesRead;
+                offset += bytesRead;
               }
             } finally {
               await fh.close();
             }
-            outOffset += readLen;
-          }
-          return out;
-        };
+            return buf;
+          };
 
-        let resumableErrorMsg = '';
-        try {
-          const initResp = await fetch(effectiveGasUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({
-              action: 'initResumableDriveUpload',
-              metadata: normalizedMeta,
-              mimeType: targetMimeType,
-              totalBytes: totalUploadedBytes,
-            }),
-          });
-          const initText = await initResp.text();
-          const initResult = parseGasResponseJson(initText, initResp.ok, initResp.status);
-          const initParsed = initResult.data || {};
-
-          const resumableUploadUrl =
-            initResult.ok && typeof initParsed.uploadUrl === 'string'
-              ? initParsed.uploadUrl
-              : '';
-
-          if (resumableUploadUrl) {
-            const alignedRanges = buildAlignedByteRanges(
-              totalUploadedBytes,
-              DEFAULT_DRIVE_RESUMABLE_CHUNK_BYTES
-            );
-            let driveResultData: Record<string, unknown> = {};
-
-            for (const range of alignedRanges) {
-              const sliceBuf = await readAlignedSliceFromChunks(range.start, range.end);
-              const putResp = await fetch(resumableUploadUrl, {
-                method: 'PUT',
-                headers: {
-                  'Content-Type': targetMimeType,
-                  'Content-Length': String(sliceBuf.length),
-                  'Content-Range': `bytes ${range.start}-${range.end}/${totalUploadedBytes}`,
-                },
-                body: new Uint8Array(sliceBuf),
-              });
-
-              if (putResp.status === 200 || putResp.status === 201) {
-                const doneText = await putResp.text();
-                try {
-                  driveResultData = JSON.parse(doneText);
-                } catch {
-                  driveResultData = {};
-                }
-                break;
-              } else if (putResp.status !== 308) {
-                const errTxt = await putResp.text().catch(() => '');
-                throw new Error(
-                  `Gagal mengirim bagian video ke Google Drive (HTTP ${putResp.status}): ${errTxt.slice(0, 160)}`
-                );
-              }
-            }
-
-            const uploadedFileId =
-              typeof driveResultData.id === 'string' ? driveResultData.id : '';
-            const uploadedFileUrl = uploadedFileId
-              ? `https://drive.google.com/file/d/${uploadedFileId}/view?usp=drivesdk`
-              : '';
-
-            if (!uploadedFileUrl) {
-              throw new Error('Google Drive tidak mengembalikan ID file setelah upload selesai.');
-            }
-
-            const finalizeResp = await fetch(effectiveGasUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-              body: JSON.stringify({
-                action: 'finalizeUploadedDriveFile',
-                metadata: normalizedMeta,
-                fileId: uploadedFileId,
-                fileUrl: uploadedFileUrl,
-                folderPath: initParsed.folderPath || normalizedMeta.driveFolderPath,
-              }),
-            });
-            const finalizeText = await finalizeResp.text();
-            let finalizeResult = parseGasResponseJson(
-              finalizeText,
-              finalizeResp.ok,
-              finalizeResp.status
-            );
-
-            // Jika finalize gagal (misalnya skrip lama), tetap catat baris ke Spreadsheet menggunakan link Drive yang sudah terunggah
-            if (!finalizeResult.ok) {
-              const sheetOnlyResp = await fetch(effectiveGasUrl, {
+          // 1) Utamakan Resumable Upload langsung ke Google Drive untuk video besar (> 3 MB)
+          if (bgTotalBytes > 3 * 1024 * 1024) {
+            try {
+              const initResp = await fetch(bgGasUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                signal: AbortSignal.timeout(30_000),
                 body: JSON.stringify({
-                  action: 'uploadRecording',
-                  metadata: { ...normalizedMeta, driveFileUrl: uploadedFileUrl },
-                  videoBase64: '',
-                  mimeType: targetMimeType,
+                  action: 'initResumableDriveUpload',
+                  metadata: bgMeta,
+                  mimeType: bgMime,
+                  totalBytes: bgTotalBytes,
                 }),
               });
-              const sheetOnlyText = await sheetOnlyResp.text();
-              finalizeResult = parseGasResponseJson(
-                sheetOnlyText,
-                sheetOnlyResp.ok,
-                sheetOnlyResp.status
-              );
+              const initText = await initResp.text();
+              const initResult = parseGasResponseJson(initText, initResp.ok, initResp.status);
+              const initParsed = initResult.data || {};
+              const resumableUploadUrl =
+                initResult.ok && typeof initParsed.uploadUrl === 'string'
+                  ? initParsed.uploadUrl
+                  : '';
+
+              if (resumableUploadUrl) {
+                const alignedRanges = buildAlignedByteRanges(
+                  bgTotalBytes,
+                  DEFAULT_DRIVE_RESUMABLE_CHUNK_BYTES
+                );
+                let driveResultData: Record<string, unknown> = {};
+
+                for (const range of alignedRanges) {
+                  const sliceBuf = await readFileRange(range.start, range.end);
+                  const putResp = await fetch(resumableUploadUrl, {
+                    method: 'PUT',
+                    signal: AbortSignal.timeout(45_000),
+                    headers: {
+                      'Content-Type': bgMime,
+                      'Content-Length': String(sliceBuf.length),
+                      'Content-Range': `bytes ${range.start}-${range.end}/${bgTotalBytes}`,
+                    },
+                    body: new Uint8Array(sliceBuf),
+                  });
+
+                  if (putResp.status === 200 || putResp.status === 201) {
+                    const doneText = await putResp.text();
+                    try {
+                      driveResultData = JSON.parse(doneText);
+                    } catch {
+                      driveResultData = {};
+                    }
+                    break;
+                  } else if (putResp.status !== 308) {
+                    throw new Error(`Drive PUT HTTP ${putResp.status}`);
+                  }
+                }
+
+                const uploadedFileId =
+                  typeof driveResultData.id === 'string' ? driveResultData.id : '';
+                const uploadedFileUrl = uploadedFileId
+                  ? `https://drive.google.com/file/d/${uploadedFileId}/view?usp=drivesdk`
+                  : '';
+
+                if (uploadedFileUrl) {
+                  const finalizeResp = await fetch(bgGasUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    signal: AbortSignal.timeout(30_000),
+                    body: JSON.stringify({
+                      action: 'finalizeUploadedDriveFile',
+                      metadata: bgMeta,
+                      fileId: uploadedFileId,
+                      fileUrl: uploadedFileUrl,
+                      folderPath: initParsed.folderPath || bgMeta.driveFolderPath,
+                    }),
+                  });
+                  const finalizeText = await finalizeResp.text();
+                  let finalizeResult = parseGasResponseJson(
+                    finalizeText,
+                    finalizeResp.ok,
+                    finalizeResp.status
+                  );
+
+                  if (!finalizeResult.ok) {
+                    const sheetOnlyResp = await fetch(bgGasUrl, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                      signal: AbortSignal.timeout(30_000),
+                      body: JSON.stringify({
+                        action: 'uploadRecording',
+                        metadata: { ...bgMeta, driveFileUrl: uploadedFileUrl },
+                        videoBase64: '',
+                        mimeType: bgMime,
+                      }),
+                    });
+                    const sheetOnlyText = await sheetOnlyResp.text();
+                    finalizeResult = parseGasResponseJson(
+                      sheetOnlyText,
+                      sheetOnlyResp.ok,
+                      sheetOnlyResp.status
+                    );
+                  }
+
+                  const finalizeParsed = finalizeResult.data || {};
+                  if (finalizeResult.ok) {
+                    recordGasSchemaFromResponse(finalizeParsed);
+                  }
+                  const resolvedDriveUrl =
+                    String(finalizeParsed.fileUrl || uploadedFileUrl || '').trim();
+                  if (resolvedDriveUrl) {
+                    await syncUploadedRowToServerCache(resolvedDriveUrl);
+                  }
+                  return;
+                }
+              }
+            } catch {
+              // Jatuh ke fallback langsung Apps Script bila <= 30 MB
             }
+          }
 
-            if (!finalizeResult.ok) {
-              return res.status(502).json({
-                status: 'error',
-                message:
-                  finalizeResult.errorMessage ||
-                  'Video berhasil masuk ke Drive, tetapi gagal mencatat baris ke Google Spreadsheet.',
-              });
+          // 2) Fallback / video kecil <= 30 MB langsung via Apps Script
+          if (bgTotalBytes <= 30 * 1024 * 1024) {
+            const fullBase64 = (await fs.promises.readFile(bgFilePath)).toString('base64');
+            const gasResp = await fetch(bgGasUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              signal: AbortSignal.timeout(60_000),
+              body: JSON.stringify({
+                action: 'uploadRecording',
+                metadata: bgMeta,
+                videoBase64: fullBase64,
+                mimeType: bgMime,
+              }),
+            });
+            const gasText = await gasResp.text();
+            const parsedRes = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+            if (parsedRes.ok && parsedRes.data) {
+              recordGasSchemaFromResponse(parsedRes.data);
+              const resolvedUrl = String(parsedRes.data.fileUrl || '').trim();
+              if (resolvedUrl) {
+                await syncUploadedRowToServerCache(resolvedUrl);
+              }
             }
-
-            const finalizeParsed = finalizeResult.data || {};
-            recordGasSchemaFromResponse(finalizeParsed);
-            const resolvedFileUrl =
-              String(finalizeParsed.fileUrl || uploadedFileUrl || '').trim();
-            await syncUploadedRowToServerCache(resolvedFileUrl);
-
-            return res.json({
-              status: 'ok',
-              chunked: true,
-              uploadedBytes: totalUploadedBytes,
-              fileId: finalizeParsed.fileId || uploadedFileId,
-              fileUrl: resolvedFileUrl,
-              folderPath:
-                finalizeParsed.folderPath ||
-                initParsed.folderPath ||
-                normalizedMeta.driveFolderPath,
-              previousVideoUrl: finalizeParsed.previousVideoUrl || '',
-            });
-          } else {
-            resumableErrorMsg = initResult.errorMessage || '';
           }
-        } catch (resumableErr) {
-          resumableErrorMsg =
-            resumableErr instanceof Error
-              ? resumableErr.message
-              : 'Upload bertahap Google Drive gagal.';
+        } catch {
+          // Video tetap aman tersimpan & bisa diputar dari server lokal
         }
-
-        // Fallback otomatis ke uploadRecording langsung via Apps Script untuk video <= 30 MB
-        if (totalUploadedBytes <= 30 * 1024 * 1024) {
-          const buffers = await Promise.all(
-            chunkPaths.map((p) => fs.promises.readFile(p))
-          );
-          const mergedBase64 = Buffer.concat(buffers).toString('base64');
-          const fallbackResp = await fetch(effectiveGasUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({
-              action: 'uploadRecording',
-              metadata: normalizedMeta,
-              videoBase64: mergedBase64,
-              mimeType: targetMimeType,
-            }),
-          });
-          const fallbackText = await fallbackResp.text();
-          const fallbackResult = parseGasResponseJson(
-            fallbackText,
-            fallbackResp.ok,
-            fallbackResp.status
-          );
-          if (!fallbackResult.ok) {
-            return res.status(502).json({
-              status: 'error',
-              message:
-                fallbackResult.errorMessage ||
-                resumableErrorMsg ||
-                'Gagal mengunggah video ke Google Drive melalui Apps Script.',
-            });
-          }
-          const fallbackParsed = fallbackResult.data || {};
-          recordGasSchemaFromResponse(fallbackParsed);
-          const resolvedFallbackUrl = String(fallbackParsed.fileUrl || '').trim();
-          await syncUploadedRowToServerCache(resolvedFallbackUrl);
-
-          return res.json({
-            status: 'ok',
-            chunked: true,
-            uploadedBytes: totalUploadedBytes,
-            fileId: fallbackParsed.fileId || '',
-            fileUrl: resolvedFallbackUrl,
-            folderPath: fallbackParsed.folderPath || normalizedMeta.driveFolderPath,
-            previousVideoUrl: fallbackParsed.previousVideoUrl || '',
-          });
-        }
-
-        return res.status(502).json({
-          status: 'error',
-          message:
-            resumableErrorMsg ||
-            'Skrip Google Apps Script perlu diperbarui ke template terbaru agar mendukung upload video besar (>30 MB) secara bertahap.',
-        });
-      }
-
-      const response = await fetch(effectiveGasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'uploadRecording',
-          metadata: normalizedMeta,
-          videoBase64: cleanInlineVideoBase64,
-          mimeType: targetMimeType,
-        }),
-      });
-
-      const text = await response.text();
-      const parsedResult = parseGasResponseJson(text, response.ok, response.status);
-      if (!parsedResult.ok) {
-        return res.status(502).json({
-          status: 'error',
-          message:
-            parsedResult.errorMessage ||
-            'Gagal mengunggah video ke Google Drive & Spreadsheet.',
-        });
-      }
-
-      const parsed = parsedResult.data || {};
-      recordGasSchemaFromResponse(parsed);
-      const resolvedFileUrl = String(parsed.fileUrl || '').trim();
-      await syncUploadedRowToServerCache(resolvedFileUrl);
+      })();
 
       return res.json({
         status: 'ok',
-        fileId: parsed.fileId || '',
-        fileUrl: resolvedFileUrl,
-        folderPath: parsed.folderPath || metadata?.driveFolderPath,
-        previousVideoUrl: parsed.previousVideoUrl || '',
+        chunked: hasChunkedUpload,
+        uploadedBytes: totalUploadedBytes,
+        fileId: localVideoId,
+        fileUrl: immediateVideoUrl,
+        folderPath: normalizedMeta.driveFolderPath,
+        previousVideoUrl: String(normalizedMeta.previousVideoUrl || ''),
+        backgroundDriveSync: true,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Gagal unggah ke Google Apps Script';
+      const message = error instanceof Error ? error.message : 'Gagal menyimpan video rekaman.';
       return res.status(502).json({ status: 'error', message });
     } finally {
       if (chunkDir) cleanupChunkDir(chunkDir);
     }
+  });
+
+  app.get('/api/recordings/video/:id', (req, res) => {
+    const safeId = String(req.params.id || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId) {
+      return res.status(400).json({ status: 'error', message: 'ID video tidak valid.' });
+    }
+    const mp4Path = path.join(PACKING_VIDEO_TMP_ROOT, `${safeId}.mp4`);
+    const webmPath = path.join(PACKING_VIDEO_TMP_ROOT, `${safeId}.webm`);
+    if (fs.existsSync(mp4Path)) {
+      res.setHeader('Content-Type', 'video/mp4');
+      return res.sendFile(mp4Path);
+    }
+    if (fs.existsSync(webmPath)) {
+      res.setHeader('Content-Type', 'video/webm');
+      return res.sendFile(webmPath);
+    }
+    return res.status(404).json({ status: 'error', message: 'Video rekaman tidak ditemukan.' });
   });
   // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Upload Video Bertahap (Chunked Upload)]
 

@@ -1047,25 +1047,56 @@ export function evaluateLocalOcrPackingResult(
     });
   }
 
-  const comparison = evaluatePackingComparison(knownLabelItems, parsed.detectedItems, {
+  // Untuk produk One Size: bila nama produk DAN warna sudah persis cocok dengan item One Size di POS
+  // dan kamera belum membaca teks ukuran ("one size" sering tipis/miring di tepi stiker),
+  // lengkapi ukuran sebagai "One Size" selama tidak ada varian ukuran lain untuk produk+warna tsb.
+  const enrichedDetectedItems = parsed.detectedItems.map((det) => {
+    const hasSize = Boolean(det.size && det.size.trim());
+    const hasColor = Boolean(det.color && det.color.trim() && det.color.trim() !== '-');
+    if (hasSize || !hasColor || knownLabelItems.length === 0) return det;
+
+    const matchingSameVariant = knownLabelItems.filter(
+      (lbl) =>
+        productNamesMatch(lbl.productName, det.productName) &&
+        normalizeColorName(lbl.color) === normalizeColorName(det.color)
+    );
+    if (
+      matchingSameVariant.length > 0 &&
+      matchingSameVariant.every(
+        (lbl) =>
+          normalizeSizeName(lbl.size || lbl.color || lbl.notes || '') === 'onesize'
+      )
+    ) {
+      return { ...det, size: 'One Size' };
+    }
+    return det;
+  });
+
+  const comparison = evaluatePackingComparison(knownLabelItems, enrichedDetectedItems, {
     isUnclear: false,
     autoCheck: Boolean(options?.autoCheck),
   });
 
   // Cegah false-mismatch: jika NAMA PRODUK sudah COCOK dengan pesanan POS dan SEMUA mismatch
-  // hanya disebabkan kolom warna/ukuran yang belum terbaca ('-'), anggap 'unclear' agar kamera
-  // lanjut memfokuskan bacaan tanpa memicu alarm merah palsu!
+  // hanya disebabkan kolom warna/ukuran yang belum terbaca ('-' atau '<NamaProduk>: -'),
+  // anggap 'unclear' agar kamera lanjut memfokuskan bacaan tanpa memicu alarm merah palsu!
   // Sebaliknya, jika nama produk BERBEDA ATAU warna/ukuran yang terbaca BERBEDA, tetap langsung nyalakan alarm merah.
   if (comparison.status === 'mismatch' && knownLabelItems.length > 0) {
-    const allNamesMatchPos = parsed.detectedItems.every((det) =>
+    const allNamesMatchPos = enrichedDetectedItems.every((det) =>
       knownLabelItems.some((lbl) => productNamesMatch(lbl.productName, det.productName))
     );
+    const isUnreadDetectedValue = (val: string | undefined): boolean => {
+      const trimmed = String(val || '').trim();
+      if (!trimmed || trimmed === '-') return true;
+      // Pada pesanan multi-produk, formatnya bisa "<Nama Produk>: -"
+      return /:\s*-$/.test(trimmed);
+    };
     const allMismatchesAreUnread =
       comparison.mismatches.length > 0 &&
       comparison.mismatches.every(
         (m) =>
           (m.field === 'color' || m.field === 'size') &&
-          (!m.detectedValue || m.detectedValue.trim() === '-' || m.detectedValue.trim() === '')
+          isUnreadDetectedValue(m.detectedValue)
       );
     if (allNamesMatchPos && allMismatchesAreUnread) {
       return evaluatePackingComparison(knownLabelItems, [], {

@@ -20,6 +20,8 @@ import {
   Loader2,
   ChevronLeft,
   ChevronRight,
+  Flashlight,
+  FlashlightOff,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -56,6 +58,8 @@ import {
   getTargetCameraDimensions,
   getTargetVideoBitrate,
   isIOSDevice,
+  isCameraTorchSupported,
+  setCameraTorch,
 } from '../utils/hardware';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
 import { SourceBadge } from './SourceBadge';
@@ -200,6 +204,8 @@ export const ReturView: React.FC<ReturViewProps> = ({
   const [manualError, setManualError] = useState('');
   const manualInputRef = useRef<HTMLInputElement | null>(null);
   const [barcodeCameraReady, setBarcodeCameraReady] = useState(false);
+  const [barcodeTorchSupported, setBarcodeTorchSupported] = useState(false);
+  const [barcodeTorchEnabled, setBarcodeTorchEnabled] = useState(false);
   const [barcodeCameraError, setBarcodeCameraError] = useState<string | null>(null);
   const [barcodeCameraRetry, setBarcodeCameraRetry] = useState(0);
 
@@ -594,6 +600,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
         }
         void applyContinuousAutofocus(stream);
         barcodeStreamRef.current = stream;
+        if (!cancelled) {
+          setBarcodeTorchSupported(isCameraTorchSupported(stream));
+          setBarcodeTorchEnabled(false);
+        }
         if (barcodeVideoRef.current) {
           barcodeVideoRef.current.setAttribute('playsinline', 'true');
           barcodeVideoRef.current.setAttribute('webkit-playsinline', 'true');
@@ -758,12 +768,22 @@ export const ReturView: React.FC<ReturViewProps> = ({
       cancelled = true;
       if (scanTimer !== null) window.clearInterval(scanTimer);
       if (worker) worker.terminate();
+      setBarcodeTorchSupported(false);
+      setBarcodeTorchEnabled(false);
       if (barcodeStreamRef.current) {
         barcodeStreamRef.current.getTracks().forEach((t) => t.stop());
         barcodeStreamRef.current = null;
       }
     };
   }, [viewMode, cameraBoxMode, barcodeCameraRetry, settings.enableSound]);
+
+  const handleToggleBarcodeTorch = useCallback(async () => {
+    const nextState = !barcodeTorchEnabled;
+    const ok = await setCameraTorch(barcodeStreamRef.current, nextState);
+    if (ok) {
+      setBarcodeTorchEnabled(nextState);
+    }
+  }, [barcodeTorchEnabled]);
 
   // Dukungan scanner barcode fisik USB (keyboard wedge) saat di layar awal Retur
   useEffect(() => {
@@ -2349,16 +2369,40 @@ export const ReturView: React.FC<ReturViewProps> = ({
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    data-testid="retur-close-fullscreen-scanner-btn"
-                    aria-label="Tutup kamera"
-                    onClick={handleCloseFullscreenScan}
-                    className="h-11 px-4 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 active:bg-neutral-800 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
-                  >
-                    <X className="w-4 h-4" />
-                    <span>Tutup</span>
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {barcodeTorchSupported && (
+                      <button
+                        type="button"
+                        data-testid="retur-torch-btn"
+                        aria-label={
+                          barcodeTorchEnabled ? 'Matikan senter' : 'Nyalakan senter'
+                        }
+                        aria-pressed={barcodeTorchEnabled}
+                        onClick={() => void handleToggleBarcodeTorch()}
+                        className={`h-11 w-11 rounded-xl backdrop-blur-md border inline-flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                          barcodeTorchEnabled
+                            ? 'bg-amber-400/95 border-amber-200 text-neutral-950 shadow-lg'
+                            : 'bg-neutral-950/85 hover:bg-neutral-900 border-white/25 text-white'
+                        }`}
+                      >
+                        {barcodeTorchEnabled ? (
+                          <Flashlight className="w-4 h-4" />
+                        ) : (
+                          <FlashlightOff className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="retur-close-fullscreen-scanner-btn"
+                      aria-label="Tutup kamera"
+                      onClick={handleCloseFullscreenScan}
+                      className="h-11 px-4 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 active:bg-neutral-800 backdrop-blur-md border border-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                      <span>Tutup</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
