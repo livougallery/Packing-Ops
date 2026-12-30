@@ -238,12 +238,24 @@ export function createTimestampedRecordingStream(params: {
 
     const v = getActiveVideo();
     if (v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
-      const target = resolveDimensions();
-      if (canvas.width !== target.w || canvas.height !== target.h) {
-        canvas.width = target.w;
-        canvas.height = target.h;
+      // Kunci dimensi canvas selama rekaman aktif agar rotasi HP (portrait <-> landscape)
+      // di tengah rekaman tidak memutus / merusak stream encoder MediaRecorder (H.264/VP8).
+      const cw = canvas.width;
+      const ch = canvas.height;
+      const vw = v.videoWidth;
+      const vh = v.videoHeight;
+      if (Math.abs(vw / vh - cw / ch) < 0.05) {
+        ctx.drawImage(v, 0, 0, cw, ch);
+      } else {
+        ctx.fillStyle = '#09090b';
+        ctx.fillRect(0, 0, cw, ch);
+        const fitScale = Math.min(cw / vw, ch / vh);
+        const drawW = Math.round(vw * fitScale);
+        const drawH = Math.round(vh * fitScale);
+        const drawX = Math.round((cw - drawW) / 2);
+        const drawY = Math.round((ch - drawH) / 2);
+        ctx.drawImage(v, drawX, drawY, drawW, drawH);
       }
-      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
     } else {
       ctx.fillStyle = '#09090b';
       ctx.fillRect(0, 0, canvas.width, canvas.height);

@@ -55,17 +55,18 @@ const SUPPORTED_WASM_FORMATS: ReaderOptions['formats'] = [
   'PDF417',
 ];
 
-// Pass 1: Super cepat (~20-40ms di iPhone) — langsung kunci barcode jelas tanpa buang waktu invert/rotate
+// Pass 1: Super cepat (~20-45ms di iPhone/Android) — tryRotate: true langsung aktif agar barcode
+// pada posisi HP LANDSCAPE maupun label miring/vertikal 90° langsung terbaca di Pass 1 tanpa menunggu Pass 2!
 const WASM_FAST_OPTIONS: ReaderOptions = {
   formats: SUPPORTED_WASM_FORMATS,
   tryHarder: false,
-  tryRotate: false,
+  tryRotate: true,
   tryInvert: false,
   tryDownscale: true,
   maxNumberOfSymbols: 2,
 };
 
-// Pass 2: Deep pass (dipanggil hanya jika Pass 1 kosong) — mendukung barcode miring/terbalik/kecil
+// Pass 2: Deep pass (dipanggil hanya jika Pass 1 kosong) — mendukung barcode sangat kecil/buram/miring
 const WASM_DEEP_OPTIONS: ReaderOptions = {
   formats: SUPPORTED_WASM_FORMATS,
   tryHarder: true,
@@ -76,11 +77,11 @@ const WASM_DEEP_OPTIONS: ReaderOptions = {
 };
 
 // Mode multi-barcode (untuk Smart Re-Scan Stop pada label Shopee Instant yang punya 1D + QR sekaligus)
-// Pass 1 tanpa rotasi (~25ms) agar tetap ringan saat rekaman berjalan; Pass 2 (WASM_DEEP_OPTIONS) otomatis menangani rotasi bila perlu.
+// tryRotate: true aktif di Pass 1 agar rescan selesai di posisi HP landscape tetap secepat portrait.
 const WASM_MULTI_FAST_OPTIONS: ReaderOptions = {
   formats: SUPPORTED_WASM_FORMATS,
   tryHarder: false,
-  tryRotate: false,
+  tryRotate: true,
   tryInvert: false,
   tryDownscale: true,
   maxNumberOfSymbols: 4,
@@ -150,13 +151,28 @@ function decodeWithJsFallback(
     const reader = getJsFallbackReader();
     const source = new RGBLuminanceSource(luminances, width, height);
     const bitmap = new BinaryBitmap(new HybridBinarizer(source));
-    const result = reader.decode(bitmap);
-    const text = result?.getText()?.trim();
-    if (text) {
-      return {
-        code: text,
-        format: String(result.getBarcodeFormat()),
-      };
+    try {
+      const result = reader.decode(bitmap);
+      const text = result?.getText()?.trim();
+      if (text) {
+        return {
+          code: text,
+          format: String(result.getBarcodeFormat()),
+        };
+      }
+    } catch {
+      // Coba rotasi 90° untuk barcode vertikal / posisi HP landscape
+      if (bitmap.isRotateSupported()) {
+        const rotatedBitmap = bitmap.rotateCounterClockwise();
+        const rotatedResult = reader.decode(rotatedBitmap);
+        const rotatedText = rotatedResult?.getText()?.trim();
+        if (rotatedText) {
+          return {
+            code: rotatedText,
+            format: String(rotatedResult.getBarcodeFormat()),
+          };
+        }
+      }
     }
   } catch {
     // Tidak ada barcode terbaca pada frame ini
@@ -196,88 +212,98 @@ function scoreShippingBarcodeCandidate(text: string, format?: string): number {
 }
 
 self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
-  const { id, width, height, buffer, fastMode } = event.data;
-  if (!buffer || width <= 0 || height <= 0) {
-    self.postMessage({
-      id,
-      code: null,
-      codes: [],
-      engine: wasmDisabled ? 'worker-js' : 'worker-wasm',
-    } satisfies ScanFrameWorkerResponse);
-    return;
-  }
+  const reqId = event?.data?.id ?? 0;
+  try {
+    const { id, width, height, buffer, fastMode } = event.data;
+    if (!buffer || width <= 0 || height <= 0) {
+      self.postMessage({
+        id,
+        code: null,
+        codes: [],
+        engine: wasmDisabled ? 'worker-js' : 'worker-wasm',
+      } satisfies ScanFrameWorkerResponse);
+      return;
+    }
 
-  const rgba = new Uint8ClampedArray(buffer);
+    const rgba = new Uint8ClampedArray(buffer);
 
-  if (!wasmDisabled && typeof ImageData !== 'undefined') {
-    try {
-      ensureWasmConfigured();
-      const imageData = new ImageData(rgba, width, height);
+    if (!wasmDisabled && typeof ImageData !== 'undefined') {
+      try {
+        ensureWasmConfigured();
+        const imageData = new ImageData(rgba, width, height);
 
-      // Pass 1: Ultra-cepat untuk kunci instan
-      let results = await readBarcodes(
-        imageData,
-        fastMode ? WASM_FAST_OPTIONS : WASM_MULTI_FAST_OPTIONS
-      );
+        // Pass 1: Ultra-cepat untuk kunci instan
+        let results = await readBarcodes(
+          imageData,
+          fastMode ? WASM_FAST_OPTIONS : WASM_MULTI_FAST_OPTIONS
+        );
 
-      let validResults = (results || []).filter(
-        (r) =>
-          r &&
-          r.isValid !== false &&
-          typeof r.text === 'string' &&
-          r.text.trim().length > 0
-      );
-
-      // Pass 2: Deep pass (rotasi + tryHarder) hanya bila Pass 1 belum menemukan barcode
-      if (validResults.length === 0) {
-        results = await readBarcodes(imageData, WASM_DEEP_OPTIONS);
-        validResults = (results || []).filter(
+        let validResults = (results || []).filter(
           (r) =>
             r &&
             r.isValid !== false &&
             typeof r.text === 'string' &&
             r.text.trim().length > 0
         );
-      }
 
-      if (validResults.length > 0) {
-        const sorted = [...validResults].sort(
-          (a, b) =>
-            scoreShippingBarcodeCandidate(b.text, b.format) -
-            scoreShippingBarcodeCandidate(a.text, a.format)
-        );
-        const uniqueCodes = Array.from(
-          new Set(sorted.map((r) => r.text.trim()).filter(Boolean))
-        );
-        const primary = sorted[0];
+        // Pass 2: Deep pass (rotasi + tryHarder) hanya bila Pass 1 belum menemukan barcode
+        if (validResults.length === 0) {
+          results = await readBarcodes(imageData, WASM_DEEP_OPTIONS);
+          validResults = (results || []).filter(
+            (r) =>
+              r &&
+              r.isValid !== false &&
+              typeof r.text === 'string' &&
+              r.text.trim().length > 0
+          );
+        }
+
+        if (validResults.length > 0) {
+          const sorted = [...validResults].sort(
+            (a, b) =>
+              scoreShippingBarcodeCandidate(b.text, b.format) -
+              scoreShippingBarcodeCandidate(a.text, a.format)
+          );
+          const uniqueCodes = Array.from(
+            new Set(sorted.map((r) => r.text.trim()).filter(Boolean))
+          );
+          const primary = sorted[0];
+          self.postMessage({
+            id,
+            code: primary.text.trim(),
+            codes: uniqueCodes,
+            format: primary.format,
+            engine: 'worker-wasm',
+          } satisfies ScanFrameWorkerResponse);
+          return;
+        }
+
         self.postMessage({
           id,
-          code: primary.text.trim(),
-          codes: uniqueCodes,
-          format: primary.format,
+          code: null,
+          codes: [],
           engine: 'worker-wasm',
         } satisfies ScanFrameWorkerResponse);
         return;
+      } catch {
+        wasmDisabled = true;
       }
-
-      self.postMessage({
-        id,
-        code: null,
-        codes: [],
-        engine: 'worker-wasm',
-      } satisfies ScanFrameWorkerResponse);
-      return;
-    } catch {
-      wasmDisabled = true;
     }
-  }
 
-  const jsMatch = decodeWithJsFallback(rgba, width, height);
-  self.postMessage({
-    id,
-    code: jsMatch ? jsMatch.code : null,
-    codes: jsMatch ? [jsMatch.code] : [],
-    format: jsMatch?.format,
-    engine: 'worker-js',
-  } satisfies ScanFrameWorkerResponse);
+    const jsMatch = decodeWithJsFallback(rgba, width, height);
+    self.postMessage({
+      id,
+      code: jsMatch ? jsMatch.code : null,
+      codes: jsMatch ? [jsMatch.code] : [],
+      format: jsMatch?.format,
+      engine: 'worker-js',
+    } satisfies ScanFrameWorkerResponse);
+  } catch {
+    self.postMessage({
+      id: reqId,
+      code: null,
+      codes: [],
+      engine: 'worker-js',
+    } satisfies ScanFrameWorkerResponse);
+  }
 };

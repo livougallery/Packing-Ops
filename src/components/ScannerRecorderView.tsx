@@ -69,6 +69,7 @@ import {
   hasRequiredNativeBarcodeFormats,
   evaluateConsecutiveBarcodeRead,
   isHighConfidenceShippingBarcode,
+  detectNumberTypeByPola,
   classifyCameraStartupError,
   buildTodaysSuccessfulPackagesList,
   getWibDateTimeParts,
@@ -77,6 +78,7 @@ import {
   isDirectPlayableVideoUrl,
   getPrimaryRecordingIdentifier,
 } from '../utils/packingLogic';
+import { computeBarcodeScanCropRect } from '../utils/barcodeScanCrop';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
 import {
   isIOSDevice,
@@ -406,6 +408,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   // Web Worker & canvas ekstraksi frame penuh untuk scanner lintas browser (Safari iPhone & PWA)
   const scanWorkerRef = useRef<Worker | null>(null);
   const scanWorkerBusyRef = useRef<boolean>(false);
+  const scanWorkerBusySinceRef = useRef<number>(0);
   const scanCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const consecutiveReadRef = useRef<ConsecutiveReadState | null>(null);
 
@@ -2005,6 +2008,11 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const isCameraOverlayActive =
     isRecording || cameraBoxMode === 'scan' || cameraBoxMode === 'countdown';
 
+  const polaRowsRef = useRef(polaRows);
+  useEffect(() => {
+    polaRowsRef.current = polaRows;
+  }, [polaRows]);
+
   /**
    * Inisialisasi Satu Kamera Belakang Bersama (facingMode: 'environment') & Pemindai Barcode
    * - Kamera tidak dibuka di tampilan awal ('idle' / 'manual'), baru aktif saat Scan Mulai / Hitung Mundur / Rekam.
@@ -2047,6 +2055,16 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       'visibilitychange',
       handleVisibilityOrTrackRecovery
     );
+
+    const handleOrientationFocusReset = () => {
+      if (!isMounted) return;
+      window.setTimeout(() => {
+        if (isMounted && mediaStreamRef.current) {
+          void applyContinuousAutofocus(mediaStreamRef.current);
+        }
+      }, 250);
+    };
+    window.addEventListener('orientationchange', handleOrientationFocusReset);
 
     async function initCameraAndScanner() {
       setCameraReady(false);
@@ -2116,13 +2134,21 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         type NativeBarcodeDetectorCtor = {
           new (opts?: { formats: string[] }): {
             detect: (
-              source: HTMLVideoElement
+              source: CanvasImageSource
             ) => Promise<Array<{ rawValue: string }>>;
           };
           getSupportedFormats?: () => Promise<string[]>;
         };
         const win = window as unknown as {
           BarcodeDetector?: NativeBarcodeDetectorCtor;
+        };
+
+        const isFastConfirmBarcode = (raw: string): boolean => {
+          const clean = String(raw || '').trim();
+          if (clean.length < 6) return false;
+          if (isHighConfidenceShippingBarcode(clean)) return true;
+          const byPola = detectNumberTypeByPola(clean, polaRowsRef.current);
+          return byPola === 'nomorOrder' || byPola === 'nomorResi';
         };
 
         let useNativeFastPath = false;
@@ -2146,8 +2172,16 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             formats: [...REQUIRED_BARCODE_FORMATS],
           });
           let nativeBusy = false;
+          let nativeTick = 0;
+          const nativeCropCanvas =
+            scanCanvasRef.current || document.createElement('canvas');
+          scanCanvasRef.current = nativeCropCanvas;
+          const nativeCropCtx = nativeCropCanvas.getContext('2d', {
+            willReadFrequently: false,
+          });
 
-          // ~15 pembacaan per detik (65ms) di seluruh frame video
+          // ~20 pembacaan per detik (50ms); saat posisi HP LANDSCAPE bergantian antara
+          // full-frame dan crop tengah 1:1 agar barcode 1D terbaca instan tanpa harus diputar ke portrait!
           scanIntervalTimer = window.setInterval(async () => {
             if (
               nativeBusy ||
@@ -2162,7 +2196,43 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             }
             nativeBusy = true;
             try {
-              const results = await detector.detect(videoPreviewRef.current);
+              const v = videoPreviewRef.current;
+              const vw = v.videoWidth || 0;
+              const vh = v.videoHeight || 0;
+              const useLandscapeCenterZoom =
+                vw > vh && nativeCropCtx && nativeTick % 2 === 1;
+              nativeTick += 1;
+
+              let detectSource: CanvasImageSource = v;
+              if (useLandscapeCenterZoom) {
+                const roi = computeBarcodeScanCropRect(
+                  vw,
+                  vh,
+                  0,
+                  isRecordingRef.current ? 'recording' : 'scan'
+                );
+                if (
+                  nativeCropCanvas.width !== roi.srcW ||
+                  nativeCropCanvas.height !== roi.srcH
+                ) {
+                  nativeCropCanvas.width = roi.srcW;
+                  nativeCropCanvas.height = roi.srcH;
+                }
+                nativeCropCtx.drawImage(
+                  v,
+                  roi.srcX,
+                  roi.srcY,
+                  roi.srcW,
+                  roi.srcH,
+                  0,
+                  0,
+                  roi.srcW,
+                  roi.srcH
+                );
+                detectSource = nativeCropCanvas;
+              }
+
+              const results = await detector.detect(detectSource);
               const allDetected = (results || [])
                 .map((r) => String(r.rawValue || '').trim())
                 .filter(Boolean);
@@ -2173,7 +2243,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               if (detectedRaw) {
                 if (
                   !isRecordingRef.current &&
-                  isHighConfidenceShippingBarcode(detectedRaw)
+                  isFastConfirmBarcode(detectedRaw)
                 ) {
                   if (!firstCandidateFrameRef.current) {
                     firstCandidateFrameRef.current = captureLiveCameraFrame();
@@ -2207,7 +2277,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             } finally {
               nativeBusy = false;
             }
-          }, 65);
+          }, 50);
         } else {
           // 2. Jalur lintas browser untuk Safari iPhone & PWA: Web Worker zxing-wasm (+ fallback @zxing/library JS)
           setScannerEngine('worker-wasm');
@@ -2239,7 +2309,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             if (resp.code) {
               if (
                 !isRecordingRef.current &&
-                isHighConfidenceShippingBarcode(resp.code)
+                isFastConfirmBarcode(resp.code)
               ) {
                 if (!firstCandidateFrameRef.current) {
                   firstCandidateFrameRef.current = captureLiveCameraFrame();
@@ -2281,8 +2351,17 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             willReadFrequently: true,
           });
 
-          // ~16 pembacaan per detik (60ms), bergantian center-crop ROI (super cepat untuk barcode di viewfinder) & full-frame
+          // ~22 pembacaan per detik (45ms) dengan crop adaptif Portrait & Landscape (1:1 sharpness di landscape!)
           scanIntervalTimer = window.setInterval(() => {
+            if (
+              scanWorkerBusyRef.current &&
+              scanWorkerBusySinceRef.current > 0 &&
+              Date.now() - scanWorkerBusySinceRef.current > 1800
+            ) {
+              // Watchdog: buka kunci jika worker kehilangan respons pada Safari iOS
+              scanWorkerBusyRef.current = false;
+              scanWorkerBusySinceRef.current = 0;
+            }
             if (
               scanWorkerBusyRef.current ||
               !scanWorkerRef.current ||
@@ -2303,45 +2382,13 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             if (!vw || !vh) return;
 
             const isScanningStart = !isRecordingRef.current;
-            const recCropSlot = frameRequestCounter % 3;
-            let srcX = 0;
-            let srcY = 0;
-            let srcW = vw;
-            let srcH = vh;
-            let maxDim = 720;
-
-            if (isScanningStart) {
-              const useCenterCrop = frameRequestCounter % 2 === 1;
-              if (useCenterCrop) {
-                srcX = Math.round(vw * 0.08);
-                srcY = Math.round(vh * 0.19);
-                srcW = Math.round(vw * 0.84);
-                srcH = Math.round(vh * 0.62);
-              }
-              maxDim = 760;
-            } else {
-              // Saat merekam: bergantian Full-Frame 1120px, Center ROI 960px, & Upper-Wide ROI 960px
-              // agar barcode 1D pada label penuh (Shopee/GrabExpress/SPX) terbaca cepat & tajam saat scan ulang selesai!
-              if (recCropSlot === 1) {
-                srcX = Math.round(vw * 0.08);
-                srcY = Math.round(vh * 0.18);
-                srcW = Math.round(vw * 0.84);
-                srcH = Math.round(vh * 0.64);
-                maxDim = 960;
-              } else if (recCropSlot === 2) {
-                srcX = Math.round(vw * 0.04);
-                srcY = Math.round(vh * 0.06);
-                srcW = Math.round(vw * 0.92);
-                srcH = Math.round(vh * 0.58);
-                maxDim = 960;
-              } else {
-                maxDim = 1120;
-              }
-            }
-
-            const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
-            const scanW = Math.max(160, Math.round(srcW * scale));
-            const scanH = Math.max(160, Math.round(srcH * scale));
+            const { srcX, srcY, srcW, srcH, scanW, scanH } =
+              computeBarcodeScanCropRect(
+                vw,
+                vh,
+                frameRequestCounter,
+                isScanningStart ? 'scan' : 'recording'
+              );
 
             if (
               offscreenCanvas.width !== scanW ||
@@ -2366,6 +2413,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               const imgData = offscreenCtx.getImageData(0, 0, scanW, scanH);
               frameRequestCounter += 1;
               scanWorkerBusyRef.current = true;
+              scanWorkerBusySinceRef.current = Date.now();
               const reqPayload: ScanFrameWorkerRequest = {
                 id: frameRequestCounter,
                 width: scanW,
@@ -2378,8 +2426,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               ]);
             } catch {
               scanWorkerBusyRef.current = false;
+              scanWorkerBusySinceRef.current = 0;
             }
-          }, 60);
+          }, 45);
         }
       } catch (err) {
         if (!isMounted) return;
@@ -2406,6 +2455,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         'visibilitychange',
         handleVisibilityOrTrackRecovery
       );
+      window.removeEventListener('orientationchange', handleOrientationFocusReset);
       if (scanIntervalTimer !== null) {
         window.clearInterval(scanIntervalTimer);
       }
@@ -2918,8 +2968,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               data-testid="camera-active-scan-panel"
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
-              {/* Scrim Atas: Status Scan + Tombol Tutup (aman di bawah Dynamic Island / notch iPhone) */}
-              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 pointer-events-auto">
+              {/* Scrim Atas: Status Scan + Tombol Tutup (aman di bawah Dynamic Island / notch iPhone & kompak saat landscape) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 landscape:pt-3 landscape:pb-3 pointer-events-auto">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-3">
                   <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white">
                     <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />
@@ -2965,9 +3015,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                 </div>
               </div>
 
-              {/* Bingkai Panduan Scan di Tengah */}
-              <div className="flex-1 flex items-center justify-center px-8">
-                <div className="relative w-full max-w-[280px] aspect-[4/3] rounded-2xl border border-white/20">
+              {/* Bingkai Panduan Scan di Tengah (adaptif Portrait & Landscape agar selaras dengan area baca) */}
+              <div className="flex-1 min-h-0 flex items-center justify-center px-8 landscape:px-12">
+                <div className="relative w-full max-w-[280px] aspect-[4/3] landscape:max-w-[440px] landscape:h-[48dvh] landscape:aspect-auto rounded-2xl border border-white/20">
                   <span className="absolute -top-0.5 -left-0.5 w-7 h-7 border-t-3 border-l-3 border-orange-500 rounded-tl-xl" />
                   <span className="absolute -top-0.5 -right-0.5 w-7 h-7 border-t-3 border-r-3 border-orange-500 rounded-tr-xl" />
                   <span className="absolute -bottom-0.5 -left-0.5 w-7 h-7 border-b-3 border-l-3 border-orange-500 rounded-bl-xl" />
@@ -2976,8 +3026,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               </div>
 
               {/* Scrim Bawah: Keterangan Otomatis + Fallback Input Manual */}
-              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] pointer-events-auto">
-                <div className="max-w-md mx-auto w-full flex flex-col items-center gap-3">
+              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] landscape:pt-2 landscape:pb-3 pointer-events-auto">
+                <div className="max-w-md landscape:max-w-2xl mx-auto w-full flex flex-col items-center gap-3 landscape:flex-row landscape:justify-center landscape:gap-4">
                   <p className="text-xs text-neutral-200 text-center font-medium">
                     Resi, nomor order, dan produk dari POS Pancake dimuat otomatis
                   </p>
@@ -2985,7 +3035,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     type="button"
                     data-testid="scanner-switch-manual-btn"
                     onClick={handleOpenManualBox}
-                    className="h-11 px-5 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 border border-white/20 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                    className="h-11 px-5 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 border border-white/20 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors shrink-0 whitespace-nowrap"
                   >
                     <Keyboard className="w-4 h-4 text-orange-400" />
                     <span>Input Manual</span>
@@ -3096,8 +3146,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               data-testid="camera-recording-panel"
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
-              {/* Scrim Atas: Timer REC + Label Perangkat + Pengingat + Alert Ketidaksesuaian (aman di bawah Dynamic Island iPhone) */}
-              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5">
+              {/* Scrim Atas: Timer REC + Label Perangkat + Pengingat + Alert Ketidaksesuaian (aman di bawah Dynamic Island iPhone & ringkas saat landscape) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5 landscape:pt-2.5 landscape:pb-2 landscape:space-y-1.5">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div
                     data-testid="rec-timer-badge"
@@ -3225,7 +3275,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     data-testid="recording-mismatch-alert-overlay"
                     role="alert"
                     aria-live="assertive"
-                    className="pointer-events-auto max-w-md mx-auto w-full rounded-2xl bg-neutral-950/92 backdrop-blur-md border-2 border-red-500 text-white p-3.5 shadow-2xl space-y-2.5"
+                    className="pointer-events-auto max-w-md mx-auto w-full rounded-2xl bg-neutral-950/92 backdrop-blur-md border-2 border-red-500 text-white p-3.5 shadow-2xl space-y-2.5 landscape:p-2.5 landscape:space-y-1.5 landscape:max-h-[46dvh] landscape:overflow-y-auto"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
@@ -3321,7 +3371,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               </div>
 
               {/* Scrim Bawah: 1 Baris Ringkas (Kotak Transparan Abu-Abu + Tombol Stop Sebaris) */}
-              <div className="w-full bg-gradient-to-t from-black/55 via-black/20 to-transparent px-3 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+16px),1.25rem)] pointer-events-auto">
+              <div className="w-full bg-gradient-to-t from-black/55 via-black/20 to-transparent px-3 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+16px),1.25rem)] landscape:pt-2 landscape:pb-2 pointer-events-auto">
                 <div className="max-w-md mx-auto w-full flex items-center gap-2">
                   {/* Kotak Gabungan Nomor (hanya yang terisi) & Daftar Product dengan Verifikasi Otomatis Kamera */}
                   <div

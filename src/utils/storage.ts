@@ -501,6 +501,89 @@ function openVideoDB(): Promise<IDBDatabase> {
   });
 }
 
+export async function deleteVideoBlobFromIdb(recordId: string): Promise<void> {
+  if (!recordId) return;
+  try {
+    const db = await openVideoDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete(recordId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore IDB errors on restricted browsers
+  }
+}
+
+export interface PrunableVideoRecordLike {
+  id: string;
+  uploadStatus?: string;
+  endedAt?: string;
+  startedAt?: string;
+  timestampMs?: number;
+}
+
+/**
+ * Pilih ID rekaman yang sudah selesai terunggah ('uploaded' atau 'synced')
+ * melebihi batas simpan lokal (default 10 video terbaru) agar memori HP
+ * tidak pernah penuh (QuotaExceededError). Video 'pending', 'uploading',
+ * atau 'failed' TIDAK PERNAH dihapus.
+ */
+export function selectPrunableUploadedVideoIds(
+  records: ReadonlyArray<PrunableVideoRecordLike>,
+  keepLatestUploaded: number = 10
+): string[] {
+  const safeKeep = Math.max(0, Math.floor(keepLatestUploaded));
+  const uploaded = records.filter(
+    (r) =>
+      r &&
+      typeof r.id === 'string' &&
+      r.id.trim().length > 0 &&
+      (r.uploadStatus === 'uploaded' || r.uploadStatus === 'synced')
+  );
+  if (uploaded.length <= safeKeep) return [];
+
+  const getSortTime = (r: PrunableVideoRecordLike): number => {
+    if (typeof r.timestampMs === 'number' && Number.isFinite(r.timestampMs)) {
+      return r.timestampMs;
+    }
+    const iso = r.endedAt || r.startedAt || '';
+    const parsed = iso ? Date.parse(iso) : NaN;
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+
+  const sortedNewestFirst = [...uploaded].sort(
+    (a, b) => getSortTime(b) - getSortTime(a)
+  );
+  return sortedNewestFirst.slice(safeKeep).map((r) => r.id);
+}
+
+export async function pruneUploadedVideoBlobsInIdb(
+  records: ReadonlyArray<PrunableVideoRecordLike>,
+  keepLatestUploaded: number = 10
+): Promise<number> {
+  const idsToPrune = selectPrunableUploadedVideoIds(records, keepLatestUploaded);
+  if (idsToPrune.length === 0) return 0;
+  try {
+    const db = await openVideoDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      for (const id of idsToPrune) {
+        store.delete(id);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return idsToPrune.length;
+  } catch {
+    return 0;
+  }
+}
+
 export async function saveVideoBlobToIdb(
   recordId: string,
   blob: Blob

@@ -56,6 +56,7 @@ import {
   isCameraTorchSupported,
   setCameraTorch,
 } from '../utils/hardware';
+import { computeBarcodeScanCropRect } from '../utils/barcodeScanCrop';
 import { getVideoBlobFromIdb } from '../utils/storage';
 import { SourceBadge } from './SourceBadge';
 import {
@@ -201,6 +202,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
   const manualInputRef = useRef<HTMLInputElement | null>(null);
   const scanWorkerRef = useRef<Worker | null>(null);
   const scanWorkerBusyRef = useRef<boolean>(false);
+  const scanWorkerBusySinceRef = useRef<number>(0);
   const scanCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const consecutiveReadRef = useRef<ConsecutiveReadState | null>(null);
   const lastScanRef = useRef<ScanCooldownEntry | null>(null);
@@ -828,6 +830,16 @@ export const PickupView: React.FC<PickupViewProps> = ({
       handleVisibilityOrTrackRecovery
     );
 
+    const handleOrientationFocusReset = () => {
+      if (!isMounted) return;
+      window.setTimeout(() => {
+        if (isMounted && mediaStreamRef.current) {
+          void applyContinuousAutofocus(mediaStreamRef.current);
+        }
+      }, 250);
+    };
+    window.addEventListener('orientationchange', handleOrientationFocusReset);
+
     async function initCameraAndScanner() {
       setCameraReady(false);
       setCameraError(null);
@@ -900,7 +912,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
         type NativeBarcodeDetectorCtor = {
           new (opts?: { formats: string[] }): {
             detect: (
-              source: HTMLVideoElement
+              source: CanvasImageSource
             ) => Promise<Array<{ rawValue: string }>>;
           };
           getSupportedFormats?: () => Promise<string[]>;
@@ -930,6 +942,13 @@ export const PickupView: React.FC<PickupViewProps> = ({
             formats: [...REQUIRED_BARCODE_FORMATS],
           });
           let nativeBusy = false;
+          let nativeTick = 0;
+          const nativeCropCanvas =
+            scanCanvasRef.current || document.createElement('canvas');
+          scanCanvasRef.current = nativeCropCanvas;
+          const nativeCropCtx = nativeCropCanvas.getContext('2d', {
+            willReadFrequently: false,
+          });
 
           scanIntervalTimer = window.setInterval(async () => {
             if (
@@ -946,7 +965,38 @@ export const PickupView: React.FC<PickupViewProps> = ({
             }
             nativeBusy = true;
             try {
-              const results = await detector.detect(videoPreviewRef.current);
+              const v = videoPreviewRef.current;
+              const vw = v.videoWidth || 0;
+              const vh = v.videoHeight || 0;
+              const useLandscapeCenterZoom =
+                vw > vh && nativeCropCtx && nativeTick % 2 === 1;
+              nativeTick += 1;
+
+              let detectSource: CanvasImageSource = v;
+              if (useLandscapeCenterZoom) {
+                const roi = computeBarcodeScanCropRect(vw, vh, 0, 'scan');
+                if (
+                  nativeCropCanvas.width !== roi.srcW ||
+                  nativeCropCanvas.height !== roi.srcH
+                ) {
+                  nativeCropCanvas.width = roi.srcW;
+                  nativeCropCanvas.height = roi.srcH;
+                }
+                nativeCropCtx.drawImage(
+                  v,
+                  roi.srcX,
+                  roi.srcY,
+                  roi.srcW,
+                  roi.srcH,
+                  0,
+                  0,
+                  roi.srcW,
+                  roi.srcH
+                );
+                detectSource = nativeCropCanvas;
+              }
+
+              const results = await detector.detect(detectSource);
               if (
                 !isRecordingRef.current &&
                 results &&
@@ -1024,6 +1074,14 @@ export const PickupView: React.FC<PickupViewProps> = ({
 
           scanIntervalTimer = window.setInterval(() => {
             if (
+              scanWorkerBusyRef.current &&
+              scanWorkerBusySinceRef.current > 0 &&
+              Date.now() - scanWorkerBusySinceRef.current > 1800
+            ) {
+              scanWorkerBusyRef.current = false;
+              scanWorkerBusySinceRef.current = 0;
+            }
+            if (
               scanWorkerBusyRef.current ||
               !scanWorkerRef.current ||
               !offscreenCtx ||
@@ -1043,37 +1101,9 @@ export const PickupView: React.FC<PickupViewProps> = ({
             const vh = v.videoHeight;
             if (!vw || !vh) return;
 
-            // Rotasi 3 zona cepat: (0) area tengah-atas tempat barcode SPX/resi utama, (1) area tengah-bawah tempat QR/No.Pesanan, (2) frame penuh
-            const cropPhase = frameRequestCounter % 3;
-            const srcX =
-              cropPhase === 0
-                ? Math.round(vw * 0.06)
-                : cropPhase === 1
-                ? Math.round(vw * 0.08)
-                : 0;
-            const srcY =
-              cropPhase === 0
-                ? Math.round(vh * 0.14)
-                : cropPhase === 1
-                ? Math.round(vh * 0.34)
-                : 0;
-            const srcW =
-              cropPhase === 0
-                ? Math.round(vw * 0.88)
-                : cropPhase === 1
-                ? Math.round(vw * 0.84)
-                : vw;
-            const srcH =
-              cropPhase === 0
-                ? Math.round(vh * 0.46)
-                : cropPhase === 1
-                ? Math.round(vh * 0.50)
-                : vh;
-
-            const maxDim = 800;
-            const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
-            const scanW = Math.max(160, Math.round(srcW * scale));
-            const scanH = Math.max(160, Math.round(srcH * scale));
+            // Crop adaptif Portrait & Landscape (zoom tengah 1:1 di landscape agar scan secepat portrait!)
+            const { srcX, srcY, srcW, srcH, scanW, scanH } =
+              computeBarcodeScanCropRect(vw, vh, frameRequestCounter, 'scan');
 
             if (
               offscreenCanvas.width !== scanW ||
@@ -1098,6 +1128,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               const imgData = offscreenCtx.getImageData(0, 0, scanW, scanH);
               frameRequestCounter += 1;
               scanWorkerBusyRef.current = true;
+              scanWorkerBusySinceRef.current = Date.now();
               const reqPayload: ScanFrameWorkerRequest = {
                 id: frameRequestCounter,
                 width: scanW,
@@ -1110,6 +1141,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               ]);
             } catch {
               scanWorkerBusyRef.current = false;
+              scanWorkerBusySinceRef.current = 0;
             }
           }, 42);
         }
@@ -1138,6 +1170,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
         'visibilitychange',
         handleVisibilityOrTrackRecovery
       );
+      window.removeEventListener('orientationchange', handleOrientationFocusReset);
       if (scanIntervalTimer !== null) {
         window.clearInterval(scanIntervalTimer);
       }
@@ -1623,8 +1656,8 @@ export const PickupView: React.FC<PickupViewProps> = ({
               data-testid="pickup-active-scan-panel"
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
-              {/* Scrim Atas: Status Scan + Tombol Tutup (aman di bawah Dynamic Island iPhone) */}
-              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 pointer-events-auto">
+              {/* Scrim Atas: Status Scan + Tombol Tutup (aman di bawah Dynamic Island iPhone & kompak saat landscape) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 landscape:pt-3 landscape:pb-3 pointer-events-auto">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <div className="inline-flex items-center gap-1.5 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white min-w-0">
@@ -1679,9 +1712,9 @@ export const PickupView: React.FC<PickupViewProps> = ({
                 </div>
               </div>
 
-              {/* Bingkai Panduan Scan di Tengah */}
-              <div className="flex-1 flex items-center justify-center px-8">
-                <div className="relative w-full max-w-[280px] aspect-[4/3] rounded-2xl border border-white/20">
+              {/* Bingkai Panduan Scan di Tengah (adaptif Portrait & Landscape agar selaras dengan area baca) */}
+              <div className="flex-1 min-h-0 flex items-center justify-center px-8 landscape:px-12">
+                <div className="relative w-full max-w-[280px] aspect-[4/3] landscape:max-w-[440px] landscape:h-[48dvh] landscape:aspect-auto rounded-2xl border border-white/20">
                   <span
                     className={`absolute -top-0.5 -left-0.5 w-7 h-7 border-t-3 border-l-3 ${viewfinderCornerBorderClass} rounded-tl-xl transition-colors`}
                   />
@@ -1698,8 +1731,8 @@ export const PickupView: React.FC<PickupViewProps> = ({
               </div>
 
               {/* Scrim Bawah: Keterangan Jalur Reguler/Instant + Fallback Input Manual */}
-              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] pointer-events-auto">
-                <div className="max-w-md mx-auto w-full flex flex-col items-center gap-3">
+              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] landscape:pt-2 landscape:pb-3 pointer-events-auto">
+                <div className="max-w-md landscape:max-w-2xl mx-auto w-full flex flex-col items-center gap-3 landscape:flex-row landscape:justify-center landscape:gap-4">
                   <p className="text-xs text-neutral-200 text-center font-medium">
                     Resi reguler langsung tercatat, paket instant otomatis direkam
                   </p>
@@ -1707,7 +1740,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
                     type="button"
                     data-testid="pickup-scanner-switch-manual-btn"
                     onClick={handleOpenManualBox}
-                    className="h-11 px-5 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 border border-white/20 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                    className="h-11 px-5 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 border border-white/20 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors shrink-0 whitespace-nowrap"
                   >
                     <Keyboard className="w-4 h-4 text-orange-400" />
                     <span>Input Manual</span>
@@ -1777,8 +1810,8 @@ export const PickupView: React.FC<PickupViewProps> = ({
               data-testid="pickup-recording-panel"
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
-              {/* Scrim Atas: REC + Timer & Label Perangkat + Status Auto-Stop Kurir (aman di bawah Dynamic Island iPhone) */}
-              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5">
+              {/* Scrim Atas: REC + Timer & Label Perangkat + Status Auto-Stop Kurir (aman di bawah Dynamic Island iPhone & ringkas saat landscape) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5 landscape:pt-2.5 landscape:pb-2 landscape:space-y-1.5">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div
                     data-testid="pickup-rec-timer-badge"

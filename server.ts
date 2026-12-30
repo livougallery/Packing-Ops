@@ -598,9 +598,94 @@ const serverReturRecords: ReturRecord[] = [];
 const PICKUP_VIDEO_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_pickup_videos');
 const RETUR_MEDIA_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_retur_media');
 const PACKING_VIDEO_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_packing_videos');
+const UPLOAD_CHUNK_TMP_ROOT_GLOBAL = path.join(os.tmpdir(), 'packbukti_uploads');
 const PERSISTENT_DB_PATH = path.join(os.tmpdir(), 'packbukti_realtime_db_v1.json');
 const PERSISTENT_VAULT_KEY_PATH = path.join(os.tmpdir(), '.packbukti_vault_v1.key');
 let cachedDeterministicVaultKey: Buffer | null = null;
+let lastTempMediaPruneMs = 0;
+
+/**
+ * Bersihkan cache media sementara di /tmp (Cloud Run berbasis RAM) secara berkala:
+ * - Hapus file video/foto sementara lebih tua dari 6 jam
+ * - Pangkas file tertua bila total cache media melebihi 320 MB
+ * - Hapus folder upload chunk terbengkalai (> 90 menit) dari HP yang putus sinyal
+ */
+function pruneServerTempMediaCaches(force = false): void {
+  const now = Date.now();
+  if (!force && now - lastTempMediaPruneMs < 5 * 60 * 1000) return;
+  lastTempMediaPruneMs = now;
+
+  try {
+    const MAX_MEDIA_AGE_MS = 6 * 60 * 60 * 1000;
+    const MAX_TOTAL_MEDIA_BYTES = 320 * 1024 * 1024;
+    const mediaDirs = [
+      PACKING_VIDEO_TMP_ROOT,
+      PICKUP_VIDEO_TMP_ROOT,
+      RETUR_MEDIA_TMP_ROOT,
+    ];
+    const entries: Array<{ fullPath: string; size: number; mtimeMs: number }> = [];
+
+    for (const dir of mediaDirs) {
+      if (!fs.existsSync(dir)) continue;
+      let files: string[] = [];
+      try {
+        files = fs.readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of files) {
+        const fullPath = path.join(dir, name);
+        try {
+          const stat = fs.statSync(fullPath);
+          if (!stat.isFile()) continue;
+          if (now - stat.mtimeMs > MAX_MEDIA_AGE_MS) {
+            fs.unlinkSync(fullPath);
+          } else {
+            entries.push({ fullPath, size: stat.size, mtimeMs: stat.mtimeMs });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    let totalBytes = entries.reduce((sum, item) => sum + item.size, 0);
+    if (totalBytes > MAX_TOTAL_MEDIA_BYTES) {
+      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const item of entries) {
+        if (totalBytes <= MAX_TOTAL_MEDIA_BYTES) break;
+        try {
+          fs.unlinkSync(item.fullPath);
+          totalBytes -= item.size;
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // Bersihkan folder chunk upload yang terputus > 90 menit
+    const MAX_CHUNK_DIR_AGE_MS = 90 * 60 * 1000;
+    if (fs.existsSync(UPLOAD_CHUNK_TMP_ROOT_GLOBAL)) {
+      const dirs = fs.readdirSync(UPLOAD_CHUNK_TMP_ROOT_GLOBAL);
+      for (const name of dirs) {
+        const fullPath = path.join(UPLOAD_CHUNK_TMP_ROOT_GLOBAL, name);
+        try {
+          const stat = fs.statSync(fullPath);
+          if (now - stat.mtimeMs > MAX_CHUNK_DIR_AGE_MS) {
+            fs.rmSync(fullPath, { recursive: true, force: true });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // non-fatal cleanup
+  }
+}
+
+pruneServerTempMediaCaches(true);
+setInterval(() => pruneServerTempMediaCaches(false), 30 * 60 * 1000).unref();
 
 function getDeterministicVaultEncryptionKey(): Buffer {
   if (cachedDeterministicVaultKey) return cachedDeterministicVaultKey;
@@ -6996,6 +7081,8 @@ async function startServer() {
         cleanupChunkDir(chunkDir);
         chunkDir = '';
       }
+
+      pruneServerTempMediaCaches(false);
 
       const immediateVideoUrl = fs.existsSync(savedLocalVideoPath)
         ? `/api/recordings/video/${localVideoId}`

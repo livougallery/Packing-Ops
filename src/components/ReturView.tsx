@@ -61,6 +61,7 @@ import {
   isCameraTorchSupported,
   setCameraTorch,
 } from '../utils/hardware';
+import { computeBarcodeScanCropRect } from '../utils/barcodeScanCrop';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
 import { SourceBadge } from './SourceBadge';
 import {
@@ -616,7 +617,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
 
         type NativeBarcodeDetectorCtor = {
           new (opts?: { formats?: string[] }): {
-            detect: (src: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>>;
+            detect: (src: CanvasImageSource) => Promise<Array<{ rawValue?: string }>>;
           };
           getSupportedFormats?: () => Promise<string[]>;
         };
@@ -673,6 +674,11 @@ export const ReturView: React.FC<ReturViewProps> = ({
             formats: [...REQUIRED_BARCODE_FORMATS],
           });
           let nativeBusy = false;
+          let nativeTick = 0;
+          const nativeCropCanvas = document.createElement('canvas');
+          const nativeCropCtx = nativeCropCanvas.getContext('2d', {
+            willReadFrequently: false,
+          });
           scanTimer = window.setInterval(async () => {
             if (
               cancelled ||
@@ -684,7 +690,38 @@ export const ReturView: React.FC<ReturViewProps> = ({
             }
             nativeBusy = true;
             try {
-              const hits = await detector.detect(barcodeVideoRef.current);
+              const v = barcodeVideoRef.current;
+              const vw = v.videoWidth || 0;
+              const vh = v.videoHeight || 0;
+              const useLandscapeCenterZoom =
+                vw > vh && nativeCropCtx && nativeTick % 2 === 1;
+              nativeTick += 1;
+
+              let detectSource: CanvasImageSource = v;
+              if (useLandscapeCenterZoom) {
+                const roi = computeBarcodeScanCropRect(vw, vh, 0, 'scan');
+                if (
+                  nativeCropCanvas.width !== roi.srcW ||
+                  nativeCropCanvas.height !== roi.srcH
+                ) {
+                  nativeCropCanvas.width = roi.srcW;
+                  nativeCropCanvas.height = roi.srcH;
+                }
+                nativeCropCtx.drawImage(
+                  v,
+                  roi.srcX,
+                  roi.srcY,
+                  roi.srcW,
+                  roi.srcH,
+                  0,
+                  0,
+                  roi.srcW,
+                  roi.srcH
+                );
+                detectSource = nativeCropCanvas;
+              }
+
+              const hits = await detector.detect(detectSource);
               const rawList = (hits || [])
                 .map((h) => String(h.rawValue || '').trim())
                 .filter(Boolean);
@@ -696,7 +733,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
             } finally {
               nativeBusy = false;
             }
-          }, 65);
+          }, 50);
         } else {
           worker = new Worker(
             new URL('../workers/barcodeScanner.worker.ts', import.meta.url),
@@ -722,21 +759,19 @@ export const ReturView: React.FC<ReturViewProps> = ({
           const canvas = document.createElement('canvas');
           const ctx = canvas.getContext('2d', { willReadFrequently: true });
           let frameId = 0;
+          let workerBusySince = 0;
           scanTimer = window.setInterval(() => {
+            if (workerBusy && workerBusySince > 0 && Date.now() - workerBusySince > 1800) {
+              workerBusy = false;
+              workerBusySince = 0;
+            }
             const v = barcodeVideoRef.current;
             if (cancelled || !v || !ctx || !worker || workerBusy || v.readyState < 2) return;
             const vw = v.videoWidth || 0;
             const vh = v.videoHeight || 0;
             if (!vw || !vh) return;
-            const useCenterCrop = frameId % 2 === 1;
-            const srcX = useCenterCrop ? Math.round(vw * 0.08) : 0;
-            const srcY = useCenterCrop ? Math.round(vh * 0.19) : 0;
-            const srcW = useCenterCrop ? Math.round(vw * 0.84) : vw;
-            const srcH = useCenterCrop ? Math.round(vh * 0.62) : vh;
-            const maxScanDim = 720;
-            const scale = Math.min(1, maxScanDim / Math.max(srcW, srcH));
-            const w = Math.max(160, Math.round(srcW * scale));
-            const h = Math.max(160, Math.round(srcH * scale));
+            const { srcX, srcY, srcW, srcH, scanW: w, scanH: h } =
+              computeBarcodeScanCropRect(vw, vh, frameId, 'scan');
             if (canvas.width !== w || canvas.height !== h) {
               canvas.width = w;
               canvas.height = h;
@@ -744,6 +779,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
             ctx.drawImage(v, srcX, srcY, srcW, srcH, 0, 0, w, h);
             const imgData = ctx.getImageData(0, 0, w, h);
             workerBusy = true;
+            workerBusySince = Date.now();
             frameId += 1;
             const req: ScanFrameWorkerRequest = {
               id: frameId,
@@ -753,7 +789,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
               fastMode: true,
             };
             worker.postMessage(req, [imgData.data.buffer]);
-          }, 60);
+          }, 45);
         }
       } catch {
         if (!cancelled) {
@@ -762,10 +798,20 @@ export const ReturView: React.FC<ReturViewProps> = ({
       }
     }
 
+    const handleReturOrientationFocusReset = () => {
+      window.setTimeout(() => {
+        if (!cancelled && barcodeStreamRef.current) {
+          void applyContinuousAutofocus(barcodeStreamRef.current);
+        }
+      }, 280);
+    };
+    window.addEventListener('orientationchange', handleReturOrientationFocusReset);
+
     void startScanner();
 
     return () => {
       cancelled = true;
+      window.removeEventListener('orientationchange', handleReturOrientationFocusReset);
       if (scanTimer !== null) window.clearInterval(scanTimer);
       if (worker) worker.terminate();
       setBarcodeTorchSupported(false);
@@ -2357,8 +2403,8 @@ export const ReturView: React.FC<ReturViewProps> = ({
 
           {!barcodeCameraError ? (
             <div className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none">
-              {/* Scrim Atas (aman di bawah Dynamic Island iPhone) */}
-              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 pointer-events-auto">
+              {/* Scrim Atas (aman di bawah Dynamic Island iPhone & kompak saat landscape) */}
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 landscape:pt-3 landscape:pb-3 pointer-events-auto">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-3">
                   <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white">
                     <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />
@@ -2406,9 +2452,9 @@ export const ReturView: React.FC<ReturViewProps> = ({
                 </div>
               </div>
 
-              {/* Bingkai Panduan Scan di Tengah */}
-              <div className="flex-1 flex items-center justify-center px-8">
-                <div className="relative w-full max-w-[280px] aspect-[4/3] rounded-2xl border border-white/20">
+              {/* Bingkai Panduan Scan di Tengah (adaptif Portrait & Landscape agar selaras dengan area baca) */}
+              <div className="flex-1 min-h-0 flex items-center justify-center px-8 landscape:px-12">
+                <div className="relative w-full max-w-[280px] aspect-[4/3] landscape:max-w-[440px] landscape:h-[48dvh] landscape:aspect-auto rounded-2xl border border-white/20">
                   <span className="absolute -top-0.5 -left-0.5 w-7 h-7 border-t-3 border-l-3 border-orange-500 rounded-tl-xl" />
                   <span className="absolute -top-0.5 -right-0.5 w-7 h-7 border-t-3 border-r-3 border-orange-500 rounded-tr-xl" />
                   <span className="absolute -bottom-0.5 -left-0.5 w-7 h-7 border-b-3 border-l-3 border-orange-500 rounded-bl-xl" />
@@ -2417,8 +2463,8 @@ export const ReturView: React.FC<ReturViewProps> = ({
               </div>
 
               {/* Scrim Bawah */}
-              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] pointer-events-auto">
-                <div className="max-w-md mx-auto w-full flex flex-col items-center gap-3">
+              <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] landscape:pt-2 landscape:pb-3 pointer-events-auto">
+                <div className="max-w-md landscape:max-w-2xl mx-auto w-full flex flex-col items-center gap-3 landscape:flex-row landscape:justify-center landscape:gap-4">
                   <p className="text-xs text-neutral-200 text-center font-medium">
                     Nomor order atau resi retur akan langsung terbuka untuk foto &amp; video
                   </p>
@@ -2426,7 +2472,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
                     type="button"
                     data-testid="retur-scanner-switch-manual-btn"
                     onClick={handleOpenManualBox}
-                    className="h-11 px-5 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 border border-white/20 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                    className="h-11 px-5 rounded-xl bg-neutral-950/85 hover:bg-neutral-900 border border-white/20 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors shrink-0 whitespace-nowrap"
                   >
                     <Keyboard className="w-4 h-4 text-orange-400" />
                     <span>Input Manual</span>

@@ -72,6 +72,7 @@ import {
   saveSettings,
   saveVideoBlobToIdb,
   getVideoBlobFromIdb,
+  pruneUploadedVideoBlobsInIdb,
   blobToBase64,
   blobSliceToBase64,
 } from './utils/storage';
@@ -1527,6 +1528,7 @@ export function App() {
               return nextRec;
             });
             saveRecordings(updated);
+            void pruneUploadedVideoBlobsInIdb(updated, 10);
             return updated;
           });
 
@@ -2218,6 +2220,11 @@ export function App() {
         sessionToken &&
         (typeof navigator === 'undefined' || navigator.onLine)
       ) {
+        const scanAbortController = new AbortController();
+        const scanTimeoutId = window.setTimeout(
+          () => scanAbortController.abort(),
+          12000
+        );
         try {
           const res = await fetch('/api/pickups/scan', {
             method: 'POST',
@@ -2225,6 +2232,7 @@ export function App() {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${sessionToken}`,
             },
+            signal: scanAbortController.signal,
             body: JSON.stringify({
               code: cleanCode,
               scriptUrl: getConfiguredScriptUrl(),
@@ -2326,6 +2334,8 @@ export function App() {
           }
         } catch {
           // Fallback validasi lokal & antrean offline saat jaringan putus
+        } finally {
+          window.clearTimeout(scanTimeoutId);
         }
       }
 
@@ -2526,18 +2536,29 @@ export function App() {
                     blob.slice(start, end)
                   );
 
-                  const chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      uploadId,
-                      chunkIndex,
-                      totalChunks,
-                      chunkBase64,
-                      fileName,
-                      mimeType,
-                    }),
-                  });
+                  const chunkAbort = new AbortController();
+                  const chunkTimer = window.setTimeout(
+                    () => chunkAbort.abort(),
+                    25000
+                  );
+                  let chunkResp: Response;
+                  try {
+                    chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      signal: chunkAbort.signal,
+                      body: JSON.stringify({
+                        uploadId,
+                        chunkIndex,
+                        totalChunks,
+                        chunkBase64,
+                        fileName,
+                        mimeType,
+                      }),
+                    });
+                  } finally {
+                    window.clearTimeout(chunkTimer);
+                  }
 
                   if (!chunkResp.ok) {
                     throw new Error('Gagal mengirim bagian video pickup.');
@@ -2566,31 +2587,41 @@ export function App() {
               uploadProgressPct: 92,
             });
 
-            response = await fetch('/api/pickups/instant', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${sessionToken}`,
-              },
-              body: JSON.stringify({
-                id: recordId,
-                scriptUrl: getConfiguredScriptUrl(),
-                nomorOrder: params.nomorOrder,
-                nomorResi: params.nomorResi,
-                scannedCode: params.scannedCode,
-                perangkat: currentPerangkat,
-                durasiDetik: params.durationSeconds,
-                fileName,
-                dateFolder,
-                orderFolderName,
-                driveRootFolderName: settings.driveRootFolderName,
-                driveRootFolderId: settings.driveRootFolderId || '',
-                mimeType,
-                uploadId,
-                totalChunks,
-                startedAtIso: params.startedAtDate.toISOString(),
-              }),
-            });
+            const instantFinalizeAbort = new AbortController();
+            const instantFinalizeTimer = window.setTimeout(
+              () => instantFinalizeAbort.abort(),
+              45000
+            );
+            try {
+              response = await fetch('/api/pickups/instant', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${sessionToken}`,
+                },
+                signal: instantFinalizeAbort.signal,
+                body: JSON.stringify({
+                  id: recordId,
+                  scriptUrl: getConfiguredScriptUrl(),
+                  nomorOrder: params.nomorOrder,
+                  nomorResi: params.nomorResi,
+                  scannedCode: params.scannedCode,
+                  perangkat: currentPerangkat,
+                  durasiDetik: params.durationSeconds,
+                  fileName,
+                  dateFolder,
+                  orderFolderName,
+                  driveRootFolderName: settings.driveRootFolderName,
+                  driveRootFolderId: settings.driveRootFolderId || '',
+                  mimeType,
+                  uploadId,
+                  totalChunks,
+                  startedAtIso: params.startedAtDate.toISOString(),
+                }),
+              });
+            } finally {
+              window.clearTimeout(instantFinalizeTimer);
+            }
           } else {
             updateInstantUploadState({
               uploadStatus: 'uploading',
@@ -2601,30 +2632,40 @@ export function App() {
               uploadStatus: 'uploading',
               uploadProgressPct: 68,
             });
-            response = await fetch('/api/pickups/instant', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${sessionToken}`,
-              },
-              body: JSON.stringify({
-                id: recordId,
-                scriptUrl: getConfiguredScriptUrl(),
-                nomorOrder: params.nomorOrder,
-                nomorResi: params.nomorResi,
-                scannedCode: params.scannedCode,
-                perangkat: currentPerangkat,
-                durasiDetik: params.durationSeconds,
-                fileName,
-                dateFolder,
-                orderFolderName,
-                driveRootFolderName: settings.driveRootFolderName,
-                driveRootFolderId: settings.driveRootFolderId || '',
-                mimeType,
-                videoBase64,
-                startedAtIso: params.startedAtDate.toISOString(),
-              }),
-            });
+            const instantSingleAbort = new AbortController();
+            const instantSingleTimer = window.setTimeout(
+              () => instantSingleAbort.abort(),
+              45000
+            );
+            try {
+              response = await fetch('/api/pickups/instant', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${sessionToken}`,
+                },
+                signal: instantSingleAbort.signal,
+                body: JSON.stringify({
+                  id: recordId,
+                  scriptUrl: getConfiguredScriptUrl(),
+                  nomorOrder: params.nomorOrder,
+                  nomorResi: params.nomorResi,
+                  scannedCode: params.scannedCode,
+                  perangkat: currentPerangkat,
+                  durasiDetik: params.durationSeconds,
+                  fileName,
+                  dateFolder,
+                  orderFolderName,
+                  driveRootFolderName: settings.driveRootFolderName,
+                  driveRootFolderId: settings.driveRootFolderId || '',
+                  mimeType,
+                  videoBase64,
+                  startedAtIso: params.startedAtDate.toISOString(),
+                }),
+              });
+            } finally {
+              window.clearTimeout(instantSingleTimer);
+            }
           }
 
           const data = await response.json().catch(() => null);
@@ -2655,6 +2696,10 @@ export function App() {
               p.id === recordId ? syncedRecord : p
             );
             savePickupRecords(next);
+            void pruneUploadedVideoBlobsInIdb(
+              next.filter((p) => p.jenisPickup === 'Instant'),
+              8
+            );
             return next;
           });
         } else {
