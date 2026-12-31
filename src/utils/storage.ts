@@ -20,6 +20,8 @@ import {
   LogKejadianEntry,
   PickupRecord,
   normalizePackerRole,
+  normalizePickupJenis,
+  resolveEffectiveOrderSource,
   sanitizePolaNomorRows,
 } from './packingLogic';
 import type { ReturRecord } from './returLogic';
@@ -311,7 +313,16 @@ export function loadPickupRecords(): PickupRecord[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.map((item) => ({
       ...item,
-      jenisPickup: item?.jenisPickup === 'Instant' ? 'Instant' : 'Reguler',
+      jenisPickup: normalizePickupJenis(
+        item?.jenisPickup,
+        item?.nomorResi,
+        item?.nomorOrder
+      ),
+      sumber: resolveEffectiveOrderSource(
+        item?.sumber,
+        item?.nomorOrder,
+        item?.nomorResi
+      ),
     }));
   } catch {
     return [];

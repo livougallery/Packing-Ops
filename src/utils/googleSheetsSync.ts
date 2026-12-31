@@ -1,4 +1,10 @@
-import { detectOrderSource, type OrderSource } from './packingLogic.ts';
+import {
+  detectOrderSource,
+  formatPickupJenisForSheet,
+  normalizePickupJenis,
+  resolveEffectiveOrderSource,
+  type OrderSource,
+} from './packingLogic.ts';
 
 export const SHEET_TABS = {
   DATA_PACKING: 'Data Packing',
@@ -418,7 +424,7 @@ export function serializePickupRowsToSheetValues(
     ...rows.map((p) => [
       normalizeCell(p.nomorOrder),
       normalizeCell(p.nomorResi),
-      p.jenisPickup === 'Instant' ? 'Instant' : 'Reguler',
+      formatPickupJenisForSheet(p.nomorResi, p.nomorOrder, p.jenisPickup),
       normalizeCell(p.waktuPickup),
       normalizeCell(p.tanggalPickup),
       normalizeCell(p.jamPickup),
@@ -461,9 +467,11 @@ export function parsePickupRowsFromSheetValues(
     const nomorOrder = normalizeCell(row[cOrder]);
     const nomorResi = normalizeCell(row[cResi]);
     if (!nomorOrder && !nomorResi) continue;
-    const jenisRaw = normalizeCell(row[cJenis]).toLowerCase();
-    const jenisPickup: 'Reguler' | 'Instant' =
-      jenisRaw === 'instant' ? 'Instant' : 'Reguler';
+    const jenisPickup = normalizePickupJenis(
+      row[cJenis],
+      nomorResi,
+      nomorOrder
+    );
     const waktuPickup = cWaktu >= 0 ? normalizeCell(row[cWaktu]) : '';
     const tanggalPickup = normalizeCell(row[cTanggal]);
     const jamPickup = normalizeCell(row[cJam]);
@@ -713,17 +721,61 @@ export function mergePickupRowsInitial(
   sheetRows: SheetPickupRow[],
   appRows: SheetPickupRow[]
 ): SheetPickupRow[] {
-  if (sheetRows.length === 0) return [...appRows];
-  const merged = [...sheetRows];
-  const seen = new Set(
-    merged.map((p) => packingRowKey(p))
-  );
-  for (const p of appRows) {
-    const k = packingRowKey(p);
-    if (!seen.has(k)) {
-      merged.push(p);
-      seen.add(k);
+  const normalizeRow = (p: SheetPickupRow): SheetPickupRow => ({
+    ...p,
+    jenisPickup: normalizePickupJenis(p.jenisPickup, p.nomorResi, p.nomorOrder),
+    sumber: resolveEffectiveOrderSource(p.sumber, p.nomorOrder, p.nomorResi),
+  });
+
+  if (sheetRows.length === 0) return appRows.map(normalizeRow);
+  const merged = sheetRows.map(normalizeRow);
+  const byKey = new Map<string, SheetPickupRow>();
+  const registerKeys = (row: SheetPickupRow) => {
+    const o = normalizeCell(row.nomorOrder).toUpperCase();
+    const r = normalizeCell(row.nomorResi).toUpperCase();
+    if (o) byKey.set(`O:${o}`, row);
+    if (r) byKey.set(`R:${r}`, row);
+  };
+  for (const row of merged) {
+    registerKeys(row);
+  }
+
+  for (const rawApp of appRows) {
+    const p = normalizeRow(rawApp);
+    const oKey = normalizeCell(p.nomorOrder)
+      ? `O:${normalizeCell(p.nomorOrder).toUpperCase()}`
+      : '';
+    const rKey = normalizeCell(p.nomorResi)
+      ? `R:${normalizeCell(p.nomorResi).toUpperCase()}`
+      : '';
+    const existing =
+      (rKey && byKey.get(rKey)) || (oKey && byKey.get(oKey)) || null;
+    if (existing) {
+      if (!existing.nomorOrder && p.nomorOrder) existing.nomorOrder = p.nomorOrder;
+      if (!existing.nomorResi && p.nomorResi) existing.nomorResi = p.nomorResi;
+      if (!existing.videoUrl && p.videoUrl) existing.videoUrl = p.videoUrl;
+      if (!existing.fileName && p.fileName) existing.fileName = p.fileName;
+      if (!existing.durasiDetik && p.durasiDetik) existing.durasiDetik = p.durasiDetik;
+      if (!existing.durasiFormatted && p.durasiFormatted) {
+        existing.durasiFormatted = p.durasiFormatted;
+      }
+      existing.jenisPickup = normalizePickupJenis(
+        existing.jenisPickup === 'Instant' || p.jenisPickup === 'Instant'
+          ? 'Instant'
+          : existing.jenisPickup,
+        existing.nomorResi,
+        existing.nomorOrder
+      );
+      existing.sumber = resolveEffectiveOrderSource(
+        existing.sumber,
+        existing.nomorOrder,
+        existing.nomorResi
+      );
+      registerKeys(existing);
+      continue;
     }
+    merged.push(p);
+    registerKeys(p);
   }
   return merged;
 }

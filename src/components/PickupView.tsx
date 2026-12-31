@@ -39,6 +39,7 @@ import {
   classifyCameraStartupError,
   formatDurationMMSS,
   detectOrderSource,
+  detectResiCourierInfo,
   getPrimaryRecordingIdentifier,
 } from '../utils/packingLogic';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
@@ -314,10 +315,18 @@ export const PickupView: React.FC<PickupViewProps> = ({
   const prepareLandscapeRecordingStream = useCallback(
     (sourceStream: MediaStream): MediaStream => {
       stopRotatedCanvasPipeline();
+      const activeCourierInfo = detectResiCourierInfo(
+        activeInstantPackageRef.current?.nomorResi ||
+          activeInstantPackageRef.current?.scannedCode,
+        activeInstantPackageRef.current?.nomorOrder
+      );
       const handle = createTimestampedRecordingStream({
         sourceStream,
         videoEl: videoPreviewRef.current,
-        modeLabel: 'PICKUP INSTANT',
+        modeLabel:
+          activeCourierInfo?.serviceType === 'Sameday'
+            ? 'PICKUP SAMEDAY'
+            : 'PICKUP INSTANT',
         getIdentifier: () =>
           activeInstantPackageRef.current?.nomorOrder ||
           activeInstantPackageRef.current?.nomorResi ||
@@ -1734,7 +1743,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               <div className="w-full bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+20px),1.75rem)] landscape:pt-2 landscape:pb-3 pointer-events-auto">
                 <div className="max-w-md landscape:max-w-2xl mx-auto w-full flex flex-col items-center gap-3 landscape:flex-row landscape:justify-center landscape:gap-4">
                   <p className="text-xs text-neutral-200 text-center font-medium">
-                    Resi reguler langsung tercatat, paket instant otomatis direkam
+                    Resi reguler langsung tercatat, paket instant/sameday otomatis direkam
                   </p>
                   <button
                     type="button"
@@ -1892,26 +1901,54 @@ export const PickupView: React.FC<PickupViewProps> = ({
                         nomorResi: activeInstantPackage.nomorResi,
                         scannedCode: activeInstantPackage.scannedCode,
                       });
+                      const courierInfo = detectResiCourierInfo(
+                        activeInstantPackage.nomorResi ||
+                          activeInstantPackage.scannedCode,
+                        activeInstantPackage.nomorOrder
+                      );
+                      const detectedSource = detectOrderSource(
+                        activeInstantPackage.nomorOrder,
+                        activeInstantPackage.nomorResi ||
+                          activeInstantPackage.scannedCode
+                      );
                       if (!primaryId) return null;
                       return (
-                        <div className="flex items-center justify-between gap-2 text-xs drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.55)]">
-                          <span className="text-white/80 font-medium shrink-0">
-                            {primaryId.label}
-                          </span>
-                          <span
-                            data-testid={
-                              primaryId.label === 'Nomor Order'
-                                ? 'pickup-active-nomor-order'
-                                : 'pickup-active-nomor-resi'
-                            }
-                            className={`font-mono font-semibold truncate ${
-                              primaryId.colorTone === 'order'
-                                ? 'text-orange-300'
-                                : 'text-emerald-300'
-                            }`}
-                          >
-                            {primaryId.value}
-                          </span>
+                        <div className="space-y-1 drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.55)]">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="text-white/80 font-medium shrink-0">
+                              {primaryId.label}
+                            </span>
+                            <span
+                              data-testid={
+                                primaryId.label === 'Nomor Order'
+                                  ? 'pickup-active-nomor-order'
+                                  : 'pickup-active-nomor-resi'
+                              }
+                              className={`font-mono font-semibold truncate ${
+                                primaryId.colorTone === 'order'
+                                  ? 'text-orange-300'
+                                  : 'text-emerald-300'
+                              }`}
+                            >
+                              {primaryId.value}
+                            </span>
+                          </div>
+                          {courierInfo && (
+                            <div
+                              data-testid="pickup-active-courier-info"
+                              className="flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <span className="text-white/75 font-medium shrink-0">
+                                Layanan
+                              </span>
+                              <span className="font-semibold text-amber-200 truncate">
+                                {courierInfo.badgeLabel}
+                                {detectedSource !== 'Lainnya'
+                                  ? ` · ${detectedSource}`
+                                  : ''}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       );
                     })()}
@@ -2062,7 +2099,13 @@ export const PickupView: React.FC<PickupViewProps> = ({
                 item.jenisPickup === 'Instant' &&
                 Boolean(item.localVideoUrl || item.videoUrl || item.fileName);
               const itemSource =
-                item.sumber || detectOrderSource(item.nomorOrder, item.nomorResi);
+                item.sumber && item.sumber !== 'Lainnya'
+                  ? item.sumber
+                  : detectOrderSource(item.nomorOrder, item.nomorResi);
+              const courierInfo = detectResiCourierInfo(
+                item.nomorResi,
+                item.nomorOrder
+              );
               const isHighlighted = highlightedPickupIdSet.has(item.id);
               return (
                 <div
@@ -2092,9 +2135,19 @@ export const PickupView: React.FC<PickupViewProps> = ({
                     <span className="text-neutral-500 dark:text-neutral-400 shrink-0">
                       Resi
                     </span>
-                    <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 truncate">
-                      {item.nomorResi || '-'}
-                    </span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {courierInfo && (
+                        <span
+                          data-testid="pickup-card-courier-badge"
+                          className="px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                        >
+                          {courierInfo.badgeLabel}
+                        </span>
+                      )}
+                      <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 truncate">
+                        {item.nomorResi || '-'}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="border-t border-neutral-200/80 dark:border-neutral-800 mt-2 pt-1.5 flex items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">

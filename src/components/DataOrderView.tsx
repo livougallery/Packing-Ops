@@ -33,6 +33,7 @@ import {
   findPickupForOrderRow,
   filterOrderRowsAdvanced,
   resolveOrderRowSource,
+  formatPickupJenisLabel,
   getOrderRowStableKey,
 } from '../utils/packingLogic';
 import {
@@ -1076,7 +1077,13 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                 {pickup && (
                   <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-emerald-700 dark:text-emerald-300 font-mono">
                     <span>
-                      Pickup ({pickup.jenisPickup}): {pickup.waktuPickup}
+                      Pickup (
+                      {formatPickupJenisLabel(
+                        pickup.nomorResi || row.nomorResi,
+                        pickup.nomorOrder || row.nomorOrder,
+                        pickup.jenisPickup
+                      )}
+                      ): {pickup.waktuPickup}
                     </span>
                     {pickup.jenisPickup === 'Instant' && pickup.videoUrl && (
                       <a
@@ -1283,7 +1290,13 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                           >
                             <CheckCircle2 className="w-3 h-3" />
                             <span>
-                              Sudah ({pickup.jenisPickup})
+                              Sudah (
+                              {formatPickupJenisLabel(
+                                pickup.nomorResi || row.nomorResi,
+                                pickup.nomorOrder || row.nomorOrder,
+                                pickup.jenisPickup
+                              )}
+                              )
                             </span>
                           </span>
                         ) : (

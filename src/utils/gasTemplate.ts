@@ -956,8 +956,12 @@ function ensureSheetsExist(ss) {
       ["Resi", "Resi JNE (JNAP-)", "JNAP-", "10-20", "^JNAP-[A-Za-z0-9-]+$", "Ya"],
       ["Resi", "Resi SiCepat (SCP-)", "SCP-", "10-20", "^SCP-[A-Za-z0-9-]+$", "Ya"],
       ["Resi", "Resi AnterAja (ANTERAJA-)", "ANTERAJA-", "12-22", "^ANTERAJA-[A-Za-z0-9-]+$", "Ya"],
+      ["Resi", "Resi Instant Grab Shopee (IN-2-)", "IN-2-", "12-35", "^IN-\\\\d+-[A-Za-z0-9]+$", "Ya"],
+      ["Resi", "Resi Instant Grab TikTok (SD-2-)", "SD-2-", "12-35", "^SD-\\\\d+-[A-Za-z0-9]+$", "Ya"],
+      ["Resi", "Resi Sameday Blitz-ID (BEMAWB-)", "BEMAWB-", "12-28", "^BEMAWB-[A-Za-z0-9]+$", "Ya"],
+      ["Resi", "Resi Sameday Anteraja Sameday (TSA-)", "TSA-", "10-24", "^TSA-[A-Za-z0-9]+$", "Ya"],
       ["Resi", "Resi Kurir Instan / GoSend (GK-)", "GK-", "10-18", "^GK-[A-Za-z0-9-]+$", "Ya"],
-      ["Resi", "Resi Diawali Huruf Lain (Reguler)", "", "8-25", "^[A-Za-z][A-Za-z0-9-]*\\\\d[A-Za-z0-9-]*$", "Ya"]
+      ["Resi", "Resi Diawali Huruf Lain (Reguler)", "", "8-35", "^[A-Za-z][A-Za-z0-9-]*\\\\d[A-Za-z0-9-]*$", "Ya"]
     ];
     sheetPola.getRange(2, 1, seedPolaRows.length, 6).setValues(seedPolaRows);
   }
@@ -1102,11 +1106,13 @@ function readDataPickupRows(ss) {
     var tglPickup = String(r[tglIdx] || "").trim();
     var jamPickup = String(r[jamIdx] || "").trim();
     var waktuPickup = colWaktu > 0 ? String(r[colWaktu - 1] || "").trim() : (tglPickup + " " + jamPickup).trim();
+    var rawJenisSheet = String(r[jenisIdx] || "").trim().toLowerCase();
+    var isInstantByResi = !nomorResi || /^(GK-|GRAB|GOSEND|GOJEK|LALA|INSTANT|SAMEDAY|SPXINST|IN-\\d+-|SD-\\d+-|BEMAWB-|TSA-)/i.test(nomorResi) || /^\\d+$/.test(nomorResi);
     rows.push({
       id: "gas_pkp_" + i + "_" + (nomorResi || nomorOrder),
       nomorOrder: nomorOrder,
       nomorResi: nomorResi,
-      jenisPickup: String(r[jenisIdx] || "").trim() === "Instant" ? "Instant" : "Reguler",
+      jenisPickup: (rawJenisSheet.indexOf("instant") >= 0 || rawJenisSheet.indexOf("sameday") >= 0 || isInstantByResi) ? "Instant" : "Reguler",
       waktuPickup: waktuPickup || (tglPickup + " " + jamPickup).trim(),
       tanggalPickup: tglPickup,
       jamPickup: jamPickup,
@@ -1224,14 +1230,30 @@ function recordPickupToSheetAndDrive(ss, pData) {
     }
 
     var rawJenis = String(pData.jenisPickup || "").trim();
+    var rawJenisDetail = String(pData.jenisDetail || "").trim();
     var resiTokensForJenis = nomorResi
       ? nomorResi.split(",").map(function(t) { return t.trim(); }).filter(function(t) { return Boolean(t) && t !== "-"; })
       : [];
     var isNumericOnlyResi = resiTokensForJenis.length > 0 && resiTokensForJenis.every(function(t) { return /^\\d+$/.test(t); });
-    var jenisPickup =
-      rawJenis === "Instant" || !nomorResi || isNumericOnlyResi
-        ? "Instant"
-        : "Reguler";
+    var detectedDetailFromResi = "";
+    for (var rtIdx = 0; rtIdx < resiTokensForJenis.length; rtIdx++) {
+      var rt = resiTokensForJenis[rtIdx];
+      if (/^IN-\\d+-[A-Za-z0-9]+$/i.test(rt)) { detectedDetailFromResi = "Instant (Grab Shopee)"; break; }
+      if (/^SD-\\d+-[A-Za-z0-9]+$/i.test(rt)) { detectedDetailFromResi = "Instant (Grab TikTok)"; break; }
+      if (/^BEMAWB-[A-Za-z0-9]+$/i.test(rt)) { detectedDetailFromResi = "Sameday (Blitz-ID)"; break; }
+      if (/^TSA-[A-Za-z0-9]+$/i.test(rt)) { detectedDetailFromResi = "Sameday (Anteraja Sameday)"; break; }
+      if (/^(GK-|GRAB|GOSEND|GOJEK|LALA|INSTANT|SAMEDAY|SPXINST)/i.test(rt)) { detectedDetailFromResi = "Instant"; break; }
+    }
+    var rawJenisLower = rawJenis.toLowerCase();
+    var isInstantOrSameday =
+      rawJenisLower.indexOf("instant") >= 0 ||
+      rawJenisLower.indexOf("sameday") >= 0 ||
+      !nomorResi ||
+      isNumericOnlyResi ||
+      Boolean(detectedDetailFromResi);
+    var jenisPickup = isInstantOrSameday
+      ? (rawJenisDetail || detectedDetailFromResi || "Instant")
+      : "Reguler";
     var namaPetugas = String(pData.namaPetugas || "Petugas").trim();
     var now = new Date();
     var tanggalPickup = String(pData.tanggalPickup || Utilities.formatDate(now, "Asia/Jakarta", "dd/MM/yyyy")).trim();
@@ -3311,8 +3333,12 @@ export function downloadTemplateCsv(
       'Resi,Resi JNE (JNAP-),JNAP-,10-20,^JNAP-[A-Za-z0-9-]+$,Ya',
       'Resi,Resi SiCepat (SCP-),SCP-,10-20,^SCP-[A-Za-z0-9-]+$,Ya',
       'Resi,Resi AnterAja (ANTERAJA-),ANTERAJA-,12-22,^ANTERAJA-[A-Za-z0-9-]+$,Ya',
+      'Resi,Resi Instant Grab Shopee (IN-2-),IN-2-,12-35,^IN-\\d+-[A-Za-z0-9]+$,Ya',
+      'Resi,Resi Instant Grab TikTok (SD-2-),SD-2-,12-35,^SD-\\d+-[A-Za-z0-9]+$,Ya',
+      'Resi,Resi Sameday Blitz-ID (BEMAWB-),BEMAWB-,12-28,^BEMAWB-[A-Za-z0-9]+$,Ya',
+      'Resi,Resi Sameday Anteraja Sameday (TSA-),TSA-,10-24,^TSA-[A-Za-z0-9]+$,Ya',
       'Resi,Resi Kurir Instan / GoSend (GK-),GK-,10-18,^GK-[A-Za-z0-9-]+$,Ya',
-      'Resi,Resi Diawali Huruf Lain (Reguler),,8-25,^[A-Za-z][A-Za-z0-9-]*\\d[A-Za-z0-9-]*$,Ya',
+      'Resi,Resi Diawali Huruf Lain (Reguler),,8-35,^[A-Za-z][A-Za-z0-9-]*\\d[A-Za-z0-9-]*$,Ya',
     ].join('\n');
   } else if (type === 'daftar_perangkat') {
     filename = 'Template_Daftar_Perangkat_3_Kolom_PackBukti.csv';

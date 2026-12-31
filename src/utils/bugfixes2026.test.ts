@@ -3,11 +3,27 @@ import assert from 'node:assert/strict';
 import { sanitizeBase64Payload, DEFAULT_SETTINGS } from './storage';
 import {
   buildDriveOrderFolderName,
+  DEFAULT_POLA_NOMOR_ROWS,
+  detectNumberTypeByPola,
+  detectOrderSource,
   detectPickupPackageJenis,
+  detectResiCourierInfo,
+  EMPTY_DATA_FILTER_CRITERIA,
   evaluatePickupScan,
+  filterOrderRowsAdvanced,
+  formatPickupJenisForSheet,
+  formatPickupJenisLabel,
   getWibDateTimeParts,
   isHighConfidenceShippingBarcode,
+  normalizePickupJenis,
+  resolveEffectiveOrderSource,
 } from './packingLogic';
+import {
+  mergePickupRowsInitial,
+  parsePickupRowsFromSheetValues,
+  serializePickupRowsToSheetValues,
+} from './googleSheetsSync';
+import { matchPancakeOrderByCode } from './pancakePos';
 import {
   isAnyCodeMatchingActiveLabel,
   createInitialSmartRescanState,
@@ -230,4 +246,333 @@ test('videoTimestampStream formats WIB timestamp and watermark lines accurately'
   assert.equal(lines.primaryLine, '26/12/2026 11:38:09 WIB');
   assert.equal(lines.secondaryLine, 'PACKING · #261226UQ187W · Andi');
 });
+
+test('Instant & Sameday courier resi patterns (Grab Shopee IN-2-, Blitz-ID BEMAWB-, Anteraja Sameday TSA-, Grab TikTok SD-2-) classify accurately and require pickup video', () => {
+  const cases = [
+    {
+      resi: 'IN-2-0ITLIO8M72QIE6S7GJ87',
+      order: '261231B2QYAU64',
+      expectedService: 'Instant',
+      expectedCourier: 'Grab',
+      expectedSource: 'Shopee',
+      expectedBadge: 'Instant · Grab',
+      expectedSheet: 'Instant (Grab Shopee)',
+    },
+    {
+      resi: 'IN-2-0ITLIO8M7256JZ3JWLA7',
+      order: '',
+      expectedService: 'Instant',
+      expectedCourier: 'Grab',
+      expectedSource: 'Shopee',
+      expectedBadge: 'Instant · Grab',
+      expectedSheet: 'Instant (Grab Shopee)',
+    },
+    {
+      resi: 'BEMAWB-00002754359',
+      order: '588127920791324527',
+      expectedService: 'Sameday',
+      expectedCourier: 'Blitz-ID',
+      expectedSource: 'TikTok',
+      expectedBadge: 'Sameday · Blitz-ID',
+      expectedSheet: 'Sameday (Blitz-ID)',
+    },
+    {
+      resi: 'TSA-80871680909',
+      order: '',
+      expectedService: 'Sameday',
+      expectedCourier: 'Anteraja Sameday',
+      expectedSource: 'Lainnya',
+      expectedBadge: 'Sameday · Anteraja Sameday',
+      expectedSheet: 'Sameday (Anteraja Sameday)',
+    },
+    {
+      resi: 'SD-2-0HY7IN3PMVOXX6QTO9P7',
+      order: '',
+      expectedService: 'Instant',
+      expectedCourier: 'Grab',
+      expectedSource: 'TikTok',
+      expectedBadge: 'Instant · Grab',
+      expectedSheet: 'Instant (Grab TikTok)',
+    },
+  ] as const;
+
+  for (const c of cases) {
+    const info = detectResiCourierInfo(c.resi, c.order);
+    assert.ok(info, `Expected courier info for ${c.resi}`);
+    assert.equal(info.serviceType, c.expectedService);
+    assert.equal(info.courierName, c.expectedCourier);
+    assert.equal(info.badgeLabel, c.expectedBadge);
+    assert.equal(info.sheetJenisLabel, c.expectedSheet);
+    assert.equal(info.isVideoRequiredPickup, true);
+
+    assert.equal(detectOrderSource(c.order, c.resi), c.expectedSource);
+    assert.equal(detectPickupPackageJenis(c.resi), 'Instant');
+    assert.equal(isHighConfidenceShippingBarcode(c.resi), true);
+    assert.equal(
+      detectNumberTypeByPola(c.resi, DEFAULT_POLA_NOMOR_ROWS),
+      'nomorResi'
+    );
+    // Must still be detected as nomorResi even if legacy Sheet Pola Nomor has no matching row
+    assert.equal(detectNumberTypeByPola(c.resi, []), 'nomorResi');
+    assert.equal(
+      formatPickupJenisLabel(c.resi, c.order, 'Instant'),
+      c.expectedBadge
+    );
+    assert.equal(
+      formatPickupJenisForSheet(c.resi, c.order, 'Instant'),
+      c.expectedSheet
+    );
+
+    const evalRes = evaluatePickupScan(
+      c.resi,
+      [
+        {
+          nomorOrder: c.order,
+          nomorResi: c.resi,
+          namaPacker: 'Andi',
+          tanggalPacking: '31/12/2026',
+          jamPacking: '14:00',
+          perangkat: 'HP-Gudang-01',
+          linkVideo: 'https://drive.google.com/file/d/vid123/view',
+        },
+      ],
+      [],
+      [],
+      'Andi',
+      'HP-Gudang-01'
+    );
+    assert.equal(
+      evalRes.outcome,
+      'ready_for_instant_recording',
+      `Pickup scan for ${c.resi} must trigger video recording instead of Reguler`
+    );
+  }
+
+  // Round-trip Google Sheets serialization/parsing keeps Instant/Sameday labels & Instant pickupJenis
+  const serialized = serializePickupRowsToSheetValues(
+    cases.map((c, idx) => ({
+      id: `p_${idx}`,
+      nomorOrder: c.order,
+      nomorResi: c.resi,
+      jenisPickup: 'Instant' as const,
+      waktuPickup: '31/12/2026 14:15',
+      tanggalPickup: '31/12/2026',
+      jamPickup: '14:15',
+      timestampMs: Date.now(),
+      namaPetugas: 'Andi',
+      perangkat: 'HP-Gudang-01',
+      videoUrl: 'https://drive.google.com/file/d/pkp1/view',
+    }))
+  );
+  assert.equal(serialized[1][2], 'Instant (Grab Shopee)');
+  assert.equal(serialized[3][2], 'Sameday (Blitz-ID)');
+  assert.equal(serialized[4][2], 'Sameday (Anteraja Sameday)');
+  assert.equal(serialized[5][2], 'Instant (Grab TikTok)');
+
+  const parsed = parsePickupRowsFromSheetValues(serialized);
+  assert.equal(parsed.length, cases.length);
+  for (let i = 0; i < cases.length; i++) {
+    assert.equal(parsed[i].jenisPickup, 'Instant');
+    assert.equal(parsed[i].sumber, cases[i].expectedSource);
+  }
+});
+
+test('normalizePickupJenis & resolveEffectiveOrderSource prevent Instant/Sameday downgrade and upgrade stale Lainnya', () => {
+  assert.equal(
+    normalizePickupJenis('Instant (Grab Shopee)', 'IN-2-0ITLIO8M72QIE6S7GJ87'),
+    'Instant'
+  );
+  assert.equal(
+    normalizePickupJenis('Sameday (Blitz-ID)', 'BEMAWB-00002754359'),
+    'Instant'
+  );
+  assert.equal(
+    normalizePickupJenis('Sameday (Anteraja Sameday)', 'TSA-80871680909'),
+    'Instant'
+  );
+  assert.equal(
+    normalizePickupJenis('Instant (Grab TikTok)', 'SD-2-0HY7IN3PMVOXX6QTO9P7'),
+    'Instant'
+  );
+  // Data lama yg keliru tersimpan sbg Reguler tetap terdeteksi Instant/Sameday dari resi
+  assert.equal(
+    normalizePickupJenis('Reguler', 'IN-2-0ITLIO8M7256JZ3JWLA7'),
+    'Instant'
+  );
+  assert.equal(
+    normalizePickupJenis('Reguler', 'BEMAWB-00002754359'),
+    'Instant'
+  );
+  // Resi reguler asli tetap Reguler
+  assert.equal(
+    normalizePickupJenis('Reguler', 'SPXID06482173922A'),
+    'Reguler'
+  );
+  assert.equal(
+    normalizePickupJenis('Reguler', 'JX9827162534'),
+    'Reguler'
+  );
+
+  // Stale 'Lainnya' di-upgrade ke Shopee / TikTok berdasarkan resi/order
+  assert.equal(
+    resolveEffectiveOrderSource('Lainnya', '', 'IN-2-0ITLIO8M72QIE6S7GJ87'),
+    'Shopee'
+  );
+  assert.equal(
+    resolveEffectiveOrderSource('Lainnya', '', 'SD-2-0HY7IN3PMVOXX6QTO9P7'),
+    'TikTok'
+  );
+  assert.equal(
+    resolveEffectiveOrderSource('Shopee', '', 'BEMAWB-00002754359'),
+    'Shopee'
+  );
+});
+
+test('mergePickupRowsInitial deduplicates order-only vs resi-only rows and preserves videoUrl', () => {
+  const sheetRows = [
+    {
+      id: 'sheet-1',
+      nomorOrder: '261231B2QYAU64',
+      nomorResi: 'IN-2-0ITLIO8M7256JZ3JWLA7',
+      jenisPickup: 'Instant' as const,
+      waktuPickup: '31/12/2026 14:03',
+      tanggalPickup: '31/12/2026',
+      jamPickup: '14:03',
+      timestampMs: 1000,
+      namaPetugas: 'Andi',
+      perangkat: 'HP-01',
+      videoUrl: undefined,
+    },
+  ];
+  const localRows = [
+    {
+      id: 'local-1',
+      nomorOrder: '',
+      nomorResi: 'IN-2-0ITLIO8M7256JZ3JWLA7',
+      jenisPickup: 'Instant' as const,
+      waktuPickup: '31/12/2026 14:03',
+      tanggalPickup: '31/12/2026',
+      jamPickup: '14:03',
+      timestampMs: 1000,
+      namaPetugas: 'Andi',
+      perangkat: 'HP-01',
+      videoUrl: '/api/pickups/video/local-1',
+      durasiDetik: 14,
+      durasiFormatted: '00:14',
+    },
+  ];
+
+  const merged = mergePickupRowsInitial(sheetRows, localRows);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].nomorOrder, '261231B2QYAU64');
+  assert.equal(merged[0].nomorResi, 'IN-2-0ITLIO8M7256JZ3JWLA7');
+  assert.equal(merged[0].videoUrl, '/api/pickups/video/local-1');
+  assert.equal(merged[0].durasiFormatted, '00:14');
+  assert.equal(merged[0].jenisPickup, 'Instant');
+  assert.equal(merged[0].sumber, 'Shopee');
+});
+
+test('filterOrderRowsAdvanced matches courier names (Grab, Blitz-ID, Anteraja, Sameday) and product names', () => {
+  const rows = [
+    {
+      nomorOrder: '261231B2QYAU64',
+      nomorResi: 'IN-2-0ITLIO8M7256JZ3JWLA7',
+      namaPacker: 'Andi',
+      tanggalPacking: '31/12/2026',
+      jamPacking: '13:00',
+      linkVideo: 'https://drive.google.com/file/d/v1/view',
+      perangkat: 'HP-01',
+      product: 'LIVOU - Rowe Knit Tee (Eclipse Black)',
+      sumber: 'Shopee' as const,
+    },
+    {
+      nomorOrder: '588127920791324527',
+      nomorResi: 'BEMAWB-00002754359',
+      namaPacker: 'Budi',
+      tanggalPacking: '31/12/2026',
+      jamPacking: '13:05',
+      linkVideo: 'https://drive.google.com/file/d/v2/view',
+      perangkat: 'HP-01',
+      product: 'CSSCA - Carriere Dress',
+      sumber: 'TikTok' as const,
+    },
+    {
+      nomorOrder: '588127920791399999',
+      nomorResi: 'TSA-80871680909',
+      namaPacker: 'Budi',
+      tanggalPacking: '31/12/2026',
+      jamPacking: '13:10',
+      linkVideo: 'https://drive.google.com/file/d/v3/view',
+      perangkat: 'HP-01',
+      product: 'Nara Dress Ivory',
+      sumber: 'TikTok' as const,
+    },
+  ];
+
+  const grabResults = filterOrderRowsAdvanced(rows, [], {
+    ...EMPTY_DATA_FILTER_CRITERIA,
+    searchTerm: 'Grab',
+  });
+  assert.equal(grabResults.length, 1);
+  assert.equal(grabResults[0].nomorResi, 'IN-2-0ITLIO8M7256JZ3JWLA7');
+
+  const blitzResults = filterOrderRowsAdvanced(rows, [], {
+    ...EMPTY_DATA_FILTER_CRITERIA,
+    searchTerm: 'Blitz-ID',
+  });
+  assert.equal(blitzResults.length, 1);
+  assert.equal(blitzResults[0].nomorResi, 'BEMAWB-00002754359');
+
+  const samedayResults = filterOrderRowsAdvanced(rows, [], {
+    ...EMPTY_DATA_FILTER_CRITERIA,
+    searchTerm: 'Sameday',
+  });
+  assert.equal(samedayResults.length, 2);
+
+  const productResults = filterOrderRowsAdvanced(rows, [], {
+    ...EMPTY_DATA_FILTER_CRITERIA,
+    searchTerm: 'Carriere Dress',
+  });
+  assert.equal(productResults.length, 1);
+  assert.equal(productResults[0].nomorOrder, '588127920791324527');
+});
+
+test('matchPancakeOrderByCode matches partner.tracking_number and hyphen-insensitive Instant/Sameday resi', () => {
+  const orders = [
+    {
+      id: 'ord-1',
+      display_id: '588127920791324527',
+      partner: { tracking_number: 'BEMAWB00002754359' },
+      items: [{ variation_info: { name: 'Carriere Dress' }, quantity: 1 }],
+    },
+    {
+      id: 'ord-2',
+      display_id: '261231B2QYAU64',
+      partner_info: { tracking_number: 'IN-2-0ITLIO8M72QIE6S7GJ87' },
+      items: [{ variation_info: { name: 'Rowe Knit Tee' }, quantity: 1 }],
+    },
+  ];
+
+  const matchedBlitz = matchPancakeOrderByCode(orders, ['BEMAWB-00002754359']);
+  assert.ok(matchedBlitz);
+  assert.equal(matchedBlitz.nomorOrder, '588127920791324527');
+
+  const matchedGrabNoHyphen = matchPancakeOrderByCode(orders, ['IN20ITLIO8M72QIE6S7GJ87']);
+  assert.ok(matchedGrabNoHyphen);
+  assert.equal(matchedGrabNoHyphen.nomorOrder, '261231B2QYAU64');
+});
+
+test('GOOGLE_APPS_SCRIPT_CODE parses as valid JavaScript with properly escaped Instant/Sameday regexes', () => {
+  assert.doesNotThrow(() => {
+    // Parse-only check: memverifikasi tidak ada syntax error atau escaping regex rusak di template Apps Script
+    // eslint-disable-next-line no-new-func
+    new Function(GOOGLE_APPS_SCRIPT_CODE);
+  });
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^IN-\\d+-[A-Za-z0-9]+$/i'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^SD-\\d+-[A-Za-z0-9]+$/i'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^BEMAWB-[A-Za-z0-9]+$/i'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^TSA-[A-Za-z0-9]+$/i'));
+});
+
+
 

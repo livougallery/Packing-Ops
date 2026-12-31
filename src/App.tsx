@@ -33,6 +33,8 @@ import {
   buildPickupVideoFileName,
   detectOrderSource,
   detectNumberTypeByPola,
+  normalizePickupJenis,
+  resolveEffectiveOrderSource,
   extractNormalizedCodeTokens,
   formatDurationMMSS,
   getWibDateTimeParts,
@@ -654,8 +656,16 @@ export function App() {
         const existing = prevMap.get(srv.id);
         return {
           ...srv,
-          jenisPickup: srv.jenisPickup === 'Instant' ? 'Instant' : 'Reguler',
-          sumber: srv.sumber || detectOrderSource(srv.nomorOrder, srv.nomorResi),
+          jenisPickup: normalizePickupJenis(
+            srv.jenisPickup,
+            srv.nomorResi,
+            srv.nomorOrder
+          ),
+          sumber: resolveEffectiveOrderSource(
+            srv.sumber,
+            srv.nomorOrder,
+            srv.nomorResi
+          ),
           localVideoUrl: srv.localVideoUrl || existing?.localVideoUrl || '',
         };
       });
@@ -2269,16 +2279,16 @@ export function App() {
             if (data.outcome === 'success' && data.pickupRecord) {
               const savedRec: PickupRecord = {
                 ...data.pickupRecord,
-                jenisPickup:
-                  data.pickupRecord.jenisPickup === 'Instant'
-                    ? 'Instant'
-                    : 'Reguler',
-                sumber:
-                  data.pickupRecord.sumber ||
-                  detectOrderSource(
-                    data.pickupRecord.nomorOrder,
-                    data.pickupRecord.nomorResi
-                  ),
+                jenisPickup: normalizePickupJenis(
+                  data.pickupRecord.jenisPickup,
+                  data.pickupRecord.nomorResi,
+                  data.pickupRecord.nomorOrder
+                ),
+                sumber: resolveEffectiveOrderSource(
+                  data.pickupRecord.sumber,
+                  data.pickupRecord.nomorOrder,
+                  data.pickupRecord.nomorResi
+                ),
               };
               setPickupRecords((prev) => {
                 const next = [
@@ -2669,19 +2679,23 @@ export function App() {
           }
 
           const data = await response.json().catch(() => null);
-          if (response.ok && data?.status === 'ok' && data.pickupRecord) {
+          if (response.ok && data?.status === 'ok' && (data.pickupRecord || data.existingPickup)) {
+            const serverRec = data.pickupRecord || data.existingPickup;
             syncedToServer = true;
             syncedRecord = {
-              ...data.pickupRecord,
-              jenisPickup: 'Instant',
-              sumber:
-                data.pickupRecord.sumber ||
-                detectOrderSource(
-                  data.pickupRecord.nomorOrder,
-                  data.pickupRecord.nomorResi
-                ),
+              ...serverRec,
+              jenisPickup: normalizePickupJenis(
+                serverRec.jenisPickup || 'Instant',
+                serverRec.nomorResi || params.nomorResi,
+                serverRec.nomorOrder || params.nomorOrder
+              ),
+              sumber: resolveEffectiveOrderSource(
+                serverRec.sumber,
+                serverRec.nomorOrder || params.nomorOrder,
+                serverRec.nomorResi || params.nomorResi
+              ),
               localVideoUrl:
-                localVideoUrl || data.pickupRecord.localVideoUrl || '',
+                localVideoUrl || serverRec.localVideoUrl || '',
               uploadStatus: 'synced',
               uploadProgressPct: 100,
             };

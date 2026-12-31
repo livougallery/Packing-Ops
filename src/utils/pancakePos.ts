@@ -297,8 +297,12 @@ export function matchPancakeOrderByCode(
       String(rawRec.extend_code || ''),
       String(rawRec.tracking_number || ''),
       String(rawRec.tracking_code || ''),
+      String(partner.tracking_number || ''),
+      String(partner.tracking_code || ''),
       String(partner.order_number_vtp || ''),
       String(partner.extend_code || ''),
+      String(partnerInfo.tracking_number || ''),
+      String(partnerInfo.tracking_code || ''),
       String(partnerInfo.order_number_vtp || ''),
       String(partnerInfo.extend_code || ''),
     ]
@@ -306,6 +310,18 @@ export function matchPancakeOrderByCode(
       .filter(Boolean);
 
     if (cleanCandidates.some((cand) => orderKeys.includes(cand))) {
+      return mapped;
+    }
+
+    const compactOrderKeys = orderKeys
+      .map((k) => k.replace(/[^A-Z0-9]/g, ''))
+      .filter((k) => k.length >= 8);
+    if (
+      cleanCandidates.some((cand) => {
+        const compactCand = cand.replace(/[^A-Z0-9]/g, '');
+        return compactCand.length >= 8 && compactOrderKeys.includes(compactCand);
+      })
+    ) {
       return mapped;
     }
   }

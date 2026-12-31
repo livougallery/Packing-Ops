@@ -41,6 +41,9 @@ import {
   extractNormalizedCodeTokens,
   detectOrderSource,
   detectNumberTypeByPola,
+  formatPickupJenisForSheet,
+  normalizePickupJenis,
+  resolveEffectiveOrderSource,
   sanitizePolaNomorRows,
   type OrderSource,
   type RecordingRecord,
@@ -471,6 +474,38 @@ const serverPolaNomorRows: ServerPolaNomorRow[] = [
   },
   {
     jenis: 'Resi',
+    namaPola: 'Resi Instant Grab Shopee (IN-2-)',
+    awalan: 'IN-2-',
+    panjang: '12-35',
+    format: '^IN-\\d+-[A-Za-z0-9]+$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi Instant Grab TikTok (SD-2-)',
+    awalan: 'SD-2-',
+    panjang: '12-35',
+    format: '^SD-\\d+-[A-Za-z0-9]+$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi Sameday Blitz-ID (BEMAWB-)',
+    awalan: 'BEMAWB-',
+    panjang: '12-28',
+    format: '^BEMAWB-[A-Za-z0-9]+$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi Sameday Anteraja Sameday (TSA-)',
+    awalan: 'TSA-',
+    panjang: '10-24',
+    format: '^TSA-[A-Za-z0-9]+$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
     namaPola: 'Resi Kurir Instan / GoSend (GK-)',
     awalan: 'GK-',
     panjang: '10-18',
@@ -481,7 +516,7 @@ const serverPolaNomorRows: ServerPolaNomorRow[] = [
     jenis: 'Resi',
     namaPola: 'Resi Diawali Huruf Lain (Reguler)',
     awalan: '',
-    panjang: '8-25',
+    panjang: '8-35',
     format: '^[A-Za-z][A-Za-z0-9-]*\\d[A-Za-z0-9-]*$',
     aktif: 'Ya',
   },
@@ -1692,12 +1727,83 @@ async function pullAllTabsFromGoogleSheet(
       }
     }
     if (parsedPickup.length > 0) {
+      const existingPickupByKey = new Map<string, ServerPickupRecord>();
+      for (const prevP of serverPickupRecords) {
+        if (prevP.nomorOrder) {
+          existingPickupByKey.set(`O:${prevP.nomorOrder.toUpperCase()}`, prevP);
+        }
+        if (prevP.nomorResi) {
+          existingPickupByKey.set(`R:${prevP.nomorResi.toUpperCase()}`, prevP);
+        }
+      }
+      const enrichedPickups = parsedPickup.map((sheetP) => {
+        const prev =
+          (sheetP.nomorResi &&
+            existingPickupByKey.get(`R:${sheetP.nomorResi.toUpperCase()}`)) ||
+          (sheetP.nomorOrder &&
+            existingPickupByKey.get(`O:${sheetP.nomorOrder.toUpperCase()}`)) ||
+          null;
+        return {
+          ...sheetP,
+          id: prev?.id || sheetP.id,
+          jenisPickup: normalizePickupJenis(
+            sheetP.jenisPickup,
+            sheetP.nomorResi || prev?.nomorResi,
+            sheetP.nomorOrder || prev?.nomorOrder
+          ),
+          sumber: resolveEffectiveOrderSource(
+            sheetP.sumber || prev?.sumber,
+            sheetP.nomorOrder || prev?.nomorOrder,
+            sheetP.nomorResi || prev?.nomorResi
+          ),
+          videoUrl: sheetP.videoUrl || prev?.videoUrl || undefined,
+          fileName: sheetP.fileName || prev?.fileName,
+          durasiDetik: sheetP.durasiDetik || prev?.durasiDetik,
+          durasiFormatted: sheetP.durasiFormatted || prev?.durasiFormatted,
+          dateFolder: prev?.dateFolder,
+          orderFolderName: prev?.orderFolderName,
+        };
+      });
       serverPickupRecords.length = 0;
-      serverPickupRecords.push(...parsedPickup);
+      serverPickupRecords.push(...enrichedPickups);
     }
     if (parsedRetur.length > 0) {
+      const existingReturByKey = new Map<string, ReturRecord>();
+      for (const prevR of serverReturRecords) {
+        if (prevR.nomorOrder) {
+          existingReturByKey.set(`O:${prevR.nomorOrder.toUpperCase()}`, prevR);
+        }
+        if (prevR.nomorResi) {
+          existingReturByKey.set(`R:${prevR.nomorResi.toUpperCase()}`, prevR);
+        }
+      }
+      const enrichedReturs = parsedRetur.map((sheetR) => {
+        const prev =
+          (sheetR.nomorOrder &&
+            existingReturByKey.get(`O:${sheetR.nomorOrder.toUpperCase()}`)) ||
+          (sheetR.nomorResi &&
+            existingReturByKey.get(`R:${sheetR.nomorResi.toUpperCase()}`)) ||
+          null;
+        return {
+          ...sheetR,
+          id: prev?.id || sheetR.id,
+          sumber: resolveEffectiveOrderSource(
+            sheetR.sumber || prev?.sumber,
+            sheetR.nomorOrder || prev?.nomorOrder,
+            sheetR.nomorResi || prev?.nomorResi
+          ),
+          photos:
+            sheetR.photos && sheetR.photos.length > 0
+              ? sheetR.photos
+              : prev?.photos || [],
+          videoUrl: sheetR.videoUrl || prev?.videoUrl || '',
+          videoFileName: sheetR.videoFileName || prev?.videoFileName || '',
+          videoDurationSeconds:
+            sheetR.videoDurationSeconds || prev?.videoDurationSeconds || 0,
+        };
+      });
       serverReturRecords.length = 0;
-      serverReturRecords.push(...(parsedRetur as ReturRecord[]));
+      serverReturRecords.push(...(enrichedReturs as ReturRecord[]));
     }
     if (parsedPackers.length > 0) {
       serverDaftarPacker.length = 0;
@@ -1857,10 +1963,7 @@ function loadPersistedDb(): void {
           product: String(r.product ?? '').trim() || seedMatch?.product || '',
           ceklisProduk:
             String(r.ceklisProduk ?? '').trim() || seedMatch?.ceklisProduk || '',
-          sumber:
-            r.sumber === 'Shopee' || r.sumber === 'TikTok' || r.sumber === 'Lainnya'
-              ? r.sumber
-              : detectOrderSource(nomorOrder, nomorResi),
+          sumber: resolveEffectiveOrderSource(r.sumber, nomorOrder, nomorResi),
         });
       }
     }
@@ -1869,10 +1972,12 @@ function loadPersistedDb(): void {
       for (const p of parsed.pickups) {
         serverPickupRecords.push({
           ...p,
-          sumber:
-            p.sumber === 'Shopee' || p.sumber === 'TikTok' || p.sumber === 'Lainnya'
-              ? p.sumber
-              : detectOrderSource(p.nomorOrder, p.nomorResi),
+          jenisPickup: normalizePickupJenis(
+            p.jenisPickup,
+            p.nomorResi,
+            p.nomorOrder
+          ),
+          sumber: resolveEffectiveOrderSource(p.sumber, p.nomorOrder, p.nomorResi),
         });
       }
     }
@@ -1883,10 +1988,7 @@ function loadPersistedDb(): void {
         serverReturRecords.push({
           ...r,
           photos: Array.isArray(r.photos) ? r.photos : [],
-          sumber:
-            r.sumber === 'Shopee' || r.sumber === 'TikTok' || r.sumber === 'Lainnya'
-              ? r.sumber
-              : detectOrderSource(r.nomorOrder, r.nomorResi),
+          sumber: resolveEffectiveOrderSource(r.sumber, r.nomorOrder, r.nomorResi),
         });
       }
     }
@@ -5582,6 +5684,11 @@ async function startServer() {
                     nomorOrder: pickupRecord.nomorOrder,
                     nomorResi: pickupRecord.nomorResi,
                     jenisPickup: 'Instant',
+                    jenisDetail: formatPickupJenisForSheet(
+                      pickupRecord.nomorResi,
+                      pickupRecord.nomorOrder,
+                      'Instant'
+                    ),
                     namaPetugas: pickupRecord.namaPetugas,
                     waktuPickup: pickupRecord.waktuPickup,
                     tanggalPickup: pickupRecord.tanggalPickup,

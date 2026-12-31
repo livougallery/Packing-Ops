@@ -74,6 +74,7 @@ import {
   buildTodaysSuccessfulPackagesList,
   getWibDateTimeParts,
   detectOrderSource,
+  detectResiCourierInfo,
   getOrderRowStableKey,
   isDirectPlayableVideoUrl,
   getPrimaryRecordingIdentifier,
@@ -3749,7 +3750,13 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             successfulPackages.map((item) => {
               const rec = item.recordingRecord;
               const itemSource =
-                item.sumber || detectOrderSource(item.nomorOrder, item.nomorResi);
+                item.sumber && item.sumber !== 'Lainnya'
+                  ? item.sumber
+                  : detectOrderSource(item.nomorOrder, item.nomorResi);
+              const courierInfo = detectResiCourierInfo(
+                item.nomorResi,
+                item.nomorOrder
+              );
               const itemKey = getOrderRowStableKey({
                 nomorOrder: item.nomorOrder,
                 nomorResi: item.nomorResi,
@@ -3794,9 +3801,16 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     <span className="text-neutral-500 dark:text-neutral-400 shrink-0">
                       Resi
                     </span>
-                    <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 truncate">
-                      {item.nomorResi || '-'}
-                    </span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {courierInfo && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[10px] font-semibold shrink-0 whitespace-nowrap">
+                          {courierInfo.badgeLabel}
+                        </span>
+                      )}
+                      <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 truncate">
+                        {item.nomorResi || '-'}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="flex items-start justify-between gap-2 mt-1">
