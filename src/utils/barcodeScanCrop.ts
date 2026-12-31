@@ -147,3 +147,99 @@ export function computeBarcodeScanCropRect(
     zone,
   };
 }
+
+/**
+ * Menentukan apakah frame saat ini perlu menjalankan Pass 2 (deep pass: tryHarder + tryDownscale + semua 12 format).
+ * Menjalankan deep pass di SETIAP frame kosong membuat worker macet 300–600ms di iPhone/HP dan membuang frame fokus baru.
+ * Dengan pola 1 dari 4 frame (fastMode) atau 1 dari 3 frame (recording), 75% frame selesai ~15–35ms (respons instan)
+ * sementara label buram/kecil tetap tertangkap otomatis setiap ~140ms.
+ */
+export function shouldRunDeepBarcodePass(
+  frameId: number,
+  fastMode: boolean = true
+): boolean {
+  const safeId = Math.max(1, Math.abs(Math.trunc(frameId)));
+  const stride = fastMode ? 4 : 3;
+  return safeId % stride === 0;
+}
+
+/**
+ * Memberi skor prioritas pada kandidat barcode yang terbaca dalam 1 frame.
+ * Memastikan barcode pengiriman/order (SPXID, IN-, SD-, BEMAWB, TSA, GK-, 34..., 26..., 58..., JX, JN, dll.)
+ * SELALU dipilih dibanding QR sortir pendek (seperti 8WFZ / 6BXU) atau URL web acak pada label yang sama.
+ */
+export function scoreBarcodeCandidate(
+  rawCode: string,
+  format?: string,
+  polaMatchType?: 'nomorOrder' | 'nomorResi' | 'unknown'
+): number {
+  const clean = String(rawCode || '').trim();
+  if (!clean) return -1000;
+
+  let score = 0;
+  const fmt = String(format || '').toLowerCase();
+
+  if (
+    fmt.includes('code128') ||
+    fmt.includes('code_128') ||
+    fmt.includes('code39') ||
+    fmt.includes('code_39') ||
+    fmt.includes('code93') ||
+    fmt.includes('code_93') ||
+    fmt.includes('itf') ||
+    fmt.includes('codabar')
+  ) {
+    score += 40;
+  }
+
+  if (/^https?:\/\//i.test(clean) || /\s/.test(clean)) {
+    score -= 60;
+  }
+
+  if (polaMatchType === 'nomorResi' || polaMatchType === 'nomorOrder') {
+    score += 45;
+  }
+
+  if (clean.length >= 8 && clean.length <= 36 && /^[A-Za-z0-9._#-]+$/.test(clean)) {
+    score += 30;
+  } else if (clean.length < 6) {
+    score -= 35;
+  }
+
+  if (
+    /^(SPXID|SPX|JX|JP|JT|JN|ID|TKP|SCP|CM|AN|GK|RTN|RET)[A-Z0-9-]{6,}$/i.test(clean) ||
+    /^(IN-\d+-|SD-\d+-|BEMAWB-?|TSA-?)[A-Z0-9-]{5,}$/i.test(clean) ||
+    /^34\d{11,20}$/.test(clean) ||
+    /^2[0-9]{5}[A-Z0-9]{6,}$/i.test(clean) ||
+    /^5[0-9]{14,}$/.test(clean) ||
+    /^[0-9]{12,24}$/.test(clean)
+  ) {
+    score += 35;
+  }
+
+  return score;
+}
+
+export function pickBestShippingBarcode(
+  candidates: ReadonlyArray<string | { code: string; format?: string }>,
+  resolvePolaType?: (code: string) => 'nomorOrder' | 'nomorResi' | 'unknown'
+): string | null {
+  let bestCode: string | null = null;
+  let bestScore = -Infinity;
+
+  for (const item of candidates) {
+    const raw = typeof item === 'string' ? item : item?.code;
+    const format = typeof item === 'string' ? undefined : item?.format;
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const polaType = resolvePolaType ? resolvePolaType(clean) : undefined;
+    const score = scoreBarcodeCandidate(clean, format, polaType);
+    if (score > bestScore) {
+      bestScore = score;
+      bestCode = clean;
+    }
+  }
+
+  return bestCode;
+}
+

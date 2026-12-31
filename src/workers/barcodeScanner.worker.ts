@@ -22,14 +22,20 @@ import {
   MultiFormatReader,
   RGBLuminanceSource,
 } from '@zxing/library';
+import {
+  scoreBarcodeCandidate,
+  shouldRunDeepBarcodePass,
+} from '../utils/barcodeScanCrop';
 
 export interface ScanFrameWorkerRequest {
   id: number;
   width: number;
   height: number;
-  buffer: ArrayBuffer;
+  buffer?: ArrayBuffer;
   /** True saat mode scan awal (bukan multi-barcode smart stop) untuk respons super cepat */
   fastMode?: boolean;
+  /** True untuk pre-warm WASM lebih awal saat kamera baru mulai dibuka */
+  warmup?: boolean;
 }
 
 export interface ScanFrameWorkerResponse {
@@ -38,9 +44,23 @@ export interface ScanFrameWorkerResponse {
   codes?: string[];
   format?: string;
   engine: 'worker-wasm' | 'worker-js';
+  warmedUp?: boolean;
 }
 
-const SUPPORTED_WASM_FORMATS: ReaderOptions['formats'] = [
+// 8 format inti label pengiriman & e-commerce untuk Pass 1 super cepat (~15-35ms)
+const FAST_SHIPPING_WASM_FORMATS: ReaderOptions['formats'] = [
+  'Code128',
+  'Code39',
+  'Code93',
+  'Codabar',
+  'ITF',
+  'EAN13',
+  'UPCA',
+  'QRCode',
+];
+
+// Semua 12 format (termasuk DataMatrix, PDF417, EAN8, UPCE) untuk Pass 2 deep pass berkala
+const ALL_SUPPORTED_WASM_FORMATS: ReaderOptions['formats'] = [
   'Code128',
   'Code39',
   'Code93',
@@ -55,20 +75,20 @@ const SUPPORTED_WASM_FORMATS: ReaderOptions['formats'] = [
   'PDF417',
 ];
 
-// Pass 1: Super cepat (~20-45ms di iPhone/Android) — tryRotate: true langsung aktif agar barcode
-// pada posisi HP LANDSCAPE maupun label miring/vertikal 90° langsung terbaca di Pass 1 tanpa menunggu Pass 2!
+// Pass 1: Super cepat (~15-35ms di iPhone/Android) — tryRotate: true langsung aktif untuk landscape/miring,
+// tryDownscale: false karena ROI sudah dicrop proporsional di main thread (memotong waktu decode 2x-3x!)
 const WASM_FAST_OPTIONS: ReaderOptions = {
-  formats: SUPPORTED_WASM_FORMATS,
+  formats: FAST_SHIPPING_WASM_FORMATS,
   tryHarder: false,
   tryRotate: true,
   tryInvert: false,
-  tryDownscale: true,
+  tryDownscale: false,
   maxNumberOfSymbols: 2,
 };
 
-// Pass 2: Deep pass (dipanggil hanya jika Pass 1 kosong) — mendukung barcode sangat kecil/buram/miring
+// Pass 2: Deep pass (hanya dipanggil tiap 1 dari 4 frame kosong agar worker tidak membuang frame fokus baru!)
 const WASM_DEEP_OPTIONS: ReaderOptions = {
-  formats: SUPPORTED_WASM_FORMATS,
+  formats: ALL_SUPPORTED_WASM_FORMATS,
   tryHarder: true,
   tryRotate: true,
   tryInvert: false,
@@ -77,13 +97,12 @@ const WASM_DEEP_OPTIONS: ReaderOptions = {
 };
 
 // Mode multi-barcode (untuk Smart Re-Scan Stop pada label Shopee Instant yang punya 1D + QR sekaligus)
-// tryRotate: true aktif di Pass 1 agar rescan selesai di posisi HP landscape tetap secepat portrait.
 const WASM_MULTI_FAST_OPTIONS: ReaderOptions = {
-  formats: SUPPORTED_WASM_FORMATS,
+  formats: FAST_SHIPPING_WASM_FORMATS,
   tryHarder: false,
   tryRotate: true,
   tryInvert: false,
-  tryDownscale: true,
+  tryDownscale: false,
   maxNumberOfSymbols: 4,
 };
 
@@ -98,6 +117,7 @@ function ensureWasmConfigured(): void {
     const origin =
       typeof self !== 'undefined' && self.location ? self.location.origin : '';
     prepareZXingModule({
+      fireImmediately: true,
       overrides: {
         locateFile: (path: string, prefix: string) => {
           if (path.endsWith('.wasm') && origin) {
@@ -111,6 +131,9 @@ function ensureWasmConfigured(): void {
     wasmDisabled = true;
   }
 }
+
+// Mulai download & kompilasi WASM segera saat worker dibuat (paralel dengan getUserMedia!)
+ensureWasmConfigured();
 
 function getJsFallbackReader(): MultiFormatReader {
   if (!jsReader) {
@@ -180,41 +203,22 @@ function decodeWithJsFallback(
   return null;
 }
 
-function scoreShippingBarcodeCandidate(text: string, format?: string): number {
-  const clean = text.trim();
-  if (!clean) return -100;
-  let score = 0;
-  const fmt = String(format || '').toLowerCase();
-  // Prioritaskan barcode 1D pengiriman (Code128/Code39/Code93/ITF) dibanding QR kecil
-  if (
-    fmt.includes('code128') ||
-    fmt.includes('code_128') ||
-    fmt.includes('code39') ||
-    fmt.includes('code93') ||
-    fmt.includes('itf') ||
-    fmt.includes('codabar')
-  ) {
-    score += 40;
-  }
-  // Hindari URL web acak atau kode sortir super pendek (<= 5 karakter) bila ada kode resi/order
-  if (/^https?:\/\//i.test(clean)) {
-    score -= 35;
-  }
-  if (clean.length >= 8 && clean.length <= 32 && /^[A-Za-z0-9._#-]+$/.test(clean)) {
-    score += 30;
-  } else if (clean.length < 6) {
-    score -= 20;
-  }
-  if (/^(SPXID|JX|JP|JT|ID|JN|SCP|RTN|RET|2[0-9]{5}[A-Z0-9]{6,}|5[0-9]{14,}|[0-9]{12,24})/i.test(clean)) {
-    score += 25;
-  }
-  return score;
-}
-
 self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
   const reqId = event?.data?.id ?? 0;
   try {
-    const { id, width, height, buffer, fastMode } = event.data;
+    const { id, width, height, buffer, fastMode, warmup } = event.data;
+    if (warmup) {
+      ensureWasmConfigured();
+      self.postMessage({
+        id,
+        code: null,
+        codes: [],
+        engine: wasmDisabled ? 'worker-js' : 'worker-wasm',
+        warmedUp: true,
+      } satisfies ScanFrameWorkerResponse);
+      return;
+    }
+
     if (!buffer || width <= 0 || height <= 0) {
       self.postMessage({
         id,
@@ -232,7 +236,7 @@ self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
         ensureWasmConfigured();
         const imageData = new ImageData(rgba, width, height);
 
-        // Pass 1: Ultra-cepat untuk kunci instan
+        // Pass 1: Ultra-cepat (~15-35ms) untuk kunci instan pada frame fokus pertama
         let results = await readBarcodes(
           imageData,
           fastMode ? WASM_FAST_OPTIONS : WASM_MULTI_FAST_OPTIONS
@@ -246,8 +250,12 @@ self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
             r.text.trim().length > 0
         );
 
-        // Pass 2: Deep pass (rotasi + tryHarder) hanya bila Pass 1 belum menemukan barcode
-        if (validResults.length === 0) {
+        // Pass 2: Deep pass (tryHarder + tryDownscale + 12 format) hanya tiap 1 dari 4 frame kosong
+        // agar worker tidak memblokir frame-frame kamera baru yang jauh lebih tajam!
+        if (
+          validResults.length === 0 &&
+          shouldRunDeepBarcodePass(id, Boolean(fastMode))
+        ) {
           results = await readBarcodes(imageData, WASM_DEEP_OPTIONS);
           validResults = (results || []).filter(
             (r) =>
@@ -261,8 +269,8 @@ self.onmessage = async (event: MessageEvent<ScanFrameWorkerRequest>) => {
         if (validResults.length > 0) {
           const sorted = [...validResults].sort(
             (a, b) =>
-              scoreShippingBarcodeCandidate(b.text, b.format) -
-              scoreShippingBarcodeCandidate(a.text, a.format)
+              scoreBarcodeCandidate(b.text, b.format) -
+              scoreBarcodeCandidate(a.text, a.format)
           );
           const uniqueCodes = Array.from(
             new Set(sorted.map((r) => r.text.trim()).filter(Boolean))

@@ -79,7 +79,10 @@ import {
   isDirectPlayableVideoUrl,
   getPrimaryRecordingIdentifier,
 } from '../utils/packingLogic';
-import { computeBarcodeScanCropRect } from '../utils/barcodeScanCrop';
+import {
+  computeBarcodeScanCropRect,
+  pickBestShippingBarcode,
+} from '../utils/barcodeScanCrop';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
 import {
   isIOSDevice,
@@ -330,6 +333,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const aiServiceUnavailableRef = useRef<boolean>(false);
   const aiRateLimitUntilMsRef = useRef<number>(0);
   const localOcrModeUntilMsRef = useRef<number>(0);
+  const isProcessingStartScanRef = useRef<boolean>(false);
+  const lastBgOrderRefreshMsRef = useRef<number>(0);
 
   // State & ref untuk "Scan Ulang Pintar" (label aman tampil penuh di awal, tahan 2 detik saat selesai)
   const smartRescanRef = useRef<SmartRescanState | null>(null);
@@ -1637,66 +1642,69 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   );
 
   /**
-   * Evaluasi kode yang discan saat kondisi SIAP SCAN:
-   * - Jika nomor belum ditemukan di cache lokal, tarik otomatis 1x dari tab "Data Packing" (& "Pola Nomor") di latar belakang.
-   * - Cek pengaman scan ganda / resi ganda lintas order.
-   * - Jika aman, langsung mulai rekam tanpa dialog!
+   * Evaluasi kode yang discan saat kondisi SIAP SCAN secara INSTAN (0ms):
+   * - Langsung evaluasi terhadap cache Data Packing + Rekaman lokal yang sudah tersinkron realtime via SSE
+   *   agar rekaman mulai seketika tanpa menunggu request Google Sheets yang lambat (2–6 detik).
+   * - Jika nomor belum ada di cache lokal, sinkronisasi ringan tetap dijalankan di latar belakang (non-blocking).
    */
   const processStartScanWithSafety = useCallback(
     async (scannedCode: string) => {
-      const cleanCode = scannedCode.trim();
-      const lower = cleanCode.toLowerCase();
+      if (isProcessingStartScanRef.current || isRecordingRef.current) return;
+      isProcessingStartScanRef.current = true;
+      try {
+        const cleanCode = scannedCode.trim();
+        const lower = cleanCode.toLowerCase();
 
-      let currentRows = orderRows;
-      const foundInLocal = currentRows.some(
-        (r) =>
-          (r.nomorOrder && r.nomorOrder.trim().toLowerCase() === lower) ||
-          (r.nomorResi && r.nomorResi.trim().toLowerCase() === lower)
-      );
+        const currentRows = orderRows;
+        const foundInLocal = currentRows.some(
+          (r) =>
+            (r.nomorOrder && r.nomorOrder.trim().toLowerCase() === lower) ||
+            (r.nomorResi && r.nomorResi.trim().toLowerCase() === lower)
+        );
 
-      // Jika nomor belum ada di cache Data Packing, coba tarik 1x dari Google Sheet
-      if (!foundInLocal) {
-        try {
-          currentRows = await onRefreshOrderRows();
-        } catch {
-          currentRows = orderRows;
+        clearDuplicateScanBanner();
+
+        // [AWAL BAGIAN YANG DIGANTI DI ScannerRecorderView.tsx: Penanganan Scan Ganda (Banner ~4 Detik Tanpa Tombol & Redam 10 Detik)]
+        const evaluation = evaluateScanStartSafety(
+          cleanCode,
+          currentRows,
+          recordings,
+          polaRows
+        );
+
+        if (
+          evaluation.warningType === 'ALREADY_RECORDED' &&
+          evaluation.alreadyRecordedInfo
+        ) {
+          const nowMs = Date.now();
+          // Catat timestamp pemberitahuan pertama agar nomor yang sama tidak memicu pemberitahuan baru selama 10 detik
+          duplicateScanCooldownMapRef.current[lower] = nowMs;
+
+          playSoundFeedback('warning', isSoundActive);
+          triggerFlash('red');
+
+          showDuplicateScanBanner(evaluation.alreadyRecordedInfo);
+          return;
         }
+
+        if (evaluation.warningType === 'SHARED_RESI_MULTIPLE_ORDERS') {
+          playSoundFeedback('warning', isSoundActive);
+          triggerFlash('amber');
+          setPendingWarningDialog(evaluation);
+          return;
+        }
+
+        await beginRecordingForOrder(evaluation.matchedOrder);
+
+        // Sinkronisasi latar belakang non-blocking (dibatasi maksimal tiap 45 detik) agar tidak pernah menahan scan
+        if (!foundInLocal && Date.now() - lastBgOrderRefreshMsRef.current > 45_000) {
+          lastBgOrderRefreshMsRef.current = Date.now();
+          void onRefreshOrderRows().catch(() => {});
+        }
+        // [AKHIR BAGIAN YANG DIGANTI DI ScannerRecorderView.tsx: Penanganan Scan Ganda (Banner ~4 Detik Tanpa Tombol & Redam 10 Detik)]
+      } finally {
+        isProcessingStartScanRef.current = false;
       }
-
-      clearDuplicateScanBanner();
-
-      // [AWAL BAGIAN YANG DIGANTI DI ScannerRecorderView.tsx: Penanganan Scan Ganda (Banner ~4 Detik Tanpa Tombol & Redam 10 Detik)]
-      const evaluation = evaluateScanStartSafety(
-        cleanCode,
-        currentRows,
-        recordings,
-        polaRows
-      );
-
-      if (
-        evaluation.warningType === 'ALREADY_RECORDED' &&
-        evaluation.alreadyRecordedInfo
-      ) {
-        const nowMs = Date.now();
-        // Catat timestamp pemberitahuan pertama agar nomor yang sama tidak memicu pemberitahuan baru selama 10 detik
-        duplicateScanCooldownMapRef.current[lower] = nowMs;
-
-        playSoundFeedback('warning', isSoundActive);
-        triggerFlash('red');
-
-        showDuplicateScanBanner(evaluation.alreadyRecordedInfo);
-        return;
-      }
-
-      if (evaluation.warningType === 'SHARED_RESI_MULTIPLE_ORDERS') {
-        playSoundFeedback('warning', isSoundActive);
-        triggerFlash('amber');
-        setPendingWarningDialog(evaluation);
-        return;
-      }
-
-      await beginRecordingForOrder(evaluation.matchedOrder);
-      // [AKHIR BAGIAN YANG DIGANTI DI ScannerRecorderView.tsx: Penanganan Scan Ganda (Banner ~4 Detik Tanpa Tombol & Redam 10 Detik)]
     },
     [
       orderRows,
@@ -1766,11 +1774,16 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
 
       if (!isRecordingRef.current) {
         lastScanRef.current = { code, timestamp: nowMs };
-        // Tangkap frame label pengiriman tepat saat barcode terbaca + frame cadangan 280ms setelah kamera fokus
-        initialScanFrameRef.current = captureLiveCameraFrame();
+        // Mulai rekaman dulu (0ms delay), lalu tangkap frame label secara non-blocking agar suara beep & REC muncul seketika
+        initialScanFrameRef.current = firstCandidateFrameRef.current || null;
         followUpScanFrameRef.current = null;
+        window.requestAnimationFrame(() => {
+          if (!initialScanFrameRef.current) {
+            initialScanFrameRef.current = captureLiveCameraFrame(1152, 0.84);
+          }
+        });
         window.setTimeout(() => {
-          followUpScanFrameRef.current = captureLiveCameraFrame();
+          followUpScanFrameRef.current = captureLiveCameraFrame(1152, 0.84);
         }, 280);
         await processStartScanWithSafety(code);
       } else {
@@ -2037,6 +2050,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
 
     let isMounted = true;
     let scanIntervalTimer: number | null = null;
+    let pendingWorkerRafId: number | null = null;
     let frameRequestCounter = 0;
 
     const onIos = isIOSDevice();
@@ -2088,6 +2102,47 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           );
         }
 
+        // 1. Cek BarcodeDetector & pre-warm Worker WASM SECARA PARALEL dengan getUserMedia!
+        // Di iPhone/Safari (tanpa BarcodeDetector), WASM langsung diunduh & dikompilasi sementara kamera dinyalakan
+        // sehingga saat frame pertama tampil, pemindai sudah 100% siap pakai (hemat 400–800ms!).
+        type NativeBarcodeDetectorCtor = {
+          new (opts?: { formats: string[] }): {
+            detect: (
+              source: CanvasImageSource
+            ) => Promise<Array<{ rawValue: string; format?: string }>>;
+          };
+          getSupportedFormats?: () => Promise<string[]>;
+        };
+        const win = window as unknown as {
+          BarcodeDetector?: NativeBarcodeDetectorCtor;
+        };
+
+        const nativeSupportPromise: Promise<boolean> =
+          win.BarcodeDetector &&
+          typeof win.BarcodeDetector.getSupportedFormats === 'function'
+            ? win.BarcodeDetector.getSupportedFormats()
+                .then((supported) => hasRequiredNativeBarcodeFormats(supported))
+                .catch(() => false)
+            : Promise.resolve(false);
+
+        let prewarmedWorker: Worker | null = null;
+        if (!win.BarcodeDetector) {
+          try {
+            prewarmedWorker = new Worker(
+              new URL('../workers/barcodeScanner.worker.ts', import.meta.url),
+              { type: 'module' }
+            );
+            prewarmedWorker.postMessage({
+              id: 0,
+              width: 0,
+              height: 0,
+              warmup: true,
+            } satisfies ScanFrameWorkerRequest);
+          } catch {
+            prewarmedWorker = null;
+          }
+        }
+
         const videoConstraints: MediaTrackConstraints = {
           facingMode: { ideal: 'environment' },
           width: { ideal: targetWidth, min: Math.min(1280, targetWidth) },
@@ -2121,6 +2176,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
 
         if (!isMounted) {
           stream.getTracks().forEach((t) => t.stop());
+          if (prewarmedWorker) {
+            prewarmedWorker.terminate();
+            prewarmedWorker = null;
+          }
           return;
         }
 
@@ -2139,19 +2198,6 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         setCameraReady(true);
         void onIos;
 
-        // 1. Deteksi fitur BarcodeDetector bawaan browser (verifikasi getSupportedFormats)
-        type NativeBarcodeDetectorCtor = {
-          new (opts?: { formats: string[] }): {
-            detect: (
-              source: CanvasImageSource
-            ) => Promise<Array<{ rawValue: string }>>;
-          };
-          getSupportedFormats?: () => Promise<string[]>;
-        };
-        const win = window as unknown as {
-          BarcodeDetector?: NativeBarcodeDetectorCtor;
-        };
-
         const isFastConfirmBarcode = (raw: string): boolean => {
           const clean = String(raw || '').trim();
           if (clean.length < 6) return false;
@@ -2160,22 +2206,24 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           return byPola === 'nomorOrder' || byPola === 'nomorResi';
         };
 
-        let useNativeFastPath = false;
-        if (
-          win.BarcodeDetector &&
-          typeof win.BarcodeDetector.getSupportedFormats === 'function'
-        ) {
-          try {
-            const supported = await win.BarcodeDetector.getSupportedFormats();
-            useNativeFastPath = hasRequiredNativeBarcodeFormats(supported);
-          } catch {
-            useNativeFastPath = false;
+        const resolvePolaType = (code: string) =>
+          detectNumberTypeByPola(code, polaRowsRef.current);
+
+        const useNativeFastPath = await nativeSupportPromise;
+
+        if (!isMounted) {
+          if (prewarmedWorker) {
+            prewarmedWorker.terminate();
+            prewarmedWorker = null;
           }
+          return;
         }
 
-        if (!isMounted) return;
-
         if (useNativeFastPath && win.BarcodeDetector) {
+          if (prewarmedWorker) {
+            prewarmedWorker.terminate();
+            prewarmedWorker = null;
+          }
           setScannerEngine('native');
           const detector = new win.BarcodeDetector({
             formats: [...REQUIRED_BARCODE_FORMATS],
@@ -2189,11 +2237,11 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             willReadFrequently: false,
           });
 
-          // ~20 pembacaan per detik (50ms); saat posisi HP LANDSCAPE bergantian antara
-          // full-frame dan crop tengah 1:1 agar barcode 1D terbaca instan tanpa harus diputar ke portrait!
+          // ~25 pembacaan per detik (40ms); pilih kandidat barcode pengiriman terbaik agar QR pendek tidak menghalangi resi utama!
           scanIntervalTimer = window.setInterval(async () => {
             if (
               nativeBusy ||
+              isProcessingStartScanRef.current ||
               isPhotoPickerOpenRef.current ||
               pendingWarningDialogRef.current ||
               (!isRecordingRef.current && cameraBoxModeRef.current !== 'scan') ||
@@ -2242,10 +2290,17 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               }
 
               const results = await detector.detect(detectSource);
-              const allDetected = (results || [])
-                .map((r) => String(r.rawValue || '').trim())
-                .filter(Boolean);
-              const detectedRaw = allDetected[0] || null;
+              const detectedEntries = (results || [])
+                .map((r) => ({
+                  code: String(r.rawValue || '').trim(),
+                  format: r.format,
+                }))
+                .filter((r) => r.code.length > 0);
+              const allDetected = detectedEntries.map((r) => r.code);
+              const detectedRaw = pickBestShippingBarcode(
+                detectedEntries,
+                resolvePolaType
+              );
               if (isRecordingRef.current) {
                 processCameraFrameForSmartStopRef.current(allDetected);
               }
@@ -2254,9 +2309,6 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                   !isRecordingRef.current &&
                   isFastConfirmBarcode(detectedRaw)
                 ) {
-                  if (!firstCandidateFrameRef.current) {
-                    firstCandidateFrameRef.current = captureLiveCameraFrame();
-                  }
                   consecutiveReadRef.current = null;
                   void handleBarcodeDetectedRef.current(detectedRaw, 'camera');
                 } else {
@@ -2266,13 +2318,6 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     Date.now()
                   );
                   consecutiveReadRef.current = evalRes.nextState;
-                  if (
-                    !isRecordingRef.current &&
-                    !evalRes.confirmedCode &&
-                    !firstCandidateFrameRef.current
-                  ) {
-                    firstCandidateFrameRef.current = captureLiveCameraFrame();
-                  }
                   if (evalRes.confirmedCode) {
                     void handleBarcodeDetectedRef.current(
                       evalRes.confirmedCode,
@@ -2286,72 +2331,18 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             } finally {
               nativeBusy = false;
             }
-          }, 50);
+          }, 40);
         } else {
           // 2. Jalur lintas browser untuk Safari iPhone & PWA: Web Worker zxing-wasm (+ fallback @zxing/library JS)
           setScannerEngine('worker-wasm');
-          const worker = new Worker(
-            new URL('../workers/barcodeScanner.worker.ts', import.meta.url),
-            { type: 'module' }
-          );
+          const worker =
+            prewarmedWorker ||
+            new Worker(
+              new URL('../workers/barcodeScanner.worker.ts', import.meta.url),
+              { type: 'module' }
+            );
           scanWorkerRef.current = worker;
           scanWorkerBusyRef.current = false;
-
-          worker.onmessage = (
-            event: MessageEvent<ScanFrameWorkerResponse>
-          ) => {
-            scanWorkerBusyRef.current = false;
-            const resp = event.data;
-            if (!isMounted || !resp) return;
-            if (resp.engine) {
-              setScannerEngine(resp.engine);
-            }
-            const frameCodes =
-              Array.isArray(resp.codes) && resp.codes.length > 0
-                ? resp.codes
-                : resp.code
-                ? [resp.code]
-                : [];
-            if (isRecordingRef.current) {
-              processCameraFrameForSmartStopRef.current(frameCodes);
-            }
-            if (resp.code) {
-              if (
-                !isRecordingRef.current &&
-                isFastConfirmBarcode(resp.code)
-              ) {
-                if (!firstCandidateFrameRef.current) {
-                  firstCandidateFrameRef.current = captureLiveCameraFrame();
-                }
-                consecutiveReadRef.current = null;
-                void handleBarcodeDetectedRef.current(resp.code, 'camera');
-              } else {
-                const evalRes = evaluateConsecutiveBarcodeRead(
-                  resp.code,
-                  consecutiveReadRef.current,
-                  Date.now()
-                );
-                consecutiveReadRef.current = evalRes.nextState;
-                if (
-                  !isRecordingRef.current &&
-                  !evalRes.confirmedCode &&
-                  !firstCandidateFrameRef.current
-                ) {
-                  firstCandidateFrameRef.current = captureLiveCameraFrame();
-                }
-                if (evalRes.confirmedCode) {
-                  void handleBarcodeDetectedRef.current(
-                    evalRes.confirmedCode,
-                    'camera'
-                  );
-                }
-              }
-            }
-          };
-
-          worker.onerror = () => {
-            scanWorkerBusyRef.current = false;
-          };
 
           const offscreenCanvas =
             scanCanvasRef.current || document.createElement('canvas');
@@ -2360,8 +2351,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             willReadFrequently: true,
           });
 
-          // ~22 pembacaan per detik (45ms) dengan crop adaptif Portrait & Landscape (1:1 sharpness di landscape!)
-          scanIntervalTimer = window.setInterval(() => {
+          const dispatchWorkerFrame = () => {
+            if (!isMounted) return;
             if (
               scanWorkerBusyRef.current &&
               scanWorkerBusySinceRef.current > 0 &&
@@ -2373,6 +2364,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             }
             if (
               scanWorkerBusyRef.current ||
+              isProcessingStartScanRef.current ||
               !scanWorkerRef.current ||
               !offscreenCtx ||
               isPhotoPickerOpenRef.current ||
@@ -2437,7 +2429,79 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               scanWorkerBusyRef.current = false;
               scanWorkerBusySinceRef.current = 0;
             }
-          }, 45);
+          };
+
+          const scheduleImmediateNextFrame = () => {
+            if (!isMounted || pendingWorkerRafId !== null) return;
+            pendingWorkerRafId = window.requestAnimationFrame(() => {
+              pendingWorkerRafId = null;
+              dispatchWorkerFrame();
+            });
+          };
+
+          worker.onmessage = (
+            event: MessageEvent<ScanFrameWorkerResponse>
+          ) => {
+            scanWorkerBusyRef.current = false;
+            scanWorkerBusySinceRef.current = 0;
+            const resp = event.data;
+            if (!isMounted || !resp) return;
+            if (resp.warmedUp) {
+              scheduleImmediateNextFrame();
+              return;
+            }
+            if (resp.engine) {
+              setScannerEngine(resp.engine);
+            }
+            const frameCodes =
+              Array.isArray(resp.codes) && resp.codes.length > 0
+                ? resp.codes
+                : resp.code
+                ? [resp.code]
+                : [];
+            if (isRecordingRef.current) {
+              processCameraFrameForSmartStopRef.current(frameCodes);
+            }
+            const bestCode = pickBestShippingBarcode(frameCodes, resolvePolaType);
+            let triggeredStart = false;
+            if (bestCode) {
+              if (
+                !isRecordingRef.current &&
+                isFastConfirmBarcode(bestCode)
+              ) {
+                consecutiveReadRef.current = null;
+                triggeredStart = true;
+                void handleBarcodeDetectedRef.current(bestCode, 'camera');
+              } else {
+                const evalRes = evaluateConsecutiveBarcodeRead(
+                  bestCode,
+                  consecutiveReadRef.current,
+                  Date.now()
+                );
+                consecutiveReadRef.current = evalRes.nextState;
+                if (evalRes.confirmedCode) {
+                  triggeredStart = !isRecordingRef.current;
+                  void handleBarcodeDetectedRef.current(
+                    evalRes.confirmedCode,
+                    'camera'
+                  );
+                }
+              }
+            }
+            // Saat mode scan awal dan belum terkunci, langsung kirim frame berikutnya pada rAF (hilangkan jeda idle setInterval!)
+            if (!triggeredStart && !isRecordingRef.current) {
+              scheduleImmediateNextFrame();
+            }
+          };
+
+          worker.onerror = () => {
+            scanWorkerBusyRef.current = false;
+            scanWorkerBusySinceRef.current = 0;
+          };
+
+          // Langsung mulai pompa frame pertama + watchdog interval 85ms (untuk saat video mulai play / mode recording)
+          scheduleImmediateNextFrame();
+          scanIntervalTimer = window.setInterval(dispatchWorkerFrame, 85);
         }
       } catch (err) {
         if (!isMounted) return;
@@ -2465,6 +2529,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         handleVisibilityOrTrackRecovery
       );
       window.removeEventListener('orientationchange', handleOrientationFocusReset);
+      if (pendingWorkerRafId !== null) {
+        window.cancelAnimationFrame(pendingWorkerRafId);
+        pendingWorkerRafId = null;
+      }
       if (scanIntervalTimer !== null) {
         window.clearInterval(scanIntervalTimer);
       }
@@ -2633,19 +2701,16 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         return;
       }
 
-      let currentRows = orderRows;
+      const currentRows = orderRows;
       const lower = code.toLowerCase();
       const foundInLocal = currentRows.some(
         (r) =>
           (r.nomorOrder && r.nomorOrder.trim().toLowerCase() === lower) ||
           (r.nomorResi && r.nomorResi.trim().toLowerCase() === lower)
       );
-      if (!foundInLocal) {
-        try {
-          currentRows = await onRefreshOrderRows();
-        } catch {
-          currentRows = orderRows;
-        }
+      if (!foundInLocal && Date.now() - lastBgOrderRefreshMsRef.current > 45_000) {
+        lastBgOrderRefreshMsRef.current = Date.now();
+        void onRefreshOrderRows().catch(() => {});
       }
 
       const evaluation = evaluateScanStartSafety(

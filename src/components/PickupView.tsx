@@ -58,7 +58,10 @@ import {
   isCameraTorchSupported,
   setCameraTorch,
 } from '../utils/hardware';
-import { computeBarcodeScanCropRect } from '../utils/barcodeScanCrop';
+import {
+  computeBarcodeScanCropRect,
+  pickBestShippingBarcode,
+} from '../utils/barcodeScanCrop';
 import { getVideoBlobFromIdb } from '../utils/storage';
 import { SourceBadge } from './SourceBadge';
 import {
@@ -1020,10 +1023,15 @@ export const PickupView: React.FC<PickupViewProps> = ({
               if (
                 !isRecordingRef.current &&
                 results &&
-                results.length > 0 &&
-                results[0].rawValue
+                results.length > 0
               ) {
-                const rawVal = String(results[0].rawValue || '').trim();
+                const rawVal = pickBestShippingBarcode(
+                  results.map((r) => ({
+                    code: String(r.rawValue || '').trim(),
+                    format: (r as { format?: string }).format,
+                  }))
+                );
+                if (!rawVal) return;
                 if (isFastInstantConfirmBarcode(rawVal)) {
                   consecutiveReadRef.current = null;
                   void handleBarcodeDetectedRef.current(rawVal);
