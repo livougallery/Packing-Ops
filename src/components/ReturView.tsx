@@ -1322,7 +1322,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
         <div
           data-testid="retur-capture-workspace"
           data-retur-stage={captureStage}
-          className="fixed inset-0 z-50 w-screen h-dvh bg-black overflow-hidden"
+          className="fixed inset-0 z-50 w-full h-dvh bg-black overflow-hidden"
         >
           <input
             ref={videoFileInputRef}
@@ -1366,7 +1366,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
             className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
           >
             {/* Scrim Atas: REC / Tahap 2/4 + Jam WIB + Tombol Kembali */}
-            <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5 pointer-events-auto">
+            <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 landscape:pt-2.5 landscape:pb-2 space-y-2.5 pointer-events-auto">
               <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                 {isRecordingVideo ? (
                   <div
@@ -1495,7 +1495,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
         <div
           data-testid="retur-capture-workspace"
           data-retur-stage={captureStage}
-          className="fixed inset-0 z-50 w-screen h-dvh bg-black overflow-hidden"
+          className="fixed inset-0 z-50 w-full h-dvh bg-black overflow-hidden"
         >
           <input
             ref={photoFileInputRef}
@@ -2391,7 +2391,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
       {cameraBoxMode === 'scan' && (
         <div
           data-testid="retur-fullscreen-scanner-overlay"
-          className="fixed inset-0 z-50 w-screen h-dvh bg-black overflow-hidden"
+          className="fixed inset-0 z-50 w-full h-dvh bg-black overflow-hidden"
         >
           <video
             ref={barcodeVideoRef}
@@ -2404,7 +2404,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
           {!barcodeCameraError ? (
             <div className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none">
               {/* Scrim Atas (aman di bawah Dynamic Island iPhone & kompak saat landscape) */}
-              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 landscape:pt-3 landscape:pb-3 pointer-events-auto">
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 landscape:pt-3 landscape:pb-3 pointer-events-auto">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-3">
                   <div className="inline-flex items-center gap-2 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white">
                     <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />

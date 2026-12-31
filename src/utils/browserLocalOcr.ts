@@ -298,8 +298,9 @@ async function buildStickerPreprocessedCanvases(
   const cellH = dh / gridRows;
 
   const cellBright = new Uint8Array(gridCols * gridRows);
-  for (let r = 2; r < gridRows - 2; r += 1) {
-    for (let c = 1; c < gridCols - 1; c += 1) {
+  // Pindai seluruh frame dari tepi ke tepi agar stiker di pojok kanan/bawah saat landscape (seperti stiker pouch) tetap terbaca!
+  for (let r = 0; r < gridRows; r += 1) {
+    for (let c = 0; c < gridCols; c += 1) {
       const x0 = Math.floor(c * cellW);
       const y0 = Math.floor(r * cellH);
       const x1 = Math.min(dw, Math.floor((c + 1) * cellW));
@@ -315,13 +316,13 @@ async function buildStickerPreprocessedCanvases(
           const lum = 0.299 * R + 0.587 * G + 0.114 * B;
           const maxC = Math.max(R, G, B);
           const minC = Math.min(R, G, B);
-          if (lum >= 124 && maxC - minC <= 64) {
+          if (lum >= 115 && maxC - minC <= 72) {
             brightPixels += 1;
           }
           totalPixels += 1;
         }
       }
-      if (totalPixels > 0 && brightPixels / totalPixels >= 0.4) {
+      if (totalPixels > 0 && brightPixels / totalPixels >= 0.34) {
         cellBright[r * gridCols + c] = 1;
       }
     }
@@ -337,8 +338,8 @@ async function buildStickerPreprocessedCanvases(
     area: number;
   }> = [];
 
-  for (let r = 2; r < gridRows - 2; r += 1) {
-    for (let c = 1; c < gridCols - 1; c += 1) {
+  for (let r = 0; r < gridRows; r += 1) {
+    for (let c = 0; c < gridCols; c += 1) {
       const idx = r * gridCols + c;
       if (!cellBright[idx] || visited[idx]) continue;
 
@@ -367,7 +368,7 @@ async function buildStickerPreprocessedCanvases(
           [cr, cc + 1],
         ];
         for (const [nr, nc] of neighbors) {
-          if (nr < 2 || nr >= gridRows - 2 || nc < 1 || nc >= gridCols - 1) continue;
+          if (nr < 0 || nr >= gridRows || nc < 0 || nc >= gridCols) continue;
           const nIdx = nr * gridCols + nc;
           if (cellBright[nIdx] && !visited[nIdx]) {
             visited[nIdx] = 1;
@@ -380,56 +381,70 @@ async function buildStickerPreprocessedCanvases(
       const bh = maxR - minR + 1;
       const fillRatio = area / Math.max(1, bw * bh);
       // Terima juga blob kecil (area >= 4, bw >= 2, bh >= 1) untuk stiker jarak jauh!
-      // Dan abaikan blob yang hampir memenuhi seluruh frame (> 85% area) yang biasanya background terang
+      // Dan abaikan blob yang hampir memenuhi seluruh frame (> 78% area) yang biasanya background terang
       const isWholeBackground = area > gridCols * gridRows * 0.78;
-      if (!isWholeBackground && area >= 4 && bw >= 2 && bh >= 1 && fillRatio >= 0.36) {
+      if (!isWholeBackground && area >= 4 && bw >= 2 && bh >= 1 && fillRatio >= 0.34) {
         const centerDist = Math.abs((minC + maxC) / 2 - gridCols / 2) / gridCols;
         const aspect = bw / Math.max(1, bh);
-        // Stiker baju umumnya berbentuk persegi panjang mendatar (aspect ~ 1.1 - 3.6)
+        // Stiker baju umumnya berbentuk persegi panjang mendatar (aspect ~ 0.9 - 4.2)
         const stickerAspectBonus = aspect >= 0.9 && aspect <= 4.2 ? 1.25 : 0.85;
-        const score = area * (1.25 - centerDist * 0.45) * fillRatio * stickerAspectBonus;
+        const score = area * (1.2 - centerDist * 0.3) * fillRatio * stickerAspectBonus;
         blobs.push({ minC, maxC, minR, maxR, score, area });
       }
     }
   }
 
   blobs.sort((a, b) => b.score - a.score);
-  const bestBlob = blobs[0] || null;
   const canvases: HTMLCanvasElement[] = [];
 
-  if (bestBlob) {
-    // Konversi koordinat blob langsung ke gambar ASLI resolusi penuh (srcW x srcH)
+  const pushBlobCanvas = (
+    blob: (typeof blobs)[number],
+    includeDarkPass: boolean
+  ) => {
     const srcCellW = srcW / gridCols;
     const srcCellH = srcH / gridRows;
-    const isFarSmallBlob = bestBlob.area <= 24;
-    const padX = Math.round(srcCellW * (isFarSmallBlob ? 0.35 : 0.75));
-    const padYTop = Math.round(srcCellH * (isFarSmallBlob ? 0.35 : 0.75));
-    const padYBottom = Math.round(srcCellH * (isFarSmallBlob ? 0.55 : 1.35));
-    const sx = Math.max(0, Math.floor(bestBlob.minC * srcCellW) - padX);
-    const sy = Math.max(0, Math.floor(bestBlob.minR * srcCellH) - padYTop);
-    const ex = Math.min(srcW, Math.ceil((bestBlob.maxC + 1) * srcCellW) + padX);
-    const ey = Math.min(srcH, Math.ceil((bestBlob.maxR + 1) * srcCellH) + padYBottom);
+    const isFarSmallBlob = blob.area <= 24;
+    const padX = Math.round(srcCellW * (isFarSmallBlob ? 0.45 : 0.8));
+    const padYTop = Math.round(srcCellH * (isFarSmallBlob ? 0.45 : 0.8));
+    const padYBottom = Math.round(srcCellH * (isFarSmallBlob ? 0.65 : 1.35));
+    const sx = Math.max(0, Math.floor(blob.minC * srcCellW) - padX);
+    const sy = Math.max(0, Math.floor(blob.minR * srcCellH) - padYTop);
+    const ex = Math.min(srcW, Math.ceil((blob.maxC + 1) * srcCellW) + padX);
+    const ey = Math.min(srcH, Math.ceil((blob.maxR + 1) * srcCellH) + padYBottom);
     const sw = ex - sx;
     const sh = ey - sy;
     if (sw >= 36 && sh >= 20) {
-      const targetW1 = isFarSmallBlob ? 760 : 620;
-      const targetW2 = isFarSmallBlob ? 840 : 680;
+      const targetW1 = isFarSmallBlob ? 780 : 660;
       const maxUp = isFarSmallBlob ? 4.4 : 3.2;
-      // Pass 1: crop resolusi penuh dengan kontras lembut + penajaman
       canvases.push(enhanceFullResCrop(sx, sy, sw, sh, targetW1, maxUp, false));
-      // Pass 2 (cadangan): tinta lebih gelap jika Pass 1 belum menangkap baris ke-2 (italic)
-      canvases.push(enhanceFullResCrop(sx, sy, sw, sh, targetW2, maxUp + 0.4, true));
+      if (includeDarkPass) {
+        canvases.push(
+          enhanceFullResCrop(
+            sx,
+            sy,
+            sw,
+            sh,
+            isFarSmallBlob ? 860 : 720,
+            maxUp + 0.4,
+            true
+          )
+        );
+      }
     }
+  };
+
+  if (blobs[0]) {
+    // Pass 1: blob utama (kontras lembut; tambah dark pass hanya saat cek manual atau jika hanya ada 1 blob)
+    pushBlobCanvas(blobs[0], !fastSinglePass || blobs.length === 1);
+  }
+  if (blobs[1]) {
+    // Pass 2: blob ke-2 (sering kali blob ke-1 adalah pantulan plastik buram, sedangkan blob ke-2 adalah stiker asli!)
+    pushBlobCanvas(blobs[1], false);
   }
 
-  // Cadangan area tengah gambar resolusi penuh jika blob tidak ketemu atau mode cek manual
-  if (!fastSinglePass || canvases.length === 0) {
-    const cx = Math.floor(srcW * 0.08);
-    const cy = Math.floor(srcH * 0.14);
-    const cw = Math.floor(srcW * 0.84);
-    const ch = Math.floor(srcH * 0.72);
-    canvases.push(enhanceFullResCrop(cx, cy, cw, ch, 680, 2.0, false));
-  }
+  // Pass cadangan full-frame (960px): SELALU disertakan sebagai jaring pengaman agar stiker di sudut kanan/bawah
+  // atau teks yang tercetak langsung pada pouch buram (seperti "Airie Scarf / espresso brown . all size") tetap terbaca!
+  canvases.push(enhanceFullResCrop(0, 0, srcW, srcH, 960, 1.8, false));
 
   return canvases;
 }
@@ -491,8 +506,13 @@ export async function verifyPackedItemsWithLocalOcr(
       const canvas = candidates[i];
       const ocrOut = await worker.recognize(canvas);
       const rawText = String(ocrOut?.data?.text || '');
+      const confidence =
+        typeof ocrOut?.data?.confidence === 'number'
+          ? ocrOut.data.confidence
+          : undefined;
       const evalResult = evaluateLocalOcrPackingResult(rawText, knownLabelItems, {
         autoCheck: options?.autoCheck,
+        ocrConfidence: confidence,
       });
 
       const completeness = scoreCompleteness(evalResult);
@@ -502,19 +522,13 @@ export async function verifyPackedItemsWithLocalOcr(
         bestCompleteness = completeness;
       }
 
-      const hasFullVariantRead = evalResult.detectedItems.some(
-        (it) => Boolean(it.color && it.color !== '-') && Boolean(it.size && it.size.trim())
-      );
-      const hasWrongProductMismatch =
-        evalResult.status === 'mismatch' &&
-        evalResult.mismatches.some((m) => m.field === 'product');
-      if (
-        evalResult.status === 'match' ||
-        (evalResult.status === 'mismatch' && (hasFullVariantRead || hasWrongProductMismatch))
-      ) {
+      // Langsung berhenti begitu stiker COCOK (match) agar respons super cepat!
+      // Jika hasil masih mismatch/unclear, lanjutkan periksa kandidat blob ke-2 & full-frame
+      // agar pantulan plastik buram di Pass 1 tidak pernah menutupi stiker asli di sudut frame.
+      if (evalResult.status === 'match') {
         break;
       }
-      if (options?.autoCheck && i >= 1) {
+      if (options?.autoCheck && i >= 2) {
         break;
       }
     }

@@ -1165,21 +1165,29 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           return;
         }
         const currentOrd = activeOrderRef.current;
-        const res = await fetch('/api/packing-verify/check-items', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${sessionToken}`,
-            'x-packbukti-token': sessionToken,
-          },
-          body: JSON.stringify({
-            itemsImageDataUrl: frame,
-            labelItems: knownItems,
-            nomorOrder: currentOrd?.nomorOrder || '',
-            nomorResi: currentOrd?.nomorResi || '',
-            autoCheck: isAuto,
-          }),
-        });
+        const verifyAbort = new AbortController();
+        const verifyTimer = window.setTimeout(() => verifyAbort.abort(), 7000);
+        let res: Response;
+        try {
+          res = await fetch('/api/packing-verify/check-items', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${sessionToken}`,
+              'x-packbukti-token': sessionToken,
+            },
+            signal: verifyAbort.signal,
+            body: JSON.stringify({
+              itemsImageDataUrl: frame,
+              labelItems: knownItems,
+              nomorOrder: currentOrd?.nomorOrder || '',
+              nomorResi: currentOrd?.nomorResi || '',
+              autoCheck: isAuto,
+            }),
+          });
+        } finally {
+          window.clearTimeout(verifyTimer);
+        }
         const data = await res.json().catch(() => null);
         if (!res.ok) {
           if (isSessionExpiredHttpError(res.status, data?.message)) {
@@ -2951,7 +2959,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           data-testid="fullscreen-camera-overlay"
           data-scanner-engine={scannerEngine}
           data-box-state={activeBoxState}
-          className="fixed inset-0 z-50 w-screen h-dvh bg-black overflow-hidden"
+          className="fixed inset-0 z-50 w-full h-dvh bg-black overflow-hidden"
         >
           {/* Stream Video Kamera Belakang */}
           <video
@@ -3147,7 +3155,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
               {/* Scrim Atas: Timer REC + Label Perangkat + Pengingat + Alert Ketidaksesuaian (aman di bawah Dynamic Island iPhone & ringkas saat landscape) */}
-              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5 landscape:pt-2.5 landscape:pb-2 landscape:space-y-1.5">
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-6 space-y-2 landscape:pt-2 landscape:pb-2 landscape:space-y-1.5">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div
                     data-testid="rec-timer-badge"
@@ -3269,81 +3277,82 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                   </div>
                 )}
 
-                {/* ALERT MENCOLOK SAAT PRODUK SALAH: RINGKAS (POS HIJAU vs SALAH MERAH) */}
+                {/* NOTIF RINGKAS SAAT PRODUK SALAH (TIDAK MENUTUPI LAYAR KAMERA) */}
                 {qcResult?.status === 'mismatch' && !qcMismatchBannerDismissed && (
                   <div
                     data-testid="recording-mismatch-alert-overlay"
                     role="alert"
                     aria-live="assertive"
-                    className="pointer-events-auto max-w-md mx-auto w-full rounded-2xl bg-neutral-950/92 backdrop-blur-md border-2 border-red-500 text-white p-3.5 shadow-2xl space-y-2.5 landscape:p-2.5 landscape:space-y-1.5 landscape:max-h-[46dvh] landscape:overflow-y-auto"
+                    className="pointer-events-auto max-w-sm landscape:max-w-2xl mx-auto w-full rounded-xl bg-neutral-950/90 backdrop-blur-md border border-red-500/90 text-white px-2.5 py-2 shadow-xl space-y-1.5"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <AlertTriangle className="w-5 h-5 text-red-400 animate-pulse shrink-0" />
-                        <div className="text-xs font-black uppercase tracking-wide text-red-400">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <AlertTriangle className="w-4 h-4 text-red-400 animate-pulse shrink-0" />
+                        <div className="text-[11px] font-black uppercase tracking-wide text-red-400 truncate">
                           PRODUK SALAH!
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        aria-label="Tutup peringatan"
-                        onClick={() => setQcMismatchBannerDismissed(true)}
-                        className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          data-testid="recording-recheck-items-btn"
+                          disabled={isCheckingItemsLive}
+                          onClick={() => void handleCheckItemsFromLiveCamera({ autoCheck: false })}
+                          className="h-6 px-2.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-bold text-[10px] inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          {isCheckingItemsLive ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <RefreshCw className="w-3 h-3" />
+                          )}
+                          <span>Cek Ulang</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQcModalOpen(true)}
+                          className="h-6 px-2 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-white font-semibold text-[10px] cursor-pointer"
+                        >
+                          Detail
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Tutup peringatan"
+                          onClick={() => setQcMismatchBannerDismissed(true)}
+                          className="w-6 h-6 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
                     </div>
 
-                    {qcLabelItems.length > 0 && (
-                      <div
-                        data-testid="mismatch-pos-product-box"
-                        className="rounded-xl bg-emerald-950/85 border border-emerald-400/70 px-3 py-2 space-y-0.5"
-                      >
-                        <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-300">
-                          Pesanan POS (Benar)
+                    <div className="grid grid-cols-1 landscape:grid-cols-2 gap-1.5">
+                      {qcLabelItems.length > 0 && (
+                        <div
+                          data-testid="mismatch-pos-product-box"
+                          className="rounded-lg bg-emerald-950/85 border border-emerald-400/60 px-2 py-1 min-w-0"
+                        >
+                          <div className="text-[9px] font-bold uppercase tracking-wide text-emerald-300 leading-tight">
+                            POS (Benar)
+                          </div>
+                          <div className="text-[11px] font-bold text-emerald-200 leading-tight line-clamp-2">
+                            {formatLabelItemsCompact(qcLabelItems)}
+                          </div>
                         </div>
-                        <div className="text-xs font-extrabold text-emerald-200 leading-snug">
-                          {formatLabelItemsCompact(qcLabelItems)}
-                        </div>
-                      </div>
-                    )}
+                      )}
 
-                    {qcResult.detectedItems.length > 0 && (
-                      <div
-                        data-testid="mismatch-wrong-product-box"
-                        className="rounded-xl bg-red-950/90 border border-red-400/80 px-3 py-2 space-y-0.5"
-                      >
-                        <div className="text-[10px] font-bold uppercase tracking-wide text-red-300">
-                          Produk Salah di Kamera
+                      {qcResult.detectedItems.length > 0 && (
+                        <div
+                          data-testid="mismatch-wrong-product-box"
+                          className="rounded-lg bg-red-950/90 border border-red-400/70 px-2 py-1 min-w-0"
+                        >
+                          <div className="text-[9px] font-bold uppercase tracking-wide text-red-300 leading-tight">
+                            Salah di Kamera
+                          </div>
+                          <div className="text-[11px] font-bold text-red-200 leading-tight line-clamp-2">
+                            {formatLabelItemsCompact(qcResult.detectedItems)}
+                          </div>
                         </div>
-                        <div className="text-xs font-extrabold text-red-200 leading-snug">
-                          {formatLabelItemsCompact(qcResult.detectedItems)}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="flex items-center gap-2 pt-0.5">
-                      <button
-                        type="button"
-                        data-testid="recording-recheck-items-btn"
-                        disabled={isCheckingItemsLive}
-                        onClick={() => void handleCheckItemsFromLiveCamera({ autoCheck: false })}
-                        className="flex-1 h-9 px-3 rounded-xl bg-red-600 hover:bg-red-500 text-white font-black text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                      >
-                        {isCheckingItemsLive ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <RefreshCw className="w-3.5 h-3.5" />
-                        )}
-                        <span>Cek Ulang</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setQcModalOpen(true)}
-                        className="h-9 px-3 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs cursor-pointer"
-                      >
-                        Lihat Detail
-                      </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -3371,7 +3380,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               </div>
 
               {/* Scrim Bawah: 1 Baris Ringkas (Kotak Transparan Abu-Abu + Tombol Stop Sebaris) */}
-              <div className="w-full bg-gradient-to-t from-black/55 via-black/20 to-transparent px-3 pt-6 pb-[max(calc(env(safe-area-inset-bottom)+16px),1.25rem)] landscape:pt-2 landscape:pb-2 pointer-events-auto">
+              <div className="w-full bg-gradient-to-t from-black/55 via-black/20 to-transparent pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] pt-4 pb-[max(calc(env(safe-area-inset-bottom)+14px),1rem)] landscape:pt-1.5 landscape:pb-2 pointer-events-auto">
                 <div className="max-w-md mx-auto w-full flex items-center gap-2">
                   {/* Kotak Gabungan Nomor (hanya yang terisi) & Daftar Product dengan Verifikasi Otomatis Kamera */}
                   <div

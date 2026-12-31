@@ -1640,7 +1640,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
           data-testid="pickup-fullscreen-camera-overlay"
           data-scanner-engine={scannerEngine}
           data-box-state={activeBoxState}
-          className="fixed inset-0 z-50 w-screen h-dvh bg-black overflow-hidden"
+          className="fixed inset-0 z-50 w-full h-dvh bg-black overflow-hidden"
         >
           <video
             ref={videoPreviewRef}
@@ -1657,7 +1657,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
               {/* Scrim Atas: Status Scan + Tombol Tutup (aman di bawah Dynamic Island iPhone & kompak saat landscape) */}
-              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 landscape:pt-3 landscape:pb-3 pointer-events-auto">
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 landscape:pt-3 landscape:pb-3 pointer-events-auto">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <div className="inline-flex items-center gap-1.5 bg-neutral-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded-full text-xs font-semibold text-white min-w-0">
@@ -1811,7 +1811,7 @@ export const PickupView: React.FC<PickupViewProps> = ({
               className="absolute inset-0 z-20 flex flex-col justify-between pointer-events-none"
             >
               {/* Scrim Atas: REC + Timer & Label Perangkat + Status Auto-Stop Kurir (aman di bawah Dynamic Island iPhone & ringkas saat landscape) */}
-              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent px-4 pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5 landscape:pt-2.5 landscape:pb-2 landscape:space-y-1.5">
+              <div className="w-full bg-gradient-to-b from-black/85 via-black/45 to-transparent pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] pt-[max(calc(env(safe-area-inset-top)+14px),3.75rem)] sm:pt-5 pb-8 space-y-2.5 landscape:pt-2.5 landscape:pb-2 landscape:space-y-1.5">
                 <div className="max-w-2xl mx-auto w-full flex items-center justify-between gap-2">
                   <div
                     data-testid="pickup-rec-timer-badge"

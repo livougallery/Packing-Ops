@@ -301,5 +301,60 @@ test('Order multi-produk (2 item): Lune Top Eclipse Black (One Size) tidak diang
   assert.equal(rheaWrongSize.status, 'mismatch');
 });
 
+test('Airie Scarf (espresso brown . all size) cocok dengan POS Airie Scarf Pashmina Viscose dan menolak noise OCR eae ee ERR (Green)', () => {
+  const posOrder = [
+    {
+      productName: 'Airie Scarf Pashmina Viscose',
+      color: 'Espresso Brown',
+      qty: 1,
+    },
+  ];
+
+  // 1. Stiker asli dari foto pengguna: "Airie Scarf" / "espresso brown . all size" -> WAJIB MATCH!
+  const exactMatch = evaluateLocalOcrPackingResult(
+    'Airie Scarf\nespresso brown . all size',
+    posOrder,
+    { autoCheck: true, ocrConfidence: 78 }
+  );
+  assert.equal(exactMatch.status, 'match');
+  assert.equal(exactMatch.mismatches.length, 0);
+  assert.match(exactMatch.detectedItems[0]?.productName || '', /Airie Scarf/i);
+  assert.match(exactMatch.detectedItems[0]?.color || '', /Espresso Brown/i);
+
+  // 2. Typo tipis dari cetakan pouch: "Alrie Scart" / "espreso browm . ali size" -> tetap MATCH!
+  const typoMatch = evaluateLocalOcrPackingResult(
+    'Alrie Scart\nespreso browm . ali size',
+    posOrder,
+    { autoCheck: true, ocrConfidence: 65 }
+  );
+  assert.equal(typoMatch.status, 'match');
+
+  // 3. Sampah OCR dari pantulan plastik buram seperti di screenshot: "eae ee ERR\nGreen" -> WAJIB UNCLEAR (BUKAN PRODUK SALAH!)
+  const garbageResult = evaluateLocalOcrPackingResult(
+    'eae ee ERR\nGreen',
+    posOrder,
+    { autoCheck: true, ocrConfidence: 34 }
+  );
+  assert.equal(garbageResult.status, 'unclear');
+  assert.equal(garbageResult.detectedItems.length, 0);
+
+  // 4. Confidence rendah pada teks acak tanpa anchor stiker -> WAJIB UNCLEAR (tidak memicu alarm merah palsu)
+  const lowConfNoise = evaluateLocalOcrPackingResult(
+    'Dull Plastic\nGreen',
+    posOrder,
+    { autoCheck: true, ocrConfidence: 28 }
+  );
+  assert.equal(lowConfNoise.status, 'unclear');
+
+  // 5. Produk berbeda yang benar-benar jelas terbaca (Rhea Top / Midnight Black . S/M) -> tetap langsung MISMATCH!
+  const realWrongProduct = evaluateLocalOcrPackingResult(
+    'Rhea Top\nMidnight Black . S/M\nCSC-TOP-12',
+    posOrder,
+    { autoCheck: true, ocrConfidence: 82 }
+  );
+  assert.equal(realWrongProduct.status, 'mismatch');
+  assert.ok(realWrongProduct.mismatches.some((m) => m.field === 'product'));
+});
+
 
 

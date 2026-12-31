@@ -224,7 +224,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
     <div className="relative z-40 shrink-0">
       <header
         data-testid="app-top-header"
-        className="w-full h-14 px-4 lg:px-6 flex items-center justify-between gap-3 bg-white/95 dark:bg-neutral-900/95 backdrop-blur border-b border-neutral-200 dark:border-neutral-800"
+        className="w-full min-h-14 pt-[env(safe-area-inset-top,0px)] pl-[max(1rem,env(safe-area-inset-left,0px))] pr-[max(1rem,env(safe-area-inset-right,0px))] lg:px-6 flex items-center justify-between gap-3 bg-white/95 dark:bg-neutral-900/95 backdrop-blur border-b border-neutral-200 dark:border-neutral-800"
       >
         {/* Sisi Kiri: Brand pada mobile, atau judul halaman pada desktop (saat sidebar menampilkan brand) */}
         <div className="flex items-center gap-2.5 min-w-0">

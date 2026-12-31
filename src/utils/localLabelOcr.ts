@@ -61,7 +61,9 @@ export function normalizeOcrWordTypos(raw: string): string {
     .replace(/\bm[il1]dn[il1]g?ht\b/gi, 'midnight')
     .replace(/\bmidniqht\b/gi, 'midnight')
     .replace(/\becl[il1]pse\b/gi, 'eclipse')
-    .replace(/\bespres[s5]o\b/gi, 'espresso')
+    .replace(/\bespres[s5]?[o0]\b/gi, 'espresso')
+    .replace(/\bbr[o0]wm\b/gi, 'brown')
+    .replace(/\bbrw[o0]n\b/gi, 'brown')
     .replace(/\bbeaut[yv]\b/gi, 'beauty')
     .replace(/\bbeuty\b/gi, 'beauty')
     .replace(/\bwh1te\b/gi, 'white')
@@ -81,7 +83,7 @@ export function normalizeOcrWordTypos(raw: string): string {
     .replace(/\b0ne\s*-?\s*s[il1t5]ze\b/gi, 'one size')
     .replace(/\bone\s*-?\s*s[il1t5]ze\b/gi, 'one size')
     .replace(/\bones[il1]ze\b/gi, 'one size')
-    .replace(/\ball\s*-?\s*s[il1t5]ze\b/gi, 'all size')
+    .replace(/\ba[l1i][l1i]\s*-?\s*s[il1t5]ze\b/gi, 'all size')
     .replace(/\bfree\s*-?\s*s[il1t5]ze\b/gi, 'free size')
     .replace(/\b[l1i|]\s*[\\/]\s*x[l1i|]\b/gi, 'L/XL')
     .replace(/\b[s5]\s*[\\/]\s*(?:m|rn|nn|iv|n|w|h|v|ii|jm|im|al)\b/gi, 'S/M')
@@ -90,6 +92,8 @@ export function normalizeOcrWordTypos(raw: string): string {
     .replace(/\bt[\s-]?sh[il1]rt\b/gi, 'T-Shirt')
     .replace(/\bp[ao]nts\b/gi, 'Pants')
     .replace(/\bdr3ss\b/gi, 'Dress')
+    .replace(/\b[s5]car[ft1i]\b/gi, 'Scarf')
+    .replace(/\bpashm[il1]na\b/gi, 'Pashmina')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -134,6 +138,15 @@ const KNOWN_COLOR_KEYWORDS = [
   'soft beige',
   'cashmere beige',
   'smoked espresso',
+  'espresso brown',
+  'dark espresso',
+  'coffee brown',
+  'choco brown',
+  'mocca brown',
+  'caramel brown',
+  'warm brown',
+  'soft brown',
+  'ash brown',
   'dark chocolate',
   'deep cocoa',
   'dark choco',
@@ -534,7 +547,7 @@ export function extractColorAndSizeFromStickerLine(
     (Boolean(size) && /[.,/|•·]/.test(normalized));
   const matched =
     (Boolean(color) && Boolean(size)) ||
-    (Boolean(color) && !/\b(?:t-?shirt|shirt|pants|dress|top|blouse|skirt|jacket|hoodie|cardigan|knit|vest|shorts|outer)\b/i.test(lower)) ||
+    (Boolean(color) && !GARMENT_PRODUCT_KEYWORD_REGEX.test(lower)) ||
     hasStrongSize;
 
   return {
@@ -542,6 +555,65 @@ export function extractColorAndSizeFromStickerLine(
     color: color ? color.replace(/\b\w/g, (c) => c.toUpperCase()) : '',
     size,
   };
+}
+
+const GARMENT_PRODUCT_KEYWORD_REGEX =
+  /\b(?:t-?shirt|tee|shirt|pants|dress|top|blouse|skirt|jacket|hoodie|cardigan|knit|vest|shorts|outer|sweater|tunic|scarf|pashmina|hijab|shawl|bergo|khimar|voal|viscose|paris|mukena|abaya|gamis|blazer|culotte|kulot|romper|jumpsuit|bag|tas|pouch|belt|hat|topi|set|celana|baju|kaos|kemeja|jaket|rok)\b/i;
+
+/**
+ * Validasi ketat agar teks sampah OCR dari lipatan plastik/bayangan (seperti "eae ee ERR")
+ * TIDAK pernah dianggap nama produk asli dan memicu alarm merah "PRODUK SALAH!" palsu.
+ */
+export function isPlausibleStickerProductName(
+  cleanedName: string,
+  knownLabelItems?: PackingItemSpec[]
+): boolean {
+  const trimmed = String(cleanedName || '').trim();
+  if (!trimmed || trimmed.length < 4) return false;
+
+  // Jika cocok langsung dengan salah satu nama produk pesanan POS -> selalu valid
+  if (
+    Array.isArray(knownLabelItems) &&
+    knownLabelItems.some((lbl) => productNamesMatch(lbl.productName, trimmed))
+  ) {
+    return true;
+  }
+
+  const words = trimmed
+    .split(/\s+/)
+    .map((w) => w.replace(/[^a-zA-Z-]/g, ''))
+    .filter(Boolean);
+  if (words.length === 0) return false;
+
+  const isReadableWord = (w: string): boolean => {
+    const pure = w.replace(/-/g, '').toLowerCase();
+    if (pure.length < 3) return false;
+    // Tolak pengulangan huruf yang sama terus-menerus (mis. "eee", "aaa", "lll")
+    if (new Set(pure.split('')).size <= 1) return false;
+    const vowels = (pure.match(/[aeiouy]/g) || []).length;
+    const consonants = pure.length - vowels;
+    // Kata nyata minimal punya vokal DAN konsonan (kecuali singkatan garment seperti "tshirt")
+    if (vowels === 0 || consonants === 0) return false;
+    // Kata 3 huruf seperti "eae" / "err" rawan sampah OCR bila bukan kata fashion dikenal
+    if (pure.length === 3) {
+      return /^(top|tee|set|bag|tas|hat|rok|cap|bra|obi|tie)$/i.test(pure);
+    }
+    // Tolak rasio huruf acak yang tidak wajar (mis. 5 huruf tapi hanya 1 konsonan atau 4 konsonan berurutan aneh)
+    if (/[bcdfghjklmnpqrstvwxz]{5,}/i.test(pure)) return false;
+    if (/[aeiou]{4,}/i.test(pure)) return false;
+    return true;
+  };
+
+  const readableWords = words.filter(isReadableWord);
+  const longReadableWords = readableWords.filter((w) => w.replace(/-/g, '').length >= 4);
+
+  // Wajib punya minimal 1 kata nyata >= 4 huruf (mis. "Airie", "Scarf", "Rhea", "Pants", "Dress")
+  if (longReadableWords.length === 0) return false;
+
+  // Tolak frasa yang mayoritas katanya sampah pendek/tidak terbaca (mis. "eae ee ERR")
+  if (readableWords.length / words.length < 0.5) return false;
+
+  return true;
 }
 
 /**
@@ -600,13 +672,13 @@ export function cleanStickerProductNameLine(
 
   if (keptTokens.length === 0) return '';
 
-  // Koreksi 1-karakter OCR slip yang sangat konservatif (mis. "Ettee" -> "Ettea") jika kata pesanan punya panjang >= 5
+  // Koreksi 1-karakter OCR slip yang konservatif terhadap daftar kata pesanan POS (mis. "Ettee" -> "Ettea", "Alrie" -> "Airie")
   const knownVocab: string[] = [];
   if (Array.isArray(knownLabelItems)) {
     for (const item of knownLabelItems) {
       for (const word of String(item.productName || '').split(/\s+/)) {
         const cleanW = word.replace(/[^a-zA-Z-]/g, '');
-        if (cleanW.length >= 5) {
+        if (cleanW.length >= 4) {
           knownVocab.push(cleanW);
         }
       }
@@ -614,14 +686,24 @@ export function cleanStickerProductNameLine(
   }
 
   const correctedTokens = keptTokens.map((tok) => {
-    if (tok.length < 5 || knownVocab.length === 0) return tok;
+    if (tok.length < 4 || knownVocab.length === 0) return tok;
     const lowerTok = tok.toLowerCase();
     for (const target of knownVocab) {
       const lowerTarget = target.toLowerCase();
       if (lowerTok === lowerTarget) return target;
       if (
+        lowerTarget.length >= 5 &&
         Math.abs(lowerTok.length - lowerTarget.length) <= 1 &&
         lowerTok[0] === lowerTarget[0] &&
+        levenshteinDistance(lowerTok, lowerTarget) === 1
+      ) {
+        return target;
+      }
+      if (
+        lowerTarget.length === 4 &&
+        lowerTok.length === 4 &&
+        lowerTok[0] === lowerTarget[0] &&
+        lowerTok[3] === lowerTarget[3] &&
         levenshteinDistance(lowerTok, lowerTarget) === 1
       ) {
         return target;
@@ -636,8 +718,11 @@ export function cleanStickerProductNameLine(
   return joined;
 }
 
-function isLikelyProductTitleCandidate(line: string): boolean {
-  const cleaned = cleanStickerProductNameLine(line);
+function isLikelyProductTitleCandidate(
+  line: string,
+  knownLabelItems?: PackingItemSpec[]
+): boolean {
+  const cleaned = cleanStickerProductNameLine(line, knownLabelItems);
   if (!cleaned || cleaned.length < 4 || cleaned.length > 65) return false;
   if (isAppHudNoiseLine(line) || isShippingLabelNoiseLine(line)) return false;
   if (isStickerSkuLine(line)) return false;
@@ -650,6 +735,8 @@ function isLikelyProductTitleCandidate(line: string): boolean {
   const alphaCount = (line.match(/[a-zA-Z]/g) || []).length;
   const nonSpaceCount = line.replace(/\s+/g, '').length;
   if (nonSpaceCount > 0 && alphaCount / nonSpaceCount < 0.45) return false;
+  // Tolak baris sampah OCR seperti "eae ee ERR"
+  if (!isPlausibleStickerProductName(cleaned, knownLabelItems)) return false;
   return true;
 }
 
@@ -741,7 +828,7 @@ export function parseProductStickerOcrText(
     let bestTitleScore = -1;
     for (let j = searchAboveIdx - 1; j >= Math.max(0, searchAboveIdx - 3); j -= 1) {
       const line = candidateLines[j];
-      if (!isLikelyProductTitleCandidate(line)) continue;
+      if (!isLikelyProductTitleCandidate(line, knownLabelItems)) continue;
       const varCheck = extractColorAndSizeFromStickerLine(line, knownLabelItems);
       if (varCheck.matched && varCheck.color && varCheck.size) continue;
       const cleaned = cleanStickerProductNameLine(line, knownLabelItems);
@@ -749,11 +836,7 @@ export function parseProductStickerOcrText(
       const words = cleaned.split(/\s+/).filter(Boolean);
       let score = 10;
       if (words.length >= 2) score += 20;
-      if (
-        /\b(?:t-?shirt|tee|shirt|pants|dress|top|blouse|skirt|jacket|hoodie|cardigan|knit|vest|shorts|outer|sweater|tunic|set|celana|baju|kaos|kemeja|jaket|rok)\b/i.test(
-          cleaned
-        )
-      ) {
+      if (GARMENT_PRODUCT_KEYWORD_REGEX.test(cleaned)) {
         score += 30;
       }
       if (
@@ -776,13 +859,13 @@ export function parseProductStickerOcrText(
   if (!productName && shippingMarkerHits === 0) {
     for (let i = 0; i < candidateLines.length; i += 1) {
       const line = candidateLines[i];
-      if (!isLikelyProductTitleCandidate(line)) continue;
+      if (!isLikelyProductTitleCandidate(line, knownLabelItems)) continue;
       const cleaned = cleanStickerProductNameLine(line, knownLabelItems);
       if (
         cleaned &&
-        /\b(?:t-?shirt|tee|shirt|pants|dress|top|blouse|skirt|jacket|hoodie|cardigan|knit|vest|shorts|outer|sweater|tunic|set|celana|baju|kaos|kemeja|jaket|rok)\b/i.test(
-          cleaned
-        )
+        (GARMENT_PRODUCT_KEYWORD_REGEX.test(cleaned) ||
+          (Array.isArray(knownLabelItems) &&
+            knownLabelItems.some((lbl) => productNamesMatch(lbl.productName, cleaned))))
       ) {
         productName = cleaned;
         productNameIdx = i;
@@ -1004,10 +1087,7 @@ export function parseShippingLabelOcrText(rawOcrText: string): LocalReadLabelOcr
     for (const line of lines) {
       if (isShippingLabelNoiseLine(line) || isAppHudNoiseLine(line)) continue;
       const hasSku = Boolean(extractStickerSku(line));
-      const hasFashionWord =
-        /\b(?:t-?shirt|tee|shirt|pants|dress|top|blouse|skirt|jacket|hoodie|cardigan|knit|vest|shorts|outer|sweater|tunic|set|celana|baju|kaos|kemeja|jaket|rok)\b/i.test(
-          line
-        );
+      const hasFashionWord = GARMENT_PRODUCT_KEYWORD_REGEX.test(line);
       if (!hasSku && !hasFashionWord) continue;
       const item = parseProductRowCandidate(line);
       if (item) {
@@ -1033,7 +1113,7 @@ export function parseShippingLabelOcrText(rawOcrText: string): LocalReadLabelOcr
 export function evaluateLocalOcrPackingResult(
   rawOcrText: string,
   knownLabelItems: PackingItemSpec[],
-  options?: { autoCheck?: boolean }
+  options?: { autoCheck?: boolean; ocrConfidence?: number }
 ): PackingVerificationResult {
   const parsed = parseProductStickerOcrText(rawOcrText, knownLabelItems);
 
@@ -1077,11 +1157,43 @@ export function evaluateLocalOcrPackingResult(
     autoCheck: Boolean(options?.autoCheck),
   });
 
-  // Cegah false-mismatch: jika NAMA PRODUK sudah COCOK dengan pesanan POS dan SEMUA mismatch
-  // hanya disebabkan kolom warna/ukuran yang belum terbaca ('-' atau '<NamaProduk>: -'),
-  // anggap 'unclear' agar kamera lanjut memfokuskan bacaan tanpa memicu alarm merah palsu!
-  // Sebaliknya, jika nama produk BERBEDA ATAU warna/ukuran yang terbaca BERBEDA, tetap langsung nyalakan alarm merah.
+  // Pengaman Anti-Alarm Palsu pada OCR Lokal:
+  // 1) Jika nama produk yang terbaca adalah sampah OCR (bukan nama produk wajar) atau confidence OCR sangat rendah
+  //    tanpa pola stiker kuat (warna+ukuran atau SKU), jangan memicu "PRODUK SALAH!" palsu — tetap "unclear".
   if (comparison.status === 'mismatch' && knownLabelItems.length > 0) {
+    const hasProductMismatch = comparison.mismatches.some((m) => m.field === 'product');
+    if (hasProductMismatch) {
+      const hasPlausibleDetectedName = enrichedDetectedItems.every((det) =>
+        isPlausibleStickerProductName(det.productName, knownLabelItems)
+      );
+      const lowOcrConfWithoutStrongAnchor =
+        typeof options?.ocrConfidence === 'number' &&
+        Number.isFinite(options.ocrConfidence) &&
+        options.ocrConfidence < 48 &&
+        parsed.confidenceHint !== 'high';
+      const weakAutoCheckAnchor =
+        Boolean(options?.autoCheck) &&
+        parsed.confidenceHint === 'low' &&
+        !enrichedDetectedItems.some((det) =>
+          GARMENT_PRODUCT_KEYWORD_REGEX.test(det.productName)
+        );
+      if (
+        !hasPlausibleDetectedName ||
+        lowOcrConfWithoutStrongAnchor ||
+        weakAutoCheckAnchor
+      ) {
+        return evaluatePackingComparison(knownLabelItems, [], {
+          isUnclear: true,
+          autoCheck: Boolean(options?.autoCheck),
+          aiGuidance:
+            'Label produk belum terbaca tajam — arahkan stiker produk lebih jelas ke kamera.',
+        });
+      }
+    }
+
+    // 2) Jika NAMA PRODUK sudah COCOK dengan pesanan POS dan SEMUA mismatch
+    // hanya disebabkan kolom warna/ukuran yang belum terbaca ('-' atau '<NamaProduk>: -'),
+    // anggap 'unclear' agar kamera lanjut memfokuskan bacaan tanpa memicu alarm merah palsu!
     const allNamesMatchPos = enrichedDetectedItems.every((det) =>
       knownLabelItems.some((lbl) => productNamesMatch(lbl.productName, det.productName))
     );

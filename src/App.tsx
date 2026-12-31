@@ -3114,7 +3114,7 @@ export function App() {
   };
 
   return (
-    <div className="h-dvh w-screen overflow-hidden flex bg-neutral-50 text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100 selection:bg-orange-500 selection:text-white">
+    <div className="h-dvh w-full max-w-full overflow-hidden flex bg-neutral-50 text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100 selection:bg-orange-500 selection:text-white">
       {/* Sidebar Navigasi Desktop (Fullscreen Responsive) */}
       <aside
         data-testid="desktop-sidebar"
@@ -3219,12 +3219,12 @@ export function App() {
           onAfterClosePhotoPicker={() => photoPickerHooksRef.current?.after()}
         />
 
-        {/* Area Halaman Aktif */}
+        {/* Area Halaman Aktif (hormati safe-area kiri/kanan pada iPhone landscape agar tidak terpotong) */}
         <main
-          className={`flex-1 min-h-0 w-full ${
+          className={`flex-1 min-h-0 w-full max-w-full ${
             isScannerLockedViewport
-              ? 'flex flex-col overflow-hidden px-3 sm:px-5 lg:px-6 pt-2.5 pb-[calc(3.5rem+env(safe-area-inset-bottom,0px))] lg:py-4'
-              : 'overflow-y-auto px-3 sm:px-5 lg:px-6 py-4 pb-[calc(4.75rem+env(safe-area-inset-bottom,0px))] lg:pb-8'
+              ? 'flex flex-col overflow-hidden pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:pl-[max(1.25rem,env(safe-area-inset-left,0px))] sm:pr-[max(1.25rem,env(safe-area-inset-right,0px))] lg:px-6 pt-2.5 pb-[calc(3.5rem+env(safe-area-inset-bottom,0px))] lg:py-4'
+              : 'overflow-y-auto pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:pl-[max(1.25rem,env(safe-area-inset-left,0px))] sm:pr-[max(1.25rem,env(safe-area-inset-right,0px))] lg:px-6 py-4 pb-[calc(4.75rem+env(safe-area-inset-bottom,0px))] lg:pb-8'
           }`}
         >
           {isAdmin &&
@@ -3408,7 +3408,7 @@ export function App() {
       {!isRecordingActive && (
         <nav
           data-testid="bottom-nav-bar"
-          className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-neutral-900/95 backdrop-blur border-t border-neutral-200 dark:border-neutral-800 px-1.5 pb-[env(safe-area-inset-bottom,0px)] select-none"
+          className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-neutral-900/95 backdrop-blur border-t border-neutral-200 dark:border-neutral-800 pl-[max(0.375rem,env(safe-area-inset-left,0px))] pr-[max(0.375rem,env(safe-area-inset-right,0px))] pb-[env(safe-area-inset-bottom,0px)] select-none"
         >
           <div className="max-w-lg mx-auto h-14 grid grid-cols-4 gap-1 items-center">
             {navItems.map((item) => {
