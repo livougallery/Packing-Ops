@@ -48,6 +48,10 @@ export type OrderSource = 'Shopee' | 'TikTok' | 'Lainnya';
 function detectSourceFromOrderToken(token: string): OrderSource | null {
   const clean = token.trim();
   if (!clean || clean === '-') return null;
+  // Resi Instant Shopee full-angka (contoh 3410239596419072880) tidak boleh salah dianggap TikTok Order ID
+  if (/^34\d{11,20}$/.test(clean)) {
+    return 'Shopee';
+  }
   // TikTok Shop Order ID: angka panjang sekitar 18 digit (17-19 digit)
   if (/^\d{17,19}$/.test(clean)) {
     return 'TikTok';
@@ -62,8 +66,8 @@ function detectSourceFromOrderToken(token: string): OrderSource | null {
 function detectSourceFromResiToken(token: string): OrderSource | null {
   const clean = token.trim();
   if (!clean || clean === '-') return null;
-  // Shopee Xpress (SPXID) & Grab Instant Shopee (IN-2-...)
-  if (/^(SPXID|IN-\d+-)/i.test(clean)) {
+  // Shopee Xpress (SPXID / SPX), Shopee Instant full-angka (34...), & Grab Instant Shopee (IN-2-...)
+  if (/^(SPX|IN-\d+-)/i.test(clean) || /^34\d{11,20}$/.test(clean)) {
     return 'Shopee';
   }
   // Pola ekspedisi TikTok Shop (JX, JT, LXAD, TTS, TT) & Grab Instant TikTok (SD-2-...)
@@ -90,7 +94,8 @@ export interface ResiCourierInfo {
  * 2. BEMAWB-...    -> Resi Sameday milik Blitz-ID
  * 3. TSA-...       -> Resi Sameday milik Anteraja Sameday
  * 4. SD-2-...      -> Resi Instant milik Grab untuk TikTok
- * 5. GK-... / GRAB / GOSEND / LALA / SPXINST -> Resi Instant kurir ojol
+ * 5. 34... (angka) / SPXINST -> Resi Instant milik Shopee
+ * 6. GK-...        -> Resi Instant milik Gojek
  */
 export function detectResiCourierInfo(
   nomorResi?: string,
@@ -102,27 +107,27 @@ export function detectResiCourierInfo(
     .filter((t) => Boolean(t) && t !== '-');
 
   for (const tok of tokens) {
-    if (/^IN-\d+-[A-Za-z0-9]+$/i.test(tok)) {
+    if (/^IN-\d+-[A-Za-z0-9-]+$/i.test(tok)) {
       return {
         serviceType: 'Instant',
         courierName: 'Grab',
         marketplaceHint: 'Shopee',
-        badgeLabel: 'Instant · Grab',
+        badgeLabel: 'Instant · Grab Shopee',
         sheetJenisLabel: 'Instant (Grab Shopee)',
         isVideoRequiredPickup: true,
       };
     }
-    if (/^SD-\d+-[A-Za-z0-9]+$/i.test(tok)) {
+    if (/^SD-\d+-[A-Za-z0-9-]+$/i.test(tok)) {
       return {
         serviceType: 'Instant',
         courierName: 'Grab',
         marketplaceHint: 'TikTok',
-        badgeLabel: 'Instant · Grab',
+        badgeLabel: 'Instant · Grab TikTok',
         sheetJenisLabel: 'Instant (Grab TikTok)',
         isVideoRequiredPickup: true,
       };
     }
-    if (/^BEMAWB-[A-Za-z0-9]+$/i.test(tok)) {
+    if (/^BEMAWB-?[A-Za-z0-9-]*\d[A-Za-z0-9-]*$/i.test(tok)) {
       return {
         serviceType: 'Sameday',
         courierName: 'Blitz-ID',
@@ -132,7 +137,7 @@ export function detectResiCourierInfo(
         isVideoRequiredPickup: true,
       };
     }
-    if (/^TSA-[A-Za-z0-9]+$/i.test(tok)) {
+    if (/^TSA-?[A-Za-z0-9-]*\d[A-Za-z0-9-]*$/i.test(tok)) {
       return {
         serviceType: 'Sameday',
         courierName: 'Anteraja Sameday',
@@ -142,13 +147,23 @@ export function detectResiCourierInfo(
         isVideoRequiredPickup: true,
       };
     }
-    if (/^GK-[A-Za-z0-9-]+$/i.test(tok)) {
+    if (/^34\d{11,20}$/.test(tok) || /^SPXINST[A-Za-z0-9-]*$/i.test(tok)) {
       return {
         serviceType: 'Instant',
-        courierName: 'GoSend',
+        courierName: 'Shopee Instant',
+        marketplaceHint: 'Shopee',
+        badgeLabel: 'Instant · Shopee',
+        sheetJenisLabel: 'Instant (Shopee)',
+        isVideoRequiredPickup: true,
+      };
+    }
+    if (/^GK-?[A-Za-z0-9-]*\d[A-Za-z0-9-]*$/i.test(tok)) {
+      return {
+        serviceType: 'Instant',
+        courierName: 'Gojek',
         marketplaceHint: detectSourceFromOrderToken(String(nomorOrder || '').split(',')[0] || ''),
-        badgeLabel: 'Instant · GoSend',
-        sheetJenisLabel: 'Instant (GoSend)',
+        badgeLabel: 'Instant · Gojek',
+        sheetJenisLabel: 'Instant (Gojek)',
         isVideoRequiredPickup: true,
       };
     }
@@ -158,6 +173,8 @@ export function detectResiCourierInfo(
 
 /**
  * Label kolom "Jenis" yang ramah dibaca di UI & Google Sheets untuk paket pickup.
+ * Paket tanpa kode khusus otomatis terbaca "Reguler · Shopee" / "Reguler · TikTok" (UI)
+ * dan "Reguler Shopee" / "Reguler TikTok" (Google Sheets).
  */
 export function formatPickupJenisLabel(
   nomorResi?: string,
@@ -168,7 +185,13 @@ export function formatPickupJenisLabel(
   if (info) {
     return info.badgeLabel;
   }
-  return jenisPickup === 'Instant' ? 'Instant' : 'Reguler';
+  if (jenisPickup === 'Instant') {
+    return 'Instant';
+  }
+  const source = detectOrderSource(nomorOrder, nomorResi);
+  if (source === 'Shopee') return 'Reguler · Shopee';
+  if (source === 'TikTok') return 'Reguler · TikTok';
+  return 'Reguler';
 }
 
 export function formatPickupJenisForSheet(
@@ -180,7 +203,13 @@ export function formatPickupJenisForSheet(
   if (info) {
     return info.sheetJenisLabel;
   }
-  return jenisPickup === 'Instant' ? 'Instant' : 'Reguler';
+  if (jenisPickup === 'Instant') {
+    return 'Instant';
+  }
+  const source = detectOrderSource(nomorOrder, nomorResi);
+  if (source === 'Shopee') return 'Reguler Shopee';
+  if (source === 'TikTok') return 'Reguler TikTok';
+  return 'Reguler';
 }
 
 /**
@@ -258,14 +287,7 @@ export function detectOrderSource(
 export function resolveOrderRowSource(
   row: Pick<OrderRow, 'nomorOrder' | 'nomorResi' | 'sumber'>
 ): OrderSource {
-  if (
-    row.sumber === 'Shopee' ||
-    row.sumber === 'TikTok' ||
-    row.sumber === 'Lainnya'
-  ) {
-    return row.sumber;
-  }
-  return detectOrderSource(row.nomorOrder, row.nomorResi);
+  return resolveEffectiveOrderSource(row.sumber, row.nomorOrder, row.nomorResi);
 }
 
 /**
@@ -690,42 +712,50 @@ export const DEFAULT_POLA_NOMOR_ROWS: PolaNomorRow[] = [
   },
   {
     jenis: 'Resi',
-    namaPola: 'Resi Instant Grab Shopee (IN-2-)',
-    awalan: 'IN-2-',
-    panjang: '12-35',
-    format: '^IN-\\d+-[A-Za-z0-9]+$',
+    namaPola: 'Resi Instant Grab Shopee (IN-)',
+    awalan: 'IN-',
+    panjang: '10-36',
+    format: '^IN-\\d+-[A-Za-z0-9-]+$',
     aktif: 'Ya',
   },
   {
     jenis: 'Resi',
-    namaPola: 'Resi Instant Grab TikTok (SD-2-)',
-    awalan: 'SD-2-',
-    panjang: '12-35',
-    format: '^SD-\\d+-[A-Za-z0-9]+$',
+    namaPola: 'Resi Instant Grab TikTok (SD-)',
+    awalan: 'SD-',
+    panjang: '10-36',
+    format: '^SD-\\d+-[A-Za-z0-9-]+$',
     aktif: 'Ya',
   },
   {
     jenis: 'Resi',
-    namaPola: 'Resi Sameday Blitz-ID (BEMAWB-)',
-    awalan: 'BEMAWB-',
-    panjang: '12-28',
-    format: '^BEMAWB-[A-Za-z0-9]+$',
+    namaPola: 'Resi Sameday Blitz-ID (BEMAWB)',
+    awalan: 'BEMAWB',
+    panjang: '10-36',
+    format: '^BEMAWB-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$',
     aktif: 'Ya',
   },
   {
     jenis: 'Resi',
-    namaPola: 'Resi Sameday Anteraja Sameday (TSA-)',
-    awalan: 'TSA-',
-    panjang: '10-24',
-    format: '^TSA-[A-Za-z0-9]+$',
+    namaPola: 'Resi Sameday Anteraja Sameday (TSA)',
+    awalan: 'TSA',
+    panjang: '10-36',
+    format: '^TSA-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$',
     aktif: 'Ya',
   },
   {
     jenis: 'Resi',
-    namaPola: 'Resi Kurir Instan / GoSend (GK-)',
-    awalan: 'GK-',
-    panjang: '10-18',
-    format: '^GK-[A-Za-z0-9-]+$',
+    namaPola: 'Resi Instant Shopee (34...)',
+    awalan: '34',
+    panjang: '13-22',
+    format: '^34\\d{11,20}$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi Instant Gojek (GK)',
+    awalan: 'GK',
+    panjang: '10-32',
+    format: '^GK-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$',
     aktif: 'Ya',
   },
   {
@@ -2368,10 +2398,10 @@ export function isHighConfidenceShippingBarcode(rawCode: string): boolean {
   if (!code || code.length < 10 || code.length > 36) return false;
   if (/^https?:\/\//i.test(code) || /\s/.test(code)) return false;
   if (!/^[A-Za-z0-9._#-]+$/.test(code)) return false;
-  // Resi reguler (SPXID, JX, JN, ID, JP, JT, TKP, SCP, RTN, dll), Instant/Sameday (IN-2-, SD-2-, BEMAWB-, TSA-, GK-), Order Shopee (26...), TikTok (5...), atau ID Instant full angka
+  // Resi reguler (SPXID, JX, JN, ID, JP, JT, TKP, SCP, RTN, dll), Instant/Sameday (IN-, SD-, BEMAWB, TSA, GK, 34...), Order Shopee (26...), TikTok (5...), atau ID Instant full angka
   return (
     /^(SPXID|SPX|JX|JP|JT|JN|ID|TKP|SCP|CM|AN|GK|RTN|RET)[A-Z0-9-]{6,}$/i.test(code) ||
-    /^(IN-\d+-|SD-\d+-|BEMAWB-|TSA-)[A-Z0-9]{5,}$/i.test(code) ||
+    /^(IN-\d+-|SD-\d+-|BEMAWB-?|TSA-?)[A-Z0-9-]{5,}$/i.test(code) ||
     /^2[0-9]{5}[A-Z0-9]{6,}$/i.test(code) ||
     /^[0-9]{10,24}$/.test(code)
   );
@@ -2937,7 +2967,7 @@ const INSTANT_COURIER_PATTERN =
   /\b(instant|instan|sameday|same\s*day|gosend|go-?send|gojek|grab|grabexpress|lalamove|spx\s*instant|paxel\s*instant|blitz-?id|anteraja\s*sameday)\b/i;
 
 const INSTANT_RESI_PREFIX_PATTERN =
-  /^(GK-|GRAB|GOSEND|GOJEK|LALA|INSTANT|SAMEDAY|SPXINST|IN-\d+-|SD-\d+-|BEMAWB-|TSA-)/i;
+  /^(GK-?\d|GK-|GRAB|GOSEND|GOJEK|LALA|INSTANT|SAMEDAY|SPXINST|IN-\d+-|SD-\d+-|BEMAWB-?|TSA-?\d|TSA-|34\d{11,20}$)/i;
 
 const REGULER_RESI_PREFIX_PATTERN =
   /^(SPXID|JX|JP|JT|JNAP|JNE|JN|SCP|ID\d|ANT|ANTERAJA|TIKI|POS|LZD|NINJA|NVID|LXAD|CM\d|TL\d|1000|00)/i;
@@ -3521,13 +3551,19 @@ export function filterOrderRowsAdvanced(
       const formattedDate = formatDateStringToDDMMYYYY(row.tanggalPacking);
       const formattedJam = formatTimeStringToHHMM(row.jamPacking);
       const courierInfo = detectResiCourierInfo(row.nomorResi, row.nomorOrder);
-      const pickupJenisDisplay = pickup
-        ? formatPickupJenisLabel(
-            pickup.nomorResi || row.nomorResi,
-            pickup.nomorOrder || row.nomorOrder,
-            pickup.jenisPickup
-          ).toLowerCase()
-        : '';
+      const effectiveJenis =
+        pickup?.jenisPickup ||
+        detectPickupPackageJenis(row.nomorResi, { canonicalOrder: row.nomorOrder });
+      const pickupJenisDisplay = formatPickupJenisLabel(
+        pickup?.nomorResi || row.nomorResi,
+        pickup?.nomorOrder || row.nomorOrder,
+        effectiveJenis
+      ).toLowerCase();
+      const pickupJenisSheetDisplay = formatPickupJenisForSheet(
+        pickup?.nomorResi || row.nomorResi,
+        pickup?.nomorOrder || row.nomorOrder,
+        effectiveJenis
+      ).toLowerCase();
       const matchesQuery =
         (row.nomorOrder || '').toLowerCase().includes(q) ||
         (row.nomorResi || '').toLowerCase().includes(q) ||
@@ -3542,6 +3578,7 @@ export function filterOrderRowsAdvanced(
         (pickup?.waktuPickup || '').toLowerCase().includes(q) ||
         (pickup?.jenisPickup || '').toLowerCase().includes(q) ||
         pickupJenisDisplay.includes(q) ||
+        pickupJenisSheetDisplay.includes(q) ||
         (courierInfo?.courierName || '').toLowerCase().includes(q) ||
         (courierInfo?.serviceType || '').toLowerCase().includes(q) ||
         (courierInfo?.badgeLabel || '').toLowerCase().includes(q) ||

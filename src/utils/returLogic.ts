@@ -4,6 +4,7 @@ import {
   type PolaNomorRow,
   detectNumberTypeByPola,
   detectOrderSource,
+  resolveEffectiveOrderSource,
   extractNormalizedCodeTokens,
   formatDateStringToDDMMYYYY,
   getWibDateTimeParts,
@@ -122,7 +123,7 @@ export function resolveReturOrderIdentity(
       nomorResi: safeResi,
       scannedCode: clean,
       detectedLabel: matchedAsOrder ? 'Nomor Order' : 'Nomor Resi',
-      sumber: matchedRow.sumber || detectOrderSource(safeOrder, safeResi),
+      sumber: resolveEffectiveOrderSource(matchedRow.sumber, safeOrder, safeResi),
       matchedPackingRow: matchedRow,
     };
   }

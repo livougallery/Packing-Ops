@@ -40,6 +40,7 @@ import {
   formatDurationMMSS,
   detectOrderSource,
   detectResiCourierInfo,
+  formatPickupJenisLabel,
   getPrimaryRecordingIdentifier,
 } from '../utils/packingLogic';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
@@ -354,10 +355,20 @@ export const PickupView: React.FC<PickupViewProps> = ({
             // ignore unsupported haptic
           }
         }
+        const regulerSource = detectOrderSource(
+          evalResult.pickupRecord.nomorOrder,
+          evalResult.pickupRecord.nomorResi
+        );
+        const regulerTitle =
+          regulerSource === 'Shopee'
+            ? 'Resi Reguler Shopee Berhasil Di-scan!'
+            : regulerSource === 'TikTok'
+            ? 'Resi Reguler TikTok Berhasil Di-scan!'
+            : 'Resi Reguler Berhasil Di-scan!';
         setScanFeedbackBanner({
           key: Date.now(),
           outcome: 'success',
-          message: 'Resi Reguler Berhasil Di-scan!',
+          message: regulerTitle,
           scannedCode: evalResult.scannedCode,
           detectedType: evalResult.detectedType,
           nomorOrder: evalResult.pickupRecord.nomorOrder,
@@ -2136,12 +2147,29 @@ export const PickupView: React.FC<PickupViewProps> = ({
                       Resi
                     </span>
                     <div className="flex items-center gap-1.5 min-w-0">
-                      {courierInfo && (
+                      {courierInfo || item.jenisPickup === 'Instant' ? (
                         <span
                           data-testid="pickup-card-courier-badge"
                           className="px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[10px] font-semibold shrink-0 whitespace-nowrap"
                         >
-                          {courierInfo.badgeLabel}
+                          {courierInfo
+                            ? courierInfo.badgeLabel
+                            : formatPickupJenisLabel(
+                                item.nomorResi,
+                                item.nomorOrder,
+                                item.jenisPickup
+                              )}
+                        </span>
+                      ) : (
+                        <span
+                          data-testid="pickup-card-courier-badge"
+                          className="px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                        >
+                          {formatPickupJenisLabel(
+                            item.nomorResi,
+                            item.nomorOrder,
+                            item.jenisPickup
+                          )}
                         </span>
                       )}
                       <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 truncate">

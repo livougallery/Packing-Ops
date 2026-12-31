@@ -3802,11 +3802,15 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                       Resi
                     </span>
                     <div className="flex items-center gap-1.5 min-w-0">
-                      {courierInfo && (
+                      {courierInfo ? (
                         <span className="px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[10px] font-semibold shrink-0 whitespace-nowrap">
                           {courierInfo.badgeLabel}
                         </span>
-                      )}
+                      ) : item.nomorResi && (itemSource === 'Shopee' || itemSource === 'TikTok') ? (
+                        <span className="px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 text-[10px] font-semibold shrink-0 whitespace-nowrap">
+                          {itemSource === 'Shopee' ? 'Reguler · Shopee' : 'Reguler · TikTok'}
+                        </span>
+                      ) : null}
                       <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 truncate">
                         {item.nomorResi || '-'}
                       </span>

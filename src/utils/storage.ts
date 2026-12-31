@@ -349,6 +349,11 @@ export function loadReturRecords(): ReturRecord[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.map((item) => ({
       ...item,
+      sumber: resolveEffectiveOrderSource(
+        item?.sumber,
+        item?.nomorOrder,
+        item?.nomorResi
+      ),
       photos: Array.isArray(item?.photos) ? item.photos : [],
       videoUrl: typeof item?.videoUrl === 'string' ? item.videoUrl : '',
       videoFileName:

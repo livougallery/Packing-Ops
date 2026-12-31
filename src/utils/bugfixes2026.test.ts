@@ -10,14 +10,18 @@ import {
   detectResiCourierInfo,
   EMPTY_DATA_FILTER_CRITERIA,
   evaluatePickupScan,
+  evaluateSecondScanWhileRecording,
   filterOrderRowsAdvanced,
   formatPickupJenisForSheet,
   formatPickupJenisLabel,
   getWibDateTimeParts,
   isHighConfidenceShippingBarcode,
+  matchOrderByBarcode,
   normalizePickupJenis,
   resolveEffectiveOrderSource,
+  resolveOrderRowSource,
 } from './packingLogic';
+import { resolveReturOrderIdentity } from './returLogic';
 import {
   mergePickupRowsInitial,
   parsePickupRowsFromSheetValues,
@@ -255,16 +259,16 @@ test('Instant & Sameday courier resi patterns (Grab Shopee IN-2-, Blitz-ID BEMAW
       expectedService: 'Instant',
       expectedCourier: 'Grab',
       expectedSource: 'Shopee',
-      expectedBadge: 'Instant · Grab',
+      expectedBadge: 'Instant · Grab Shopee',
       expectedSheet: 'Instant (Grab Shopee)',
     },
     {
-      resi: 'IN-2-0ITLIO8M7256JZ3JWLA7',
+      resi: 'IN-1-99887766AABBCCDD',
       order: '',
       expectedService: 'Instant',
       expectedCourier: 'Grab',
       expectedSource: 'Shopee',
-      expectedBadge: 'Instant · Grab',
+      expectedBadge: 'Instant · Grab Shopee',
       expectedSheet: 'Instant (Grab Shopee)',
     },
     {
@@ -273,6 +277,15 @@ test('Instant & Sameday courier resi patterns (Grab Shopee IN-2-, Blitz-ID BEMAW
       expectedService: 'Sameday',
       expectedCourier: 'Blitz-ID',
       expectedSource: 'TikTok',
+      expectedBadge: 'Sameday · Blitz-ID',
+      expectedSheet: 'Sameday (Blitz-ID)',
+    },
+    {
+      resi: 'BEMAWB00002754359',
+      order: '',
+      expectedService: 'Sameday',
+      expectedCourier: 'Blitz-ID',
+      expectedSource: 'Lainnya',
       expectedBadge: 'Sameday · Blitz-ID',
       expectedSheet: 'Sameday (Blitz-ID)',
     },
@@ -286,12 +299,30 @@ test('Instant & Sameday courier resi patterns (Grab Shopee IN-2-, Blitz-ID BEMAW
       expectedSheet: 'Sameday (Anteraja Sameday)',
     },
     {
+      resi: 'TSA80871680909',
+      order: '',
+      expectedService: 'Sameday',
+      expectedCourier: 'Anteraja Sameday',
+      expectedSource: 'Lainnya',
+      expectedBadge: 'Sameday · Anteraja Sameday',
+      expectedSheet: 'Sameday (Anteraja Sameday)',
+    },
+    {
       resi: 'SD-2-0HY7IN3PMVOXX6QTO9P7',
       order: '',
       expectedService: 'Instant',
       expectedCourier: 'Grab',
       expectedSource: 'TikTok',
-      expectedBadge: 'Instant · Grab',
+      expectedBadge: 'Instant · Grab TikTok',
+      expectedSheet: 'Instant (Grab TikTok)',
+    },
+    {
+      resi: 'SD-1-88776655XYZABC12',
+      order: '',
+      expectedService: 'Instant',
+      expectedCourier: 'Grab',
+      expectedSource: 'TikTok',
+      expectedBadge: 'Instant · Grab TikTok',
       expectedSheet: 'Instant (Grab TikTok)',
     },
   ] as const;
@@ -365,9 +396,13 @@ test('Instant & Sameday courier resi patterns (Grab Shopee IN-2-, Blitz-ID BEMAW
     }))
   );
   assert.equal(serialized[1][2], 'Instant (Grab Shopee)');
+  assert.equal(serialized[2][2], 'Instant (Grab Shopee)');
   assert.equal(serialized[3][2], 'Sameday (Blitz-ID)');
-  assert.equal(serialized[4][2], 'Sameday (Anteraja Sameday)');
-  assert.equal(serialized[5][2], 'Instant (Grab TikTok)');
+  assert.equal(serialized[4][2], 'Sameday (Blitz-ID)');
+  assert.equal(serialized[5][2], 'Sameday (Anteraja Sameday)');
+  assert.equal(serialized[6][2], 'Sameday (Anteraja Sameday)');
+  assert.equal(serialized[7][2], 'Instant (Grab TikTok)');
+  assert.equal(serialized[8][2], 'Instant (Grab TikTok)');
 
   const parsed = parsePickupRowsFromSheetValues(serialized);
   assert.equal(parsed.length, cases.length);
@@ -568,11 +603,377 @@ test('GOOGLE_APPS_SCRIPT_CODE parses as valid JavaScript with properly escaped I
     // eslint-disable-next-line no-new-func
     new Function(GOOGLE_APPS_SCRIPT_CODE);
   });
-  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^IN-\\d+-[A-Za-z0-9]+$/i'));
-  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^SD-\\d+-[A-Za-z0-9]+$/i'));
-  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^BEMAWB-[A-Za-z0-9]+$/i'));
-  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^TSA-[A-Za-z0-9]+$/i'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^IN-\\d+-[A-Za-z0-9-]+$/i'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^SD-\\d+-[A-Za-z0-9-]+$/i'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^BEMAWB-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$/i'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^TSA-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$/i'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^34\\d{11,20}$/'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('/^GK-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$/i'));
 });
+
+test('Shopee Instant (3410239596419072880), Gojek (GK-11-902358489), and Reguler Shopee/TikTok classification', () => {
+  // 1. Resi Instant milik Shopee (3410239596419072880 & variasi mirip 34...)
+  for (const shopeeInstResi of [
+    '3410239596419072880',
+    '3410239595338752880',
+    '3403143721736192126',
+    '340354865998080088',
+  ]) {
+    assert.equal(detectNumberTypeByPola(shopeeInstResi, DEFAULT_POLA_NOMOR_ROWS), 'nomorResi');
+    assert.equal(detectOrderSource('', shopeeInstResi), 'Shopee');
+    assert.equal(detectOrderSource(shopeeInstResi, ''), 'Shopee');
+    assert.equal(detectPickupPackageJenis(shopeeInstResi), 'Instant');
+    const info = detectResiCourierInfo(shopeeInstResi);
+    assert.ok(info);
+    assert.equal(info.serviceType, 'Instant');
+    assert.equal(info.courierName, 'Shopee Instant');
+    assert.equal(info.badgeLabel, 'Instant · Shopee');
+    assert.equal(info.sheetJenisLabel, 'Instant (Shopee)');
+    assert.equal(formatPickupJenisLabel(shopeeInstResi, '', 'Instant'), 'Instant · Shopee');
+    assert.equal(formatPickupJenisForSheet(shopeeInstResi, '', 'Instant'), 'Instant (Shopee)');
+    assert.equal(isHighConfidenceShippingBarcode(shopeeInstResi), true);
+  }
+
+  // 2. Resi Instant milik Gojek (GK-11-902358489 & variasi mirip GK-...)
+  for (const gojekResi of ['GK-11-902358489', 'GK-12-8877665544', 'GK-110492817']) {
+    assert.equal(detectNumberTypeByPola(gojekResi, DEFAULT_POLA_NOMOR_ROWS), 'nomorResi');
+    assert.equal(detectPickupPackageJenis(gojekResi), 'Instant');
+    const info = detectResiCourierInfo(gojekResi);
+    assert.ok(info);
+    assert.equal(info.serviceType, 'Instant');
+    assert.equal(info.courierName, 'Gojek');
+    assert.equal(info.badgeLabel, 'Instant · Gojek');
+    assert.equal(info.sheetJenisLabel, 'Instant (Gojek)');
+    assert.equal(formatPickupJenisLabel(gojekResi, '', 'Instant'), 'Instant · Gojek');
+    assert.equal(formatPickupJenisForSheet(gojekResi, '', 'Instant'), 'Instant (Gojek)');
+    assert.equal(isHighConfidenceShippingBarcode(gojekResi), true);
+  }
+
+  // 3. Evaluasi Pickup Scan memicu video untuk Shopee Instant & Gojek
+  const packedRows = [
+    {
+      nomorOrder: '261231SHOPEE01',
+      nomorResi: '3410239596419072880',
+      namaPacker: 'Andi',
+      tanggalPacking: '31/12/2026',
+      jamPacking: '14:00',
+      linkVideo: 'https://drive.google.com/file/d/v-sp-inst/view',
+      perangkat: 'HP-01',
+    },
+    {
+      nomorOrder: '261231GOJEK001',
+      nomorResi: 'GK-11-902358489',
+      namaPacker: 'Andi',
+      tanggalPacking: '31/12/2026',
+      jamPacking: '14:05',
+      linkVideo: 'https://drive.google.com/file/d/v-gk/view',
+      perangkat: 'HP-01',
+    },
+    {
+      nomorOrder: '261231REGSP001',
+      nomorResi: 'SPXID06482173922A',
+      namaPacker: 'Andi',
+      tanggalPacking: '31/12/2026',
+      jamPacking: '14:10',
+      linkVideo: 'https://drive.google.com/file/d/v-reg-sp/view',
+      perangkat: 'HP-01',
+    },
+    {
+      nomorOrder: '588127920791324527',
+      nomorResi: 'JX5910284912',
+      namaPacker: 'Andi',
+      tanggalPacking: '31/12/2026',
+      jamPacking: '14:15',
+      linkVideo: 'https://drive.google.com/file/d/v-reg-tt/view',
+      perangkat: 'HP-01',
+    },
+  ];
+
+  const evalShopeeInst = evaluatePickupScan(
+    '3410239596419072880',
+    packedRows,
+    [],
+    [],
+    'Andi',
+    'HP-01',
+    new Date(),
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.equal(evalShopeeInst.outcome, 'ready_for_instant_recording');
+
+  const evalGojek = evaluatePickupScan(
+    'GK-11-902358489',
+    packedRows,
+    [],
+    [],
+    'Andi',
+    'HP-01',
+    new Date(),
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.equal(evalGojek.outcome, 'ready_for_instant_recording');
+
+  // 4. Paket tanpa kode khusus -> Reguler Shopee & Reguler TikTok (tanpa video)
+  const evalRegShopee = evaluatePickupScan(
+    'SPXID06482173922A',
+    packedRows,
+    [],
+    [],
+    'Andi',
+    'HP-01',
+    new Date(),
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.equal(evalRegShopee.outcome, 'success');
+  assert.equal(
+    formatPickupJenisLabel('SPXID06482173922A', '261231REGSP001', 'Reguler'),
+    'Reguler · Shopee'
+  );
+  assert.equal(
+    formatPickupJenisForSheet('SPXID06482173922A', '261231REGSP001', 'Reguler'),
+    'Reguler Shopee'
+  );
+
+  const evalRegTiktok = evaluatePickupScan(
+    'JX5910284912',
+    packedRows,
+    [],
+    [],
+    'Andi',
+    'HP-01',
+    new Date(),
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.equal(evalRegTiktok.outcome, 'success');
+  assert.equal(
+    formatPickupJenisLabel('JX5910284912', '588127920791324527', 'Reguler'),
+    'Reguler · TikTok'
+  );
+  assert.equal(
+    formatPickupJenisForSheet('JX5910284912', '588127920791324527', 'Reguler'),
+    'Reguler TikTok'
+  );
+
+  // 5. Round-trip Sheet serialize + parse & Tab Data search
+  const serialized = serializePickupRowsToSheetValues([
+    {
+      id: 'p1',
+      nomorOrder: '261231SHOPEE01',
+      nomorResi: '3410239596419072880',
+      jenisPickup: 'Instant',
+      waktuPickup: '31/12/2026 14:20',
+      tanggalPickup: '31/12/2026',
+      jamPickup: '14:20',
+      timestampMs: 1000,
+      namaPetugas: 'Andi',
+      perangkat: 'HP-01',
+    },
+    {
+      id: 'p2',
+      nomorOrder: '261231GOJEK001',
+      nomorResi: 'GK-11-902358489',
+      jenisPickup: 'Instant',
+      waktuPickup: '31/12/2026 14:21',
+      tanggalPickup: '31/12/2026',
+      jamPickup: '14:21',
+      timestampMs: 2000,
+      namaPetugas: 'Andi',
+      perangkat: 'HP-01',
+    },
+    {
+      id: 'p3',
+      nomorOrder: '261231REGSP001',
+      nomorResi: 'SPXID06482173922A',
+      jenisPickup: 'Reguler',
+      waktuPickup: '31/12/2026 14:22',
+      tanggalPickup: '31/12/2026',
+      jamPickup: '14:22',
+      timestampMs: 3000,
+      namaPetugas: 'Andi',
+      perangkat: 'HP-01',
+    },
+    {
+      id: 'p4',
+      nomorOrder: '588127920791324527',
+      nomorResi: 'JX5910284912',
+      jenisPickup: 'Reguler',
+      waktuPickup: '31/12/2026 14:23',
+      tanggalPickup: '31/12/2026',
+      jamPickup: '14:23',
+      timestampMs: 4000,
+      namaPetugas: 'Andi',
+      perangkat: 'HP-01',
+    },
+  ]);
+  assert.equal(serialized[1][2], 'Instant (Shopee)');
+  assert.equal(serialized[2][2], 'Instant (Gojek)');
+  assert.equal(serialized[3][2], 'Reguler Shopee');
+  assert.equal(serialized[4][2], 'Reguler TikTok');
+
+  const parsed = parsePickupRowsFromSheetValues(serialized);
+  assert.equal(parsed[0].jenisPickup, 'Instant');
+  assert.equal(parsed[0].sumber, 'Shopee');
+  assert.equal(parsed[1].jenisPickup, 'Instant');
+  assert.equal(parsed[2].jenisPickup, 'Reguler');
+  assert.equal(parsed[2].sumber, 'Shopee');
+  assert.equal(parsed[3].jenisPickup, 'Reguler');
+  assert.equal(parsed[3].sumber, 'TikTok');
+
+  // Search di Tab Data untuk Gojek, Reguler Shopee, dan Reguler TikTok
+  assert.equal(
+    filterOrderRowsAdvanced(packedRows, [], {
+      ...EMPTY_DATA_FILTER_CRITERIA,
+      searchTerm: 'Gojek',
+    }).length,
+    1
+  );
+  assert.equal(
+    filterOrderRowsAdvanced(packedRows, [], {
+      ...EMPTY_DATA_FILTER_CRITERIA,
+      searchTerm: 'Reguler Shopee',
+    }).length,
+    1
+  );
+  assert.equal(
+    filterOrderRowsAdvanced(packedRows, [], {
+      ...EMPTY_DATA_FILTER_CRITERIA,
+      searchTerm: 'Reguler TikTok',
+    }).length,
+    1
+  );
+});
+
+test('Legacy Lainnya source upgrades cleanly in Data & Retur views, and Instant resi pairs bidirectionally during recording', () => {
+  const legacyShopeeInstRow = {
+    nomorOrder: '',
+    nomorResi: '3410239596419072880',
+    namaPacker: 'Andi',
+    tanggalPacking: '31/12/2026',
+    jamPacking: '14:30',
+    linkVideo: 'https://drive.google.com/file/d/v-leg-sp/view',
+    perangkat: 'HP-01',
+    sumber: 'Lainnya' as const,
+  };
+  const legacyGrabShopeeRow = {
+    ...legacyShopeeInstRow,
+    nomorResi: 'IN-2-0ITLIO8M72QIE6S7GJ87',
+  };
+  const legacyGrabTiktokRow = {
+    ...legacyShopeeInstRow,
+    nomorResi: 'SD-2-0HY7IN3PMVOXX6QTO9P7',
+  };
+  const trulyUnknownRow = {
+    ...legacyShopeeInstRow,
+    nomorOrder: 'CUSTOM-001',
+    nomorResi: 'CUSTOM-RESI-001',
+  };
+
+  assert.equal(resolveOrderRowSource(legacyShopeeInstRow), 'Shopee');
+  assert.equal(resolveOrderRowSource(legacyGrabShopeeRow), 'Shopee');
+  assert.equal(resolveOrderRowSource(legacyGrabTiktokRow), 'TikTok');
+  assert.equal(resolveOrderRowSource(trulyUnknownRow), 'Lainnya');
+
+  // Filter sumber Shopee / TikTok menemukan baris lama yang sebelumnya tersimpan sebagai Lainnya
+  const shopeeFiltered = filterOrderRowsAdvanced(
+    [legacyShopeeInstRow, legacyGrabShopeeRow, legacyGrabTiktokRow, trulyUnknownRow],
+    [],
+    { ...EMPTY_DATA_FILTER_CRITERIA, sumber: 'Shopee' }
+  );
+  assert.equal(shopeeFiltered.length, 2);
+
+  const tiktokFiltered = filterOrderRowsAdvanced(
+    [legacyShopeeInstRow, legacyGrabShopeeRow, legacyGrabTiktokRow, trulyUnknownRow],
+    [],
+    { ...EMPTY_DATA_FILTER_CRITERIA, sumber: 'TikTok' }
+  );
+  assert.equal(tiktokFiltered.length, 1);
+  assert.equal(tiktokFiltered[0].nomorResi, 'SD-2-0HY7IN3PMVOXX6QTO9P7');
+
+  // Retur identity upgrade dari baris Data Packing lama yang masih 'Lainnya'
+  const returMatchedShopee = resolveReturOrderIdentity(
+    '3410239596419072880',
+    [legacyShopeeInstRow],
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.ok(returMatchedShopee);
+  assert.equal(returMatchedShopee.sumber, 'Shopee');
+  assert.equal(returMatchedShopee.detectedLabel, 'Nomor Resi');
+
+  const returMatchedTiktok = resolveReturOrderIdentity(
+    'SD-2-0HY7IN3PMVOXX6QTO9P7',
+    [legacyGrabTiktokRow],
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.ok(returMatchedTiktok);
+  assert.equal(returMatchedTiktok.sumber, 'TikTok');
+  assert.equal(returMatchedTiktok.detectedLabel, 'Nomor Resi');
+
+  // Direct Retur scan tanpa baris Data Packing tetap mengenali 34... dan GK-... sebagai Nomor Resi (bukan Nomor Order)
+  const directShopeeInst = resolveReturOrderIdentity(
+    '3410239596419072880',
+    [],
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.ok(directShopeeInst);
+  assert.equal(directShopeeInst.detectedLabel, 'Nomor Resi');
+  assert.equal(directShopeeInst.nomorResi, '3410239596419072880');
+  assert.equal(directShopeeInst.nomorOrder, '');
+  assert.equal(directShopeeInst.sumber, 'Shopee');
+
+  const directGojek = resolveReturOrderIdentity(
+    'GK-11-902358489',
+    [],
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.ok(directGojek);
+  assert.equal(directGojek.detectedLabel, 'Nomor Resi');
+  assert.equal(directGojek.nomorResi, 'GK-11-902358489');
+  assert.equal(directGojek.nomorOrder, '');
+
+  // Pairing dua arah saat rekaman berlangsung: Order dulu lalu Resi, dan Resi dulu lalu Order
+  const orderFirst = matchOrderByBarcode('261231B2QYAU64', [], DEFAULT_POLA_NOMOR_ROWS);
+  assert.equal(orderFirst.needsTypeSelection, false);
+  const pairResiSecond = evaluateSecondScanWhileRecording(
+    '3410239596419072880',
+    orderFirst,
+    [],
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.equal(pairResiSecond.outcome, 'complete_second_number');
+  if (pairResiSecond.outcome === 'complete_second_number') {
+    assert.equal(pairResiSecond.completedColumn, 'nomorResi');
+    assert.equal(pairResiSecond.updatedOrder.nomorOrder, '261231B2QYAU64');
+    assert.equal(pairResiSecond.updatedOrder.nomorResi, '3410239596419072880');
+  }
+
+  const resiFirst = matchOrderByBarcode('3410239596419072880', [], DEFAULT_POLA_NOMOR_ROWS);
+  assert.equal(resiFirst.needsTypeSelection, false);
+  const pairOrderSecond = evaluateSecondScanWhileRecording(
+    '261231B2QYAU64',
+    resiFirst,
+    [],
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.equal(pairOrderSecond.outcome, 'complete_second_number');
+  if (pairOrderSecond.outcome === 'complete_second_number') {
+    assert.equal(pairOrderSecond.completedColumn, 'nomorOrder');
+    assert.equal(pairOrderSecond.updatedOrder.nomorOrder, '261231B2QYAU64');
+    assert.equal(pairOrderSecond.updatedOrder.nomorResi, '3410239596419072880');
+  }
+
+  // Gojek resi dulu lalu Order Shopee
+  const gojekFirst = matchOrderByBarcode('GK-11-902358489', [], DEFAULT_POLA_NOMOR_ROWS);
+  assert.equal(gojekFirst.needsTypeSelection, false);
+  const pairOrderAfterGojek = evaluateSecondScanWhileRecording(
+    '261231B2QYAU64',
+    gojekFirst,
+    [],
+    DEFAULT_POLA_NOMOR_ROWS
+  );
+  assert.equal(pairOrderAfterGojek.outcome, 'complete_second_number');
+});
+
+
 
 
 

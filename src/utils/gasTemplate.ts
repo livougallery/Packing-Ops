@@ -956,11 +956,12 @@ function ensureSheetsExist(ss) {
       ["Resi", "Resi JNE (JNAP-)", "JNAP-", "10-20", "^JNAP-[A-Za-z0-9-]+$", "Ya"],
       ["Resi", "Resi SiCepat (SCP-)", "SCP-", "10-20", "^SCP-[A-Za-z0-9-]+$", "Ya"],
       ["Resi", "Resi AnterAja (ANTERAJA-)", "ANTERAJA-", "12-22", "^ANTERAJA-[A-Za-z0-9-]+$", "Ya"],
-      ["Resi", "Resi Instant Grab Shopee (IN-2-)", "IN-2-", "12-35", "^IN-\\\\d+-[A-Za-z0-9]+$", "Ya"],
-      ["Resi", "Resi Instant Grab TikTok (SD-2-)", "SD-2-", "12-35", "^SD-\\\\d+-[A-Za-z0-9]+$", "Ya"],
-      ["Resi", "Resi Sameday Blitz-ID (BEMAWB-)", "BEMAWB-", "12-28", "^BEMAWB-[A-Za-z0-9]+$", "Ya"],
-      ["Resi", "Resi Sameday Anteraja Sameday (TSA-)", "TSA-", "10-24", "^TSA-[A-Za-z0-9]+$", "Ya"],
-      ["Resi", "Resi Kurir Instan / GoSend (GK-)", "GK-", "10-18", "^GK-[A-Za-z0-9-]+$", "Ya"],
+      ["Resi", "Resi Instant Grab Shopee (IN-)", "IN-", "10-36", "^IN-\\\\d+-[A-Za-z0-9-]+$", "Ya"],
+      ["Resi", "Resi Instant Grab TikTok (SD-)", "SD-", "10-36", "^SD-\\\\d+-[A-Za-z0-9-]+$", "Ya"],
+      ["Resi", "Resi Sameday Blitz-ID (BEMAWB)", "BEMAWB", "10-36", "^BEMAWB-?[A-Za-z0-9-]*\\\\d[A-Za-z0-9-]*$", "Ya"],
+      ["Resi", "Resi Sameday Anteraja Sameday (TSA)", "TSA", "10-36", "^TSA-?[A-Za-z0-9-]*\\\\d[A-Za-z0-9-]*$", "Ya"],
+      ["Resi", "Resi Instant Shopee (34...)", "34", "13-22", "^34\\\\d{11,20}$", "Ya"],
+      ["Resi", "Resi Instant Gojek (GK)", "GK", "10-32", "^GK-?[A-Za-z0-9-]*\\\\d[A-Za-z0-9-]*$", "Ya"],
       ["Resi", "Resi Diawali Huruf Lain (Reguler)", "", "8-35", "^[A-Za-z][A-Za-z0-9-]*\\\\d[A-Za-z0-9-]*$", "Ya"]
     ];
     sheetPola.getRange(2, 1, seedPolaRows.length, 6).setValues(seedPolaRows);
@@ -1107,7 +1108,7 @@ function readDataPickupRows(ss) {
     var jamPickup = String(r[jamIdx] || "").trim();
     var waktuPickup = colWaktu > 0 ? String(r[colWaktu - 1] || "").trim() : (tglPickup + " " + jamPickup).trim();
     var rawJenisSheet = String(r[jenisIdx] || "").trim().toLowerCase();
-    var isInstantByResi = !nomorResi || /^(GK-|GRAB|GOSEND|GOJEK|LALA|INSTANT|SAMEDAY|SPXINST|IN-\\d+-|SD-\\d+-|BEMAWB-|TSA-)/i.test(nomorResi) || /^\\d+$/.test(nomorResi);
+    var isInstantByResi = !nomorResi || /^(GK-?\\d|GK-|GRAB|GOSEND|GOJEK|LALA|INSTANT|SAMEDAY|SPXINST|IN-\\d+-|SD-\\d+-|BEMAWB-?|TSA-?\\d|TSA-)/i.test(nomorResi) || /^\\d+$/.test(nomorResi);
     rows.push({
       id: "gas_pkp_" + i + "_" + (nomorResi || nomorOrder),
       nomorOrder: nomorOrder,
@@ -1238,11 +1239,13 @@ function recordPickupToSheetAndDrive(ss, pData) {
     var detectedDetailFromResi = "";
     for (var rtIdx = 0; rtIdx < resiTokensForJenis.length; rtIdx++) {
       var rt = resiTokensForJenis[rtIdx];
-      if (/^IN-\\d+-[A-Za-z0-9]+$/i.test(rt)) { detectedDetailFromResi = "Instant (Grab Shopee)"; break; }
-      if (/^SD-\\d+-[A-Za-z0-9]+$/i.test(rt)) { detectedDetailFromResi = "Instant (Grab TikTok)"; break; }
-      if (/^BEMAWB-[A-Za-z0-9]+$/i.test(rt)) { detectedDetailFromResi = "Sameday (Blitz-ID)"; break; }
-      if (/^TSA-[A-Za-z0-9]+$/i.test(rt)) { detectedDetailFromResi = "Sameday (Anteraja Sameday)"; break; }
-      if (/^(GK-|GRAB|GOSEND|GOJEK|LALA|INSTANT|SAMEDAY|SPXINST)/i.test(rt)) { detectedDetailFromResi = "Instant"; break; }
+      if (/^IN-\\d+-[A-Za-z0-9-]+$/i.test(rt)) { detectedDetailFromResi = "Instant (Grab Shopee)"; break; }
+      if (/^SD-\\d+-[A-Za-z0-9-]+$/i.test(rt)) { detectedDetailFromResi = "Instant (Grab TikTok)"; break; }
+      if (/^BEMAWB-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$/i.test(rt)) { detectedDetailFromResi = "Sameday (Blitz-ID)"; break; }
+      if (/^TSA-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$/i.test(rt)) { detectedDetailFromResi = "Sameday (Anteraja Sameday)"; break; }
+      if (/^34\\d{11,20}$/.test(rt) || /^SPXINST[A-Za-z0-9-]*$/i.test(rt)) { detectedDetailFromResi = "Instant (Shopee)"; break; }
+      if (/^GK-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$/i.test(rt)) { detectedDetailFromResi = "Instant (Gojek)"; break; }
+      if (/^(GRAB|GOSEND|GOJEK|LALA|INSTANT|SAMEDAY)/i.test(rt)) { detectedDetailFromResi = "Instant"; break; }
     }
     var rawJenisLower = rawJenis.toLowerCase();
     var isInstantOrSameday =
@@ -1251,9 +1254,23 @@ function recordPickupToSheetAndDrive(ss, pData) {
       !nomorResi ||
       isNumericOnlyResi ||
       Boolean(detectedDetailFromResi);
+    var detectedRegulerLabel = "Reguler";
+    if (!isInstantOrSameday) {
+      var ordTok = String(nomorOrder || "").split(",")[0].trim();
+      var resTok = resiTokensForJenis[0] || "";
+      if (/^(?=.*[A-Za-z])(?=.*\\d)[A-Za-z0-9]{14}$/.test(ordTok)) {
+        detectedRegulerLabel = "Reguler Shopee";
+      } else if (/^\\d{17,19}$/.test(ordTok) && !/^34\\d{11,20}$/.test(ordTok)) {
+        detectedRegulerLabel = "Reguler TikTok";
+      } else if (/^SPX/i.test(resTok)) {
+        detectedRegulerLabel = "Reguler Shopee";
+      } else if (/^(JX\\d|JT\\d|LXAD[-A-Z0-9]*\\d|TTS[-A-Z0-9]*\\d|TT\\d)/i.test(resTok)) {
+        detectedRegulerLabel = "Reguler TikTok";
+      }
+    }
     var jenisPickup = isInstantOrSameday
       ? (rawJenisDetail || detectedDetailFromResi || "Instant")
-      : "Reguler";
+      : (rawJenisDetail || detectedRegulerLabel);
     var namaPetugas = String(pData.namaPetugas || "Petugas").trim();
     var now = new Date();
     var tanggalPickup = String(pData.tanggalPickup || Utilities.formatDate(now, "Asia/Jakarta", "dd/MM/yyyy")).trim();
@@ -3333,11 +3350,12 @@ export function downloadTemplateCsv(
       'Resi,Resi JNE (JNAP-),JNAP-,10-20,^JNAP-[A-Za-z0-9-]+$,Ya',
       'Resi,Resi SiCepat (SCP-),SCP-,10-20,^SCP-[A-Za-z0-9-]+$,Ya',
       'Resi,Resi AnterAja (ANTERAJA-),ANTERAJA-,12-22,^ANTERAJA-[A-Za-z0-9-]+$,Ya',
-      'Resi,Resi Instant Grab Shopee (IN-2-),IN-2-,12-35,^IN-\\d+-[A-Za-z0-9]+$,Ya',
-      'Resi,Resi Instant Grab TikTok (SD-2-),SD-2-,12-35,^SD-\\d+-[A-Za-z0-9]+$,Ya',
-      'Resi,Resi Sameday Blitz-ID (BEMAWB-),BEMAWB-,12-28,^BEMAWB-[A-Za-z0-9]+$,Ya',
-      'Resi,Resi Sameday Anteraja Sameday (TSA-),TSA-,10-24,^TSA-[A-Za-z0-9]+$,Ya',
-      'Resi,Resi Kurir Instan / GoSend (GK-),GK-,10-18,^GK-[A-Za-z0-9-]+$,Ya',
+      'Resi,Resi Instant Grab Shopee (IN-),IN-,10-36,^IN-\\d+-[A-Za-z0-9-]+$,Ya',
+      'Resi,Resi Instant Grab TikTok (SD-),SD-,10-36,^SD-\\d+-[A-Za-z0-9-]+$,Ya',
+      'Resi,Resi Sameday Blitz-ID (BEMAWB),BEMAWB,10-36,^BEMAWB-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$,Ya',
+      'Resi,Resi Sameday Anteraja Sameday (TSA),TSA,10-36,^TSA-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$,Ya',
+      'Resi,Resi Instant Shopee (34...),34,13-22,^34\\d{11,20}$,Ya',
+      'Resi,Resi Instant Gojek (GK),GK,10-32,^GK-?[A-Za-z0-9-]*\\d[A-Za-z0-9-]*$,Ya',
       'Resi,Resi Diawali Huruf Lain (Reguler),,8-35,^[A-Za-z][A-Za-z0-9-]*\\d[A-Za-z0-9-]*$,Ya',
     ].join('\n');
   } else if (type === 'daftar_perangkat') {
