@@ -5,6 +5,7 @@ import {
   resolveEffectiveOrderSource,
   type OrderSource,
 } from './packingLogic.ts';
+import { normalizePin6Digits } from './registration.ts';
 
 export const SHEET_TABS = {
   DATA_PACKING: 'Data Packing',
@@ -557,7 +558,7 @@ export function parsePackersFromSheetValues(
   for (let i = 1; i < values.length; i++) {
     const row = Array.isArray(values[i]) ? values[i] : [];
     const nama = normalizeCell(row[0]);
-    const pin = normalizeCell(row[1]);
+    const pin = normalizePin6Digits(row[1]);
     if (!nama || !pin) continue;
     const prev = existingMap.get(nama.toLowerCase());
     const peranRaw = normalizeCell(row[2]);

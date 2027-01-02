@@ -26,9 +26,11 @@ import {
   doesResumableFolderPathMatchCategory,
   mergePickupRowsInitial,
   mergeReturRowsInitial,
+  parsePackersFromSheetValues,
   parsePickupRowsFromSheetValues,
   serializePickupRowsToSheetValues,
 } from './googleSheetsSync';
+import { normalizePin6Digits } from './registration';
 import { matchPancakeOrderByCode } from './pancakePos';
 import {
   isAnyCodeMatchingActiveLabel,
@@ -1077,6 +1079,44 @@ test('doesResumableFolderPathMatchCategory rejects old GAS Proses Kirim path for
     true
   );
 });
+
+test('normalizePin6Digits and parsePackersFromSheetValues preserve leading zeros and strip Google Sheets formatting quirks', () => {
+  // Leading zero stripped by Sheets number column
+  assert.equal(normalizePin6Digits(12345), '012345');
+  assert.equal(normalizePin6Digits(456), '000456');
+  assert.equal(normalizePin6Digits('012345'), '012345');
+  // Apostrophe / spaces / Indonesian dot separator / float .0 / zero-width chars
+  assert.equal(normalizePin6Digits("'012345"), '012345');
+  assert.equal(normalizePin6Digits('123.456'), '123456');
+  assert.equal(normalizePin6Digits('123 456'), '123456');
+  assert.equal(normalizePin6Digits('123456.0'), '123456');
+  assert.equal(normalizePin6Digits('123456,00'), '123456');
+  assert.equal(normalizePin6Digits('\u200B098765\u00A0'), '098765');
+  assert.equal(normalizePin6Digits(''), '');
+
+  // parsePackersFromSheetValues keeps 6-digit leading-zero PIN intact
+  const parsed = parsePackersFromSheetValues([
+    ['Nama Packer', 'PIN', 'Peran', 'Status', 'Tanggal Ditambahkan', 'Gagal Berturut', 'Terkunci Sampai', 'Foto Profil'],
+    ['Nabila', 51298, 'Packer', 'Aktif', '02/01/2027 10:00', 0, '', ''],
+    ['Budi', "'012345", 'Packer', 'Aktif', '02/01/2027 10:00', 0, '', ''],
+  ]);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].nama, 'Nabila');
+  assert.equal(parsed[0].pin, '051298');
+  assert.equal(parsed[1].pin, '012345');
+
+  // GAS template compiles cleanly and includes normalizePin6DigitsInGas + lockout reset on PIN update
+  assert.doesNotThrow(() => {
+    // eslint-disable-next-line no-new-func
+    new Function(GOOGLE_APPS_SCRIPT_CODE);
+  });
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function normalizePin6DigitsInGas'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('const displayData = dataRange.getDisplayValues();'));
+  assert.ok(
+    GOOGLE_APPS_SCRIPT_CODE.includes('sheetPacker.getRange(i + 1, cols.gagal).setValue(0);')
+  );
+});
+
 
 
 

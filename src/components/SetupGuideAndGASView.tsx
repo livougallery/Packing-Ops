@@ -489,7 +489,10 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
       return false;
     }
     try {
-      const res = await fetch('/api/admin/packer-roles', {
+      const rolesUrl = configuredUrl
+        ? `/api/admin/packer-roles?scriptUrl=${encodeURIComponent(configuredUrl)}`
+        : '/api/admin/packer-roles';
+      const res = await fetch(rolesUrl, {
         cache: 'no-store',
         headers: {
           Authorization: `Bearer ${sessionToken}`,
@@ -512,7 +515,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
     } catch {
       return false;
     }
-  }, [sessionToken, onSyncLogKejadian]);
+  }, [sessionToken, onSyncLogKejadian, configuredUrl]);
 
   useEffect(() => {
     void fetchPackerRoles();
@@ -605,6 +608,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         body: JSON.stringify({
           nama: member.nama,
           token: sessionToken,
+          scriptUrl: configuredUrl,
         }),
       });
       const data = await res.json();
@@ -858,6 +862,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
           nama: detailMemberName,
           newPin: pinCheck.cleanedPin,
           token: sessionToken,
+          scriptUrl: configuredUrl,
         }),
       });
       const data = await res.json();
@@ -976,6 +981,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
           nama: change.nama,
           peran: change.newRole,
           status: change.newStatus,
+          scriptUrl: configuredUrl,
         }),
       });
       const data = await res.json();
@@ -1013,7 +1019,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${sessionToken}`,
         },
-        body: JSON.stringify({ nama }),
+        body: JSON.stringify({ nama, scriptUrl: configuredUrl }),
       });
       const data = await res.json();
       if (res.ok && data && data.status === 'ok') {
@@ -1047,6 +1053,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         },
         body: JSON.stringify({
           nama,
+          scriptUrl: configuredUrl,
         }),
       });
       const data = await res.json().catch(() => null);

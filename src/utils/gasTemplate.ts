@@ -1939,30 +1939,61 @@ function getActivePackerNamesOnly(ss) {
 /**
  * Verifikasi PIN 6 digit dengan penguncian 15 menit setelah 5x salah berturut-turut.
  */
+function normalizePin6DigitsInGas(rawVal) {
+  if (rawVal === null || rawVal === undefined) return "";
+  if (typeof rawVal === "number") {
+    if (!isFinite(rawVal) || rawVal < 0) return "";
+    var numDigits = String(Math.floor(rawVal));
+    return (numDigits.length > 0 && numDigits.length <= 6) ? numDigits.padStart(6, "0") : numDigits;
+  }
+  var txt = String(rawVal)
+    .replace(/[\\u200B-\\u200D\\uFEFF\\u00A0]/g, "")
+    .trim()
+    .replace(/^'+/, "")
+    .trim();
+  if (!txt) return "";
+  if (/^\\d{1,6}(?:[.,]0+)$/.test(txt)) {
+    txt = txt.replace(/[.,]0+$/, "");
+  }
+  if (/^[\\d\\s.,-]+$/.test(txt)) {
+    var onlyDigits = txt.replace(/\\D/g, "");
+    if (onlyDigits.length > 0 && onlyDigits.length <= 6) {
+      return onlyDigits.padStart(6, "0");
+    }
+    return onlyDigits;
+  }
+  return txt;
+}
+
 function verifyPackerPinWithLockout(ss, namaRaw, pinRaw) {
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
 
   try {
-    const nama = String(namaRaw || "").trim();
-    const pinInput = String(pinRaw || "").trim();
+    const nama = String(namaRaw || "").replace(/\\s+/g, " ").trim();
+    const pinInput = normalizePin6DigitsInGas(pinRaw);
 
     if (!nama || !pinInput) {
       return jsonResponse({ status: "error", success: false, message: "Nama dan PIN wajib diisi" });
     }
 
     const sheetPacker = ss.getSheetByName(TAB_DAFTAR_PACKER);
-    const data = sheetPacker.getDataRange().getValues();
+    const dataRange = sheetPacker.getDataRange();
+    const data = dataRange.getValues();
+    const displayData = dataRange.getDisplayValues();
     const cols = resolveDaftarPackerColumns(data[0]);
 
     let foundRowIndex = -1;
     let foundRow = null;
+    let foundDisplayRow = null;
+    const namaLower = nama.toLowerCase();
     for (let i = 1; i < data.length; i++) {
-      const rowNama = String(data[i][cols.nama - 1] || "").trim();
+      const rowNama = String(data[i][cols.nama - 1] || "").replace(/\\s+/g, " ").trim();
       const rowStatus = String(data[i][cols.status - 1] || "Aktif").trim();
-      if (rowNama.toLowerCase() === nama.toLowerCase() && rowStatus.toLowerCase() === "aktif") {
+      if (rowNama.toLowerCase() === namaLower && rowStatus.toLowerCase() === "aktif") {
         foundRowIndex = i + 1;
         foundRow = data[i];
+        foundDisplayRow = displayData[i] || data[i];
         break;
       }
     }
@@ -1999,9 +2030,14 @@ function verifyPackerPinWithLockout(ss, namaRaw, pinRaw) {
     }
 
     let currentGagal = (lockedUntilMs !== 0 && lockedUntilMs <= nowMs) ? 0 : (Number.isFinite(rawGagal) ? rawGagal : 0);
-    const storedPin = String(foundRow[cols.pin - 1] || "").trim().padStart(6, "0");
+    const storedPinVal = normalizePin6DigitsInGas(foundRow[cols.pin - 1]);
+    const storedPinDisp = normalizePin6DigitsInGas(foundDisplayRow[cols.pin - 1]);
 
-    if (pinInput === storedPin || String(foundRow[cols.pin - 1] || "").trim() === pinInput) {
+    if (
+      (storedPinVal && pinInput === storedPinVal) ||
+      (storedPinDisp && pinInput === storedPinDisp) ||
+      String(foundRow[cols.pin - 1] || "").trim() === pinInput
+    ) {
       sheetPacker.getRange(foundRowIndex, cols.gagal).setValue(0);
       sheetPacker.getRange(foundRowIndex, cols.terkunci).setValue("");
 
@@ -2346,9 +2382,9 @@ function getPackerPinForAdminDetail(ss, actorAdminName, targetNamaRaw) {
     var targetLower = String(targetNamaRaw || "").trim().toLowerCase();
 
     for (var i = 1; i < data.length; i++) {
-      var rNama = String(data[i][cols.nama - 1] || "").trim();
+      var rNama = String(data[i][cols.nama - 1] || "").replace(/\\s+/g, " ").trim();
       if (rNama.toLowerCase() === targetLower) {
-        var rawPin = String(data[i][cols.pin - 1] || "").trim().padStart(6, "0");
+        var rawPin = normalizePin6DigitsInGas(data[i][cols.pin - 1]);
         writeLogKejadian(
           ss,
           actorAdminName,
@@ -2372,7 +2408,7 @@ function getPackerPinForAdminDetail(ss, actorAdminName, targetNamaRaw) {
 }
 
 /**
- * Ubah PIN anggota oleh Admin (validasi 6 digit, simpan sebagai teks "@", dan catat "Ubah PIN" tanpa isi PIN)
+ * Ubah PIN anggota oleh Admin (validasi 6 digit, simpan sebagai teks "@", reset kunci akun, dan catat "Ubah PIN" tanpa isi PIN)
  */
 function updatePackerPinByAdmin(ss, actorAdminName, targetNamaRaw, newPinRaw) {
   var lock = LockService.getScriptLock();
@@ -2386,12 +2422,14 @@ function updatePackerPinByAdmin(ss, actorAdminName, targetNamaRaw, newPinRaw) {
     var sheetPacker = ss.getSheetByName(TAB_DAFTAR_PACKER);
     var data = sheetPacker.getDataRange().getValues();
     var cols = resolveDaftarPackerColumns(data[0]);
-    var targetLower = String(targetNamaRaw || "").trim().toLowerCase();
+    var targetLower = String(targetNamaRaw || "").replace(/\\s+/g, " ").trim().toLowerCase();
 
     for (var i = 1; i < data.length; i++) {
-      var rNama = String(data[i][cols.nama - 1] || "").trim();
+      var rNama = String(data[i][cols.nama - 1] || "").replace(/\\s+/g, " ").trim();
       if (rNama.toLowerCase() === targetLower) {
         sheetPacker.getRange(i + 1, cols.pin).setNumberFormat("@").setValue(pinCheck.cleanPin);
+        sheetPacker.getRange(i + 1, cols.gagal).setValue(0);
+        sheetPacker.getRange(i + 1, cols.terkunci).setValue("");
         writeLogKejadian(
           ss,
           actorAdminName,

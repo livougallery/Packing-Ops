@@ -1,5 +1,41 @@
 import { validatePackerPin6Digits, validateUniqueName } from './packingLogic.ts';
 
+/**
+ * Normalisasi PIN 6 digit dari input pengguna atau sel Google Sheets:
+ * - Menghapus apostrof awal ('012345), spasi/NBSP/zero-width char, pemisah ribuan (. / , / -),
+ *   dan akhiran desimal (.0 / .00 / ,00) hasil format angka Google Sheets lokal Indonesia.
+ * - Mengembalikan angka 0 di depan (padStart 6 digit) bila Sheets menyimpannya sebagai angka (mis. 12345 -> "012345").
+ */
+export function normalizePin6Digits(rawPin: unknown): string {
+  if (rawPin === null || rawPin === undefined) return '';
+  if (typeof rawPin === 'number') {
+    if (!Number.isFinite(rawPin) || rawPin < 0) return '';
+    const rounded = Math.trunc(rawPin);
+    const digits = String(rounded);
+    return digits.length > 0 && digits.length <= 6
+      ? digits.padStart(6, '0')
+      : digits;
+  }
+  let text = String(rawPin)
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '')
+    .trim();
+  if (!text) return '';
+  text = text.replace(/^'+/, '').trim();
+  // Hapus akhiran desimal .0 / .00 / ,0 / ,00 jika nilai berasal dari sel numerik spreadsheet
+  if (/^\d{1,6}(?:[.,]0+)$/.test(text)) {
+    text = text.replace(/[.,]0+$/, '');
+  }
+  // Jika seluruh karakter hanya digit dan pemisah umum (spasi, titik ribuan, koma, strip)
+  if (/^[\d\s.,-]+$/.test(text)) {
+    const digitsOnly = text.replace(/\D/g, '');
+    if (digitsOnly.length > 0 && digitsOnly.length <= 6) {
+      return digitsOnly.padStart(6, '0');
+    }
+    return digitsOnly;
+  }
+  return text;
+}
+
 export interface SelfRegistrationValidationResult {
   valid: boolean;
   cleanedName: string;

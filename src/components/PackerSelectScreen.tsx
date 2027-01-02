@@ -29,6 +29,8 @@ import {
   AlertTriangle,
   Sun,
   Moon,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { getConfiguredScriptUrl } from '../config';
 import { lockScreenOrientation } from '../utils/hardware';
@@ -78,6 +80,7 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
     sortedActivePackers[0] || ''
   );
   const [pin, setPin] = useState<string>('');
+  const [showPin, setShowPin] = useState<boolean>(false);
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -232,6 +235,7 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
   const handlePackerChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     setSelectedPacker(e.target.value);
     setPin('');
+    setShowPin(false);
     setErrorMessage(null);
     setRemainingAttempts(null);
     setLockedUntilMs(null);
@@ -441,19 +445,39 @@ export const PackerSelectScreen: React.FC<PackerSelectScreenProps> = ({
               <input
                 ref={pinInputRef}
                 id="packer-pin-input"
+                name="packbukti-pin-code"
                 data-testid="packer-pin-input"
-                type="password"
+                type={showPin ? 'text' : 'password'}
                 inputMode="numeric"
                 pattern="[0-9]*"
                 maxLength={6}
-                autoComplete="off"
+                autoComplete="new-password"
+                spellCheck={false}
                 value={pin}
                 onChange={handlePinChange}
                 onFocus={scrollPinInputIntoVisibleArea}
                 disabled={isVerifying || isLocked || !isAppConfigured}
                 placeholder="••••••"
-                className="w-full h-12 bg-neutral-50 dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 focus:border-orange-500 disabled:opacity-50 rounded-xl pl-10 pr-4 text-center text-lg tracking-[0.4em] font-mono font-bold text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-600 focus:outline-none transition-colors"
+                className="w-full h-12 bg-neutral-50 dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 focus:border-orange-500 disabled:opacity-50 rounded-xl pl-11 pr-11 text-center text-lg tracking-[0.4em] font-mono font-bold text-neutral-900 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-600 focus:outline-none transition-colors"
               />
+              <button
+                type="button"
+                data-testid="toggle-pin-visibility-btn"
+                onClick={() => {
+                  setShowPin((prev) => !prev);
+                  pinInputRef.current?.focus();
+                }}
+                disabled={isVerifying || isLocked || !isAppConfigured}
+                aria-label={showPin ? 'Sembunyikan PIN' : 'Lihat PIN'}
+                title={showPin ? 'Sembunyikan PIN' : 'Lihat PIN'}
+                className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg text-neutral-500 dark:text-neutral-400 hover:text-orange-600 dark:hover:text-orange-400 hover:bg-neutral-200/70 dark:hover:bg-neutral-800/80 disabled:opacity-40 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                {showPin ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
+              </button>
             </div>
           </div>
 

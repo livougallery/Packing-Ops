@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, KeyRound, Loader2, LogOut, ShieldCheck, X } from 'lucide-react';
+import { AlertCircle, Eye, EyeOff, KeyRound, Loader2, LogOut, ShieldCheck, X } from 'lucide-react';
 import type { PinLoginResult } from './PackerSelectScreen';
 
 interface SessionReauthModalProps {
@@ -27,6 +27,7 @@ export const SessionReauthModal: React.FC<SessionReauthModalProps> = ({
 }) => {
   const [selectedName, setSelectedName] = useState(packerName);
   const [pin, setPin] = useState('');
+  const [showPin, setShowPin] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const pinRef = useRef<HTMLInputElement | null>(null);
@@ -35,6 +36,7 @@ export const SessionReauthModal: React.FC<SessionReauthModalProps> = ({
     if (visible) {
       setSelectedName(packerName || packerNames[0] || '');
       setPin('');
+      setShowPin(false);
       setErrorMsg(null);
       window.setTimeout(() => {
         pinRef.current?.focus();
@@ -171,24 +173,46 @@ export const SessionReauthModal: React.FC<SessionReauthModalProps> = ({
                 {pin.length}/6 digit
               </span>
             </div>
-            <input
-              ref={pinRef}
-              id="session-reauth-pin"
-              data-testid="session-reauth-pin-input"
-              type="password"
-              inputMode="numeric"
-              pattern="[0-9]*"
-              maxLength={6}
-              autoComplete="one-time-code"
-              value={pin}
-              disabled={isSubmitting}
-              onChange={(e) => {
-                setPin(e.target.value.replace(/\D/g, '').slice(0, 6));
-                setErrorMsg(null);
-              }}
-              placeholder="••••••"
-              className="w-full h-12 px-4 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-center font-mono text-xl tracking-[0.5em] font-black text-neutral-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
-            />
+            <div className="relative">
+              <input
+                ref={pinRef}
+                id="session-reauth-pin"
+                name="packbukti-reauth-pin"
+                data-testid="session-reauth-pin-input"
+                type={showPin ? 'text' : 'password'}
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                autoComplete="new-password"
+                spellCheck={false}
+                value={pin}
+                disabled={isSubmitting}
+                onChange={(e) => {
+                  setPin(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  setErrorMsg(null);
+                }}
+                placeholder="••••••"
+                className="w-full h-12 pl-11 pr-11 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-center font-mono text-xl tracking-[0.5em] font-black text-neutral-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+              />
+              <button
+                type="button"
+                data-testid="session-reauth-toggle-pin-btn"
+                onClick={() => {
+                  setShowPin((prev) => !prev);
+                  pinRef.current?.focus();
+                }}
+                disabled={isSubmitting}
+                aria-label={showPin ? 'Sembunyikan PIN' : 'Lihat PIN'}
+                title={showPin ? 'Sembunyikan PIN' : 'Lihat PIN'}
+                className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg text-neutral-500 dark:text-neutral-400 hover:text-orange-600 dark:hover:text-orange-400 hover:bg-neutral-200/70 dark:hover:bg-neutral-800/80 disabled:opacity-40 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                {showPin ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
+              </button>
+            </div>
           </div>
 
           {errorMsg && (
