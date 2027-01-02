@@ -187,7 +187,33 @@ export interface GoogleSheetConnectionInfo {
   syncedTabs: string[];
 }
 
-export const EXPECTED_GAS_SCHEMA_VERSION = '2026-12-v11';
+export const EXPECTED_GAS_SCHEMA_VERSION = '2026-12-v12';
+
+/**
+ * Memvalidasi apakah folderPath yang dikembalikan initResumableDriveUpload pada Apps Script
+ * sesuai dengan kategori folder yang diminta (mis. Retur harus masuk ke /Retur/, bukan /Proses Kirim/).
+ * Jika Apps Script yang ter-deploy masih versi lama yang memaksa "Proses Kirim", fungsi ini
+ * mengembalikan false untuk kategori 'Retur' agar server bisa fallback mengunggah video langsung
+ * via recordRetur ke folder Retur/#<Order/Resi>.
+ */
+export function doesResumableFolderPathMatchCategory(
+  folderPath: unknown,
+  categoryFolder: 'Proses Kirim' | 'Pickup' | 'Retur'
+): boolean {
+  const cleanPath = String(folderPath || '').trim().toLowerCase();
+  if (!cleanPath) {
+    // Jika GAS tidak mengembalikan folderPath sama sekali, anggap perlu verifikasi/fallback untuk Retur
+    return categoryFolder !== 'Retur';
+  }
+  const segments = cleanPath
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (categoryFolder === 'Retur') {
+    return segments.includes('retur');
+  }
+  return segments.includes('proses kirim') || segments.includes('pickup');
+}
 
 export interface GasSchemaStatus {
   checked: boolean;

@@ -23,6 +23,7 @@ import {
 } from './packingLogic';
 import { resolveReturOrderIdentity } from './returLogic';
 import {
+  doesResumableFolderPathMatchCategory,
   mergePickupRowsInitial,
   mergeReturRowsInitial,
   parsePickupRowsFromSheetValues,
@@ -1029,7 +1030,7 @@ test('mergeReturRowsInitial preserves local server videoUrl when Sheet video is 
     'https://drive.google.com/file/d/driveReturVid99/view?usp=drivesdk'
   );
 
-  // 3. Template GAS tetap valid JS dan mendukung categoryFolder & videoFileId pada resumable upload Retur/Pickup
+  // 3. Template GAS tetap valid JS dan mendukung categoryFolder, lookupOrderAndPackingDateInGas, videoFileId, dan moveTo folder Retur/Pickup
   assert.doesNotThrow(() => {
     // eslint-disable-next-line no-new-func
     new Function(GOOGLE_APPS_SCRIPT_CODE);
@@ -1037,7 +1038,46 @@ test('mergeReturRowsInitial preserves local server videoUrl when Sheet video is 
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('metaInit.categoryFolder'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('rData.videoFileId'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('pData.videoFileId'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('preReturVidFile.moveTo(itemFolder)'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('prePickupFile.moveTo(prePickupResolved.orderFolder)'));
 });
+
+test('doesResumableFolderPathMatchCategory rejects old GAS Proses Kirim path for Retur uploads so video lands inside Retur/#Order folder', () => {
+  // Old GAS deployment returned /Proses Kirim/ even when categoryFolder='Retur' was sent
+  assert.equal(
+    doesResumableFolderPathMatchCategory(
+      '/Rekaman_Packing_ECommerce/02/01/2027/Proses Kirim/#SPXID06551941904C/',
+      'Retur'
+    ),
+    false
+  );
+  // Missing folderPath for Retur also triggers safe fallback
+  assert.equal(doesResumableFolderPathMatchCategory('', 'Retur'), false);
+  // Updated GAS v12 returns /Retur/ -> matches!
+  assert.equal(
+    doesResumableFolderPathMatchCategory(
+      '/Rekaman_Packing_ECommerce/02/01/2027/Retur/#SPXID06551941904C/',
+      'Retur'
+    ),
+    true
+  );
+  // Proses Kirim & Pickup accept /Proses Kirim/
+  assert.equal(
+    doesResumableFolderPathMatchCategory(
+      '/Rekaman_Packing_ECommerce/02/01/2027/Proses Kirim/#261231B2QYAU64/',
+      'Pickup'
+    ),
+    true
+  );
+  assert.equal(
+    doesResumableFolderPathMatchCategory(
+      '/Rekaman_Packing_ECommerce/02/01/2027/Proses Kirim/#261231B2QYAU64/',
+      'Proses Kirim'
+    ),
+    true
+  );
+});
+
 
 
 

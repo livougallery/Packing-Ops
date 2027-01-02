@@ -41,7 +41,7 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * ============================================================================
  */
 
-const GAS_SCHEMA_VERSION = "2026-12-v11";
+const GAS_SCHEMA_VERSION = "2026-12-v12";
 const ROOT_DRIVE_FOLDER_ID = "1YBW-p8zSw0J8BpaWIY_1r8AvpqqC0ygl"; // Folder Google Drive Rekaman_Packing_ECommerce
 const DEFAULT_ROOT_FOLDER_NAME = "Rekaman_Packing_ECommerce";
 
@@ -411,17 +411,33 @@ function doPost(e) {
       const metaInit = payload.metadata || {};
       const mimeInit = String(payload.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
       const totalBytesInit = Number(payload.totalBytes || 0);
+      const initCategoryFolder = String(metaInit.categoryFolder || "Proses Kirim").trim() || "Proses Kirim";
+      let initNomorOrder = String(metaInit.nomorOrder || "").trim();
+      let initNomorResi = String(metaInit.nomorResi || metaInit.scannedCode || "").trim();
+      if (initNomorOrder === "-") initNomorOrder = "";
+      if (initNomorResi === "-") initNomorResi = "";
+      const initLookup = lookupOrderAndPackingDateInGas(ss, initNomorOrder, initNomorResi);
+      if (!initNomorOrder && initLookup.nomorOrder) {
+        initNomorOrder = initLookup.nomorOrder;
+      }
+      if (!initNomorResi && initLookup.nomorResi) {
+        initNomorResi = initLookup.nomorResi;
+      }
+      const initPreferredDate =
+        initCategoryFolder === "Retur"
+          ? (metaInit.dateFolder || Utilities.formatDate(new Date(), "Asia/Jakarta", "dd/MM/yyyy"))
+          : (metaInit.dateFolder || initLookup.tanggalPacking || "");
       const rootFolderInit = getOrCreateRootFolder(
         metaInit.driveRootFolderName || "",
         metaInit.driveRootFolderId || ""
       );
       const resolvedInitFolder = resolveUnifiedOrderFolderInGas(
         rootFolderInit,
-        metaInit.dateFolder || "",
-        metaInit.nomorOrder || "",
-        metaInit.nomorResi || metaInit.scannedCode || "",
+        initPreferredDate,
+        initNomorOrder,
+        initNomorResi,
         metaInit.orderFolderName || "",
-        String(metaInit.categoryFolder || "Proses Kirim").trim() || "Proses Kirim"
+        initCategoryFolder
       );
       const dateFolderNameInit = resolvedInitFolder.dateFolderName;
       const categoryFolderNameInit = resolvedInitFolder.categoryFolderName;
@@ -1279,17 +1295,49 @@ function recordPickupToSheetAndDrive(ss, pData) {
     var perangkat = String(pData.perangkat || "").trim();
     var fileUrl = String(pData.linkVideo || "").trim();
     var fileId = String(pData.videoFileId || "").trim();
-    if (fileId) {
-      ensureDriveFileAccessibleInGas(fileId, ss);
-      if (!fileUrl) {
-        fileUrl = "https://drive.google.com/file/d/" + fileId + "/view?usp=drivesdk";
-      }
-    }
 
     // Lengkapi Nomor Order & tanggal packing asal dari tab Data Packing bila pickup discan via Resi
     var pickupLookup = lookupOrderAndPackingDateInGas(ss, nomorOrder, nomorResi);
     if (!nomorOrder && pickupLookup.nomorOrder) {
       nomorOrder = pickupLookup.nomorOrder;
+    }
+
+    if (fileId) {
+      ensureDriveFileAccessibleInGas(fileId, ss);
+      try {
+        var prePickupRoot = getOrCreateRootFolder(
+          pData.driveRootFolderName || "",
+          pData.driveRootFolderId || ""
+        );
+        var prePickupResolved = resolveUnifiedOrderFolderInGas(
+          prePickupRoot,
+          pickupLookup.tanggalPacking || pData.dateFolder || "",
+          nomorOrder,
+          nomorResi,
+          pData.orderFolderName || "",
+          "Proses Kirim"
+        );
+        var prePickupFile = DriveApp.getFileById(fileId);
+        if (prePickupFile && typeof prePickupFile.moveTo === "function") {
+          var alreadyInPickupFolder = false;
+          var pkParents = prePickupFile.getParents();
+          while (pkParents.hasNext()) {
+            if (pkParents.next().getId() === prePickupResolved.orderFolder.getId()) {
+              alreadyInPickupFolder = true;
+              break;
+            }
+          }
+          if (!alreadyInPickupFolder) {
+            prePickupFile.moveTo(prePickupResolved.orderFolder);
+          }
+        }
+        if (!fileUrl && prePickupFile) {
+          fileUrl = prePickupFile.getUrl();
+        }
+      } catch (pickupMoveErr) {}
+      if (!fileUrl) {
+        fileUrl = "https://drive.google.com/file/d/" + fileId + "/view?usp=drivesdk";
+      }
     }
 
     if (!fileUrl && pData.videoBase64 && String(pData.videoBase64).length > 0) {
@@ -1433,6 +1481,25 @@ function recordReturToSheetAndDrive(ss, rData) {
     var preUploadedVideoFileId = String(rData.videoFileId || "").trim();
     if (preUploadedVideoFileId) {
       ensureDriveFileAccessibleInGas(preUploadedVideoFileId, ss);
+      try {
+        var preReturVidFile = DriveApp.getFileById(preUploadedVideoFileId);
+        if (preReturVidFile && typeof preReturVidFile.moveTo === "function") {
+          var alreadyInReturFolder = false;
+          var rvParents = preReturVidFile.getParents();
+          while (rvParents.hasNext()) {
+            if (rvParents.next().getId() === itemFolder.getId()) {
+              alreadyInReturFolder = true;
+              break;
+            }
+          }
+          if (!alreadyInReturFolder) {
+            preReturVidFile.moveTo(itemFolder);
+          }
+        }
+        if (!videoUrl && preReturVidFile) {
+          videoUrl = preReturVidFile.getUrl();
+        }
+      } catch (returMoveErr) {}
       if (!videoUrl) {
         videoUrl = "https://drive.google.com/file/d/" + preUploadedVideoFileId + "/view?usp=drivesdk";
       }
