@@ -24,6 +24,7 @@ import {
 import { resolveReturOrderIdentity } from './returLogic';
 import {
   mergePickupRowsInitial,
+  mergeReturRowsInitial,
   parsePickupRowsFromSheetValues,
   serializePickupRowsToSheetValues,
 } from './googleSheetsSync';
@@ -972,6 +973,72 @@ test('Legacy Lainnya source upgrades cleanly in Data & Retur views, and Instant 
   );
   assert.equal(pairOrderAfterGojek.outcome, 'complete_second_number');
 });
+
+test('mergeReturRowsInitial preserves local server videoUrl when Sheet video is blank and upgrades to Google Drive URL once synced', () => {
+  const sheetRowMissingVideo = {
+    id: 'ret_sheet_12_JX4526814285',
+    nomorOrder: '',
+    nomorResi: 'JX4526814285',
+    scannedCode: 'JX4526814285',
+    sumber: 'TikTok' as const,
+    kondisi: 'Barang Baik / Lengkap',
+    catatan: '',
+    photos: [
+      { id: 'p1', fileName: 'f1.jpg', url: 'https://drive.google.com/file/d/1/view', capturedAt: '02/01/2027 13:35' },
+      { id: 'p2', fileName: 'f2.jpg', url: 'https://drive.google.com/file/d/2/view', capturedAt: '02/01/2027 13:35' },
+      { id: 'p3', fileName: 'f3.jpg', url: 'https://drive.google.com/file/d/3/view', capturedAt: '02/01/2027 13:35' },
+      { id: 'p4', fileName: 'f4.jpg', url: 'https://drive.google.com/file/d/4/view', capturedAt: '02/01/2027 13:35' },
+    ],
+    videoUrl: '',
+    videoFileName: '',
+    videoDurationSeconds: 0,
+    namaPetugas: 'Andi',
+    perangkat: 'HP-Gudang-01',
+    tanggalRetur: '02/01/2027',
+    jamRetur: '13:35',
+    timestampMs: 1000,
+    uploadStatus: 'synced' as const,
+  };
+
+  const localRowWithVideo = {
+    ...sheetRowMissingVideo,
+    id: 'ret_1767335700_abc1',
+    videoUrl: '/api/returs/media/ret_1767335700_abc1_vid.mp4',
+    videoFileName: 'Retur_Video_JX4526814285.mp4',
+    videoDurationSeconds: 43,
+    timestampMs: 2000,
+  };
+
+  // 1. Saat Sheet belum punya Link Video, video lokal di server tetap dipertahankan agar bisa diputar & di-auto-sync ke Drive!
+  const mergedBeforeDriveSync = mergeReturRowsInitial([sheetRowMissingVideo], [localRowWithVideo]);
+  assert.equal(mergedBeforeDriveSync.length, 1);
+  assert.equal(mergedBeforeDriveSync[0].id, 'ret_1767335700_abc1');
+  assert.equal(mergedBeforeDriveSync[0].videoUrl, '/api/returs/media/ret_1767335700_abc1_vid.mp4');
+  assert.equal(mergedBeforeDriveSync[0].videoDurationSeconds, 43);
+  assert.equal(mergedBeforeDriveSync[0].photos.length, 4);
+
+  // 2. Setelah Drive sync berhasil, link https://drive.google.com/... selalu menang menggantikan /api/returs/media/...
+  const sheetRowWithDriveVideo = {
+    ...sheetRowMissingVideo,
+    videoUrl: 'https://drive.google.com/file/d/driveReturVid99/view?usp=drivesdk',
+  };
+  const mergedAfterDriveSync = mergeReturRowsInitial([sheetRowWithDriveVideo], [localRowWithVideo]);
+  assert.equal(mergedAfterDriveSync.length, 1);
+  assert.equal(
+    mergedAfterDriveSync[0].videoUrl,
+    'https://drive.google.com/file/d/driveReturVid99/view?usp=drivesdk'
+  );
+
+  // 3. Template GAS tetap valid JS dan mendukung categoryFolder & videoFileId pada resumable upload Retur/Pickup
+  assert.doesNotThrow(() => {
+    // eslint-disable-next-line no-new-func
+    new Function(GOOGLE_APPS_SCRIPT_CODE);
+  });
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('metaInit.categoryFolder'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('rData.videoFileId'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('pData.videoFileId'));
+});
+
 
 
 

@@ -735,14 +735,22 @@ export function App() {
       if (res.ok && data && data.status === 'ok' && Array.isArray(data.returs)) {
         const serverList = data.returs as ReturRecord[];
         setReturRecords((prev) => {
+          const prevById = new Map(prev.map((item) => [item.id, item]));
           const uploadingLocal = prev.filter((item) => item.uploadStatus === 'uploading');
-          let merged = [...serverList];
+          let merged = serverList.map((srv) => {
+            const existing = prevById.get(srv.id);
+            return existing?.localVideoUrl && !srv.localVideoUrl
+              ? { ...srv, localVideoUrl: existing.localVideoUrl }
+              : srv;
+          });
           for (const localItem of uploadingLocal) {
             const alreadyOnServer = merged.some(
               (s) =>
                 s.id === localItem.id ||
                 (localItem.nomorOrder &&
-                  s.nomorOrder.toLowerCase() === localItem.nomorOrder.toLowerCase())
+                  s.nomorOrder.toLowerCase() === localItem.nomorOrder.toLowerCase()) ||
+                (localItem.nomorResi &&
+                  s.nomorResi.toLowerCase() === localItem.nomorResi.toLowerCase())
             );
             if (!alreadyOnServer) {
               merged = [localItem, ...merged];

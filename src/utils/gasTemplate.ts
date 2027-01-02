@@ -421,7 +421,7 @@ function doPost(e) {
         metaInit.nomorOrder || "",
         metaInit.nomorResi || metaInit.scannedCode || "",
         metaInit.orderFolderName || "",
-        "Proses Kirim"
+        String(metaInit.categoryFolder || "Proses Kirim").trim() || "Proses Kirim"
       );
       const dateFolderNameInit = resolvedInitFolder.dateFolderName;
       const categoryFolderNameInit = resolvedInitFolder.categoryFolderName;
@@ -1278,7 +1278,13 @@ function recordPickupToSheetAndDrive(ss, pData) {
     var waktuPickup = String(pData.waktuPickup || (tanggalPickup + " " + jamPickup).trim()).trim();
     var perangkat = String(pData.perangkat || "").trim();
     var fileUrl = String(pData.linkVideo || "").trim();
-    var fileId = "";
+    var fileId = String(pData.videoFileId || "").trim();
+    if (fileId) {
+      ensureDriveFileAccessibleInGas(fileId, ss);
+      if (!fileUrl) {
+        fileUrl = "https://drive.google.com/file/d/" + fileId + "/view?usp=drivesdk";
+      }
+    }
 
     // Lengkapi Nomor Order & tanggal packing asal dari tab Data Packing bila pickup discan via Resi
     var pickupLookup = lookupOrderAndPackingDateInGas(ss, nomorOrder, nomorResi);
@@ -1286,7 +1292,7 @@ function recordPickupToSheetAndDrive(ss, pData) {
       nomorOrder = pickupLookup.nomorOrder;
     }
 
-    if (pData.videoBase64 && String(pData.videoBase64).length > 0) {
+    if (!fileUrl && pData.videoBase64 && String(pData.videoBase64).length > 0) {
       var rootFolder = getOrCreateRootFolder(
         pData.driveRootFolderName || "",
         pData.driveRootFolderId || ""
@@ -1424,7 +1430,14 @@ function recordReturToSheetAndDrive(ss, rData) {
     }
 
     var videoUrl = String(rData.videoUrl || "").trim();
-    if (rData.videoBase64 && String(rData.videoBase64).length > 0) {
+    var preUploadedVideoFileId = String(rData.videoFileId || "").trim();
+    if (preUploadedVideoFileId) {
+      ensureDriveFileAccessibleInGas(preUploadedVideoFileId, ss);
+      if (!videoUrl) {
+        videoUrl = "https://drive.google.com/file/d/" + preUploadedVideoFileId + "/view?usp=drivesdk";
+      }
+    }
+    if (!videoUrl && rData.videoBase64 && String(rData.videoBase64).length > 0) {
       var vidBytes = safeBase64DecodeInGas(String(rData.videoBase64));
       if (vidBytes && vidBytes.length > 0) {
         var vidMime = String(rData.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";

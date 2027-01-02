@@ -842,7 +842,9 @@ export function parseReturRowsFromSheetValues(
           .map((s) => s.trim())
           .filter(Boolean)
       : [];
-    const videoUrl = normalizeCell(row[cVideo]);
+    const rawVideoCell = normalizeCell(row[cVideo]);
+    const videoUrl =
+      rawVideoCell.toLowerCase() === 'lihat video retur' ? '' : rawVideoCell;
     const namaPetugas = normalizeCell(row[cPetugas]);
     const tanggalRetur = normalizeCell(row[cTanggal]);
     const jamRetur = normalizeCell(row[cJam]);
@@ -876,19 +878,78 @@ export function parseReturRowsFromSheetValues(
   return out;
 }
 
+function pickPreferredReturVideoUrl(a: string | undefined, b: string | undefined): string {
+  const cleanA = String(a || '').trim();
+  const cleanB = String(b || '').trim();
+  const isHttp = (u: string) => /^https?:\/\//i.test(u);
+  if (isHttp(cleanA)) return cleanA;
+  if (isHttp(cleanB)) return cleanB;
+  if (cleanA) return cleanA;
+  return cleanB;
+}
+
+function areSameReturRow(a: SheetReturRow, b: SheetReturRow): boolean {
+  if (packingRowKey(a) === packingRowKey(b)) return true;
+  const aOrd = String(a.nomorOrder || '').trim().toLowerCase();
+  const bOrd = String(b.nomorOrder || '').trim().toLowerCase();
+  if (aOrd && bOrd && aOrd === bOrd) return true;
+  const aResi = String(a.nomorResi || '').trim().toLowerCase();
+  const bResi = String(b.nomorResi || '').trim().toLowerCase();
+  if (aResi && bResi && aResi === bResi) return true;
+  return false;
+}
+
 export function mergeReturRowsInitial(
   sheetRows: SheetReturRow[],
   appRows: SheetReturRow[]
 ): SheetReturRow[] {
   if (sheetRows.length === 0) return [...appRows];
-  const merged = [...sheetRows];
-  const seen = new Set(merged.map((r) => packingRowKey(r)));
-  for (const r of appRows) {
-    const k = packingRowKey(r);
-    if (!seen.has(k)) {
-      merged.push(r);
-      seen.add(k);
+  const merged: SheetReturRow[] = sheetRows.map((row) => ({
+    ...row,
+    photos: Array.isArray(row.photos) ? [...row.photos] : [],
+  }));
+
+  for (const appRow of appRows) {
+    const matchIdx = merged.findIndex((existing) => areSameReturRow(existing, appRow));
+    if (matchIdx === -1) {
+      merged.push(appRow);
+      continue;
     }
+
+    const existing = merged[matchIdx];
+    const bestVideoUrl = pickPreferredReturVideoUrl(existing.videoUrl, appRow.videoUrl);
+    const existingPhotos = Array.isArray(existing.photos) ? existing.photos : [];
+    const appPhotos = Array.isArray(appRow.photos) ? appRow.photos : [];
+    const bestPhotos =
+      existingPhotos.length >= appPhotos.length ? existingPhotos : appPhotos;
+
+    merged[matchIdx] = {
+      ...existing,
+      id:
+        appRow.id && !appRow.id.startsWith('ret_sheet_')
+          ? appRow.id
+          : existing.id || appRow.id,
+      nomorOrder: existing.nomorOrder || appRow.nomorOrder,
+      nomorResi: existing.nomorResi || appRow.nomorResi,
+      scannedCode: existing.scannedCode || appRow.scannedCode,
+      sumber: resolveEffectiveOrderSource(
+        existing.sumber || appRow.sumber,
+        existing.nomorOrder || appRow.nomorOrder,
+        existing.nomorResi || appRow.nomorResi
+      ),
+      kondisi: existing.kondisi || appRow.kondisi,
+      catatan: existing.catatan || appRow.catatan,
+      photos: bestPhotos,
+      videoUrl: bestVideoUrl,
+      videoFileName: existing.videoFileName || appRow.videoFileName,
+      videoDurationSeconds:
+        existing.videoDurationSeconds || appRow.videoDurationSeconds || 0,
+      namaPetugas: existing.namaPetugas || appRow.namaPetugas,
+      perangkat: existing.perangkat || appRow.perangkat,
+      tanggalRetur: existing.tanggalRetur || appRow.tanggalRetur,
+      jamRetur: existing.jamRetur || appRow.jamRetur,
+      timestampMs: Math.max(existing.timestampMs || 0, appRow.timestampMs || 0),
+    };
   }
   return merged;
 }

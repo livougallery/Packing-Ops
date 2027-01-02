@@ -5675,20 +5675,43 @@ async function startServer() {
         broadcastRealtimeSync('pickup_instant_added');
 
         // Sinkronkan video pickup Instant ke Google Drive + Sheet di latar belakang
-        // agar endpoint langsung membalas (<100ms) dan tidak memblokir server lock.
+        // menggunakan Resumable Upload untuk video > 2 MB (tanpa batas 30 MB) agar Link Video selalu tercatat!
         if (effectiveScriptUrl) {
           void (async () => {
             try {
               let pickupVideoBase64 = '';
+              let resumablePickupUrl = '';
+              let resumablePickupFileId = '';
               if (savedVideoPath && fs.existsSync(savedVideoPath)) {
                 const stat = await fs.promises.stat(savedVideoPath);
-                if (stat.size <= 30 * 1024 * 1024) {
+                if (stat.size > 2 * 1024 * 1024) {
+                  const uploaded = await uploadLocalVideoToGoogleDriveViaResumable({
+                    gasUrl: effectiveScriptUrl,
+                    filePath: savedVideoPath,
+                    fileName: resolvedFileName,
+                    mimeType: mimeType || 'video/webm',
+                    nomorOrder: pickupRecord.nomorOrder,
+                    nomorResi: pickupRecord.nomorResi,
+                    namaPacker: pickupRecord.namaPetugas,
+                    dateFolder: resolvedDateFolder,
+                    orderFolderName: resolvedOrderFolderName,
+                    categoryFolder: 'Pickup',
+                    driveRootFolderName: driveFolderPayload.driveRootFolderName,
+                    driveRootFolderId: driveFolderPayload.driveRootFolderId,
+                  });
+                  if (uploaded) {
+                    resumablePickupUrl = uploaded.fileUrl;
+                    resumablePickupFileId = uploaded.fileId;
+                  }
+                }
+                if (!resumablePickupUrl && stat.size <= 24 * 1024 * 1024) {
                   pickupVideoBase64 = (await fs.promises.readFile(savedVideoPath)).toString('base64');
                 }
               }
               const gasResp = await fetch(effectiveScriptUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                signal: AbortSignal.timeout(60_000),
                 body: JSON.stringify({
                   action: 'recordPickup',
                   token: auth.session.token,
@@ -5712,7 +5735,9 @@ async function startServer() {
                     orderFolderName: resolvedOrderFolderName,
                     ...driveFolderPayload,
                     mimeType: mimeType || 'video/webm',
-                    videoBase64: pickupVideoBase64,
+                    linkVideo: resumablePickupUrl,
+                    videoFileId: resumablePickupFileId,
+                    videoBase64: resumablePickupUrl ? '' : pickupVideoBase64,
                   },
                 }),
               });
@@ -5721,15 +5746,18 @@ async function startServer() {
               if (parsed.ok && parsed.data) {
                 recordGasSchemaFromResponse(parsed.data);
               }
-              if (
-                parsed.ok &&
+              const finalUrl =
+                (parsed.ok &&
                 parsed.data &&
                 typeof parsed.data.fileUrl === 'string' &&
-                parsed.data.fileUrl.trim()
-              ) {
+                parsed.data.fileUrl.trim().startsWith('http')
+                  ? parsed.data.fileUrl.trim()
+                  : '') || resumablePickupUrl;
+              if (finalUrl) {
                 const target = serverPickupRecords.find((p) => p.id === pickupRecord.id);
                 if (target) {
-                  target.videoUrl = parsed.data.fileUrl.trim();
+                  target.videoUrl = finalUrl;
+                  persistDbToDisk();
                   broadcastRealtimeSync('pickup_instant_added');
                 }
               }
@@ -5783,6 +5811,277 @@ async function startServer() {
   // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Endpoint POST /api/pickups/scan & /api/pickups/instant]
 
   // =========================================================================
+  // HELPER UPLOAD VIDEO RESUMABLE GOOGLE DRIVE (UNTUK RETUR & PICKUP TANPA BATAS 30 MB)
+  // =========================================================================
+  async function uploadLocalVideoToGoogleDriveViaResumable(params: {
+    gasUrl: string;
+    filePath: string;
+    fileName: string;
+    mimeType: string;
+    nomorOrder: string;
+    nomorResi: string;
+    namaPacker: string;
+    dateFolder: string;
+    orderFolderName: string;
+    categoryFolder: 'Proses Kirim' | 'Pickup' | 'Retur';
+    driveRootFolderName?: string;
+    driveRootFolderId?: string;
+  }): Promise<{ fileId: string; fileUrl: string } | null> {
+    try {
+      if (!params.filePath || !fs.existsSync(params.filePath)) return null;
+      const stat = await fs.promises.stat(params.filePath);
+      const totalBytes = stat.size;
+      if (totalBytes <= 0) return null;
+
+      const cleanMime = sanitizeVideoMimeType(params.mimeType, params.fileName);
+      const initResp = await fetch(params.gasUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        signal: AbortSignal.timeout(30_000),
+        body: JSON.stringify({
+          action: 'initResumableDriveUpload',
+          metadata: {
+            nomorOrder: params.nomorOrder,
+            nomorResi: params.nomorResi,
+            scannedCode: params.nomorOrder || params.nomorResi,
+            namaPacker: params.namaPacker,
+            fileName: params.fileName,
+            dateFolder: params.dateFolder,
+            orderFolderName: params.orderFolderName,
+            categoryFolder: params.categoryFolder,
+            driveRootFolderName: params.driveRootFolderName || '',
+            driveRootFolderId: params.driveRootFolderId || '',
+          },
+          mimeType: cleanMime,
+          totalBytes,
+        }),
+      });
+      const initText = await initResp.text();
+      const initResult = parseGasResponseJson(initText, initResp.ok, initResp.status);
+      const initParsed = initResult.data || {};
+      const resumableUploadUrl =
+        initResult.ok && typeof initParsed.uploadUrl === 'string'
+          ? initParsed.uploadUrl.trim()
+          : '';
+      if (!resumableUploadUrl) return null;
+
+      const readFileRange = async (start: number, end: number): Promise<Buffer> => {
+        const len = end - start + 1;
+        const buf = Buffer.alloc(len);
+        const fh = await fs.promises.open(params.filePath, 'r');
+        try {
+          let offset = 0;
+          while (offset < len) {
+            const { bytesRead } = await fh.read(buf, offset, len - offset, start + offset);
+            if (bytesRead <= 0) break;
+            offset += bytesRead;
+          }
+        } finally {
+          await fh.close();
+        }
+        return buf;
+      };
+
+      const alignedRanges = buildAlignedByteRanges(
+        totalBytes,
+        DEFAULT_DRIVE_RESUMABLE_CHUNK_BYTES
+      );
+      let driveResultData: Record<string, unknown> = {};
+
+      for (const range of alignedRanges) {
+        const sliceBuf = await readFileRange(range.start, range.end);
+        let chunkSucceeded = false;
+        let finishedUpload = false;
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const putResp = await fetch(resumableUploadUrl, {
+              method: 'PUT',
+              signal: AbortSignal.timeout(60_000),
+              headers: {
+                'Content-Type': cleanMime,
+                'Content-Length': String(sliceBuf.length),
+                'Content-Range': `bytes ${range.start}-${range.end}/${totalBytes}`,
+              },
+              body: new Uint8Array(sliceBuf),
+            });
+
+            if (putResp.status === 200 || putResp.status === 201) {
+              const doneText = await putResp.text();
+              try {
+                driveResultData = JSON.parse(doneText);
+              } catch {
+                driveResultData = {};
+              }
+              chunkSucceeded = true;
+              finishedUpload = true;
+              break;
+            } else if (putResp.status === 308) {
+              chunkSucceeded = true;
+              break;
+            }
+          } catch {
+            // Coba ulang sekali bila terjadi gangguan jaringan sementara
+          }
+        }
+
+        if (!chunkSucceeded) return null;
+        if (finishedUpload) break;
+      }
+
+      const uploadedFileId =
+        typeof driveResultData.id === 'string' ? driveResultData.id.trim() : '';
+      if (!uploadedFileId) return null;
+      return {
+        fileId: uploadedFileId,
+        fileUrl: `https://drive.google.com/file/d/${uploadedFileId}/view?usp=drivesdk`,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  // Auto-heal video retur yang masih lokal (/api/returs/media/...) agar otomatis terunggah ke Google Drive & tercatat di Sheet Data Retur
+  const inFlightReturVideoSyncIds = new Set<string>();
+  const lastReturVideoSyncAttemptMs = new Map<string, number>();
+
+  const scheduleUnsyncedReturVideosDriveSync = (
+    effectiveScriptUrl: string,
+    authToken: string
+  ) => {
+    if (!effectiveScriptUrl || !authToken) return;
+    const nowMs = Date.now();
+    const candidates = serverReturRecords.filter((r) => {
+      if (!r || !r.id || !r.videoUrl || !r.videoUrl.startsWith('/api/returs/media/')) {
+        return false;
+      }
+      if (inFlightReturVideoSyncIds.has(r.id)) return false;
+      const lastAttempt = lastReturVideoSyncAttemptMs.get(r.id) || 0;
+      if (nowMs - lastAttempt < 120_000) return false;
+      const fileNameOnDisk = path.basename(r.videoUrl);
+      if (!/^[a-zA-Z0-9._-]{4,120}$/.test(fileNameOnDisk)) return false;
+      return fs.existsSync(path.join(RETUR_MEDIA_TMP_ROOT, fileNameOnDisk));
+    });
+
+    for (const candidate of candidates.slice(0, 3)) {
+      inFlightReturVideoSyncIds.add(candidate.id);
+      lastReturVideoSyncAttemptMs.set(candidate.id, nowMs);
+
+      void (async () => {
+        try {
+          const diskName = path.basename(candidate.videoUrl);
+          const diskPath = path.join(RETUR_MEDIA_TMP_ROOT, diskName);
+          if (!fs.existsSync(diskPath)) return;
+          const stat = await fs.promises.stat(diskPath);
+          if (stat.size <= 0) return;
+
+          const driveFolderPayload = resolveEffectiveDriveFolder('', '');
+          const cleanMime = sanitizeVideoMimeType(
+            diskName.endsWith('.webm') ? 'video/webm' : 'video/mp4',
+            candidate.videoFileName || diskName
+          );
+          const videoFileName =
+            candidate.videoFileName ||
+            buildReturVideoFileName(
+              new Date(),
+              candidate.nomorOrder || candidate.nomorResi || candidate.scannedCode,
+              cleanMime
+            );
+          const dateFolder =
+            candidate.tanggalRetur || getWibDateTimeParts(new Date()).dateFolderDDMMYYYY;
+          const orderFolderName = buildDriveOrderFolderName(
+            candidate.nomorOrder,
+            candidate.nomorResi || candidate.scannedCode
+          );
+
+          let uploadedVideoUrl = '';
+          let uploadedVideoFileId = '';
+          let inlineVideoBase64 = '';
+
+          if (stat.size > 2 * 1024 * 1024) {
+            const uploaded = await uploadLocalVideoToGoogleDriveViaResumable({
+              gasUrl: effectiveScriptUrl,
+              filePath: diskPath,
+              fileName: videoFileName,
+              mimeType: cleanMime,
+              nomorOrder: candidate.nomorOrder,
+              nomorResi: candidate.nomorResi,
+              namaPacker: candidate.namaPetugas || 'Petugas',
+              dateFolder,
+              orderFolderName,
+              categoryFolder: 'Retur',
+              driveRootFolderName: driveFolderPayload.driveRootFolderName,
+              driveRootFolderId: driveFolderPayload.driveRootFolderId,
+            });
+            if (uploaded) {
+              uploadedVideoUrl = uploaded.fileUrl;
+              uploadedVideoFileId = uploaded.fileId;
+            }
+          }
+
+          if (!uploadedVideoUrl && stat.size <= 24 * 1024 * 1024) {
+            inlineVideoBase64 = (await fs.promises.readFile(diskPath)).toString('base64');
+          }
+
+          if (!uploadedVideoUrl && !inlineVideoBase64) return;
+
+          const gasResp = await fetch(effectiveScriptUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            signal: AbortSignal.timeout(60_000),
+            body: JSON.stringify({
+              action: 'recordRetur',
+              token: authToken,
+              returData: {
+                id: candidate.id,
+                nomorOrder: candidate.nomorOrder,
+                nomorResi: candidate.nomorResi,
+                kondisi: candidate.kondisi,
+                catatan: candidate.catatan,
+                namaPetugas: candidate.namaPetugas,
+                tanggalRetur: candidate.tanggalRetur,
+                jamRetur: candidate.jamRetur,
+                dateFolder,
+                orderFolderName,
+                ...driveFolderPayload,
+                perangkat: candidate.perangkat || '-',
+                photos: [],
+                videoUrl: uploadedVideoUrl,
+                videoFileId: uploadedVideoFileId,
+                videoBase64: uploadedVideoUrl ? '' : inlineVideoBase64,
+                videoFileName,
+                mimeType: cleanMime,
+              },
+            }),
+          });
+          const gasText = await gasResp.text();
+          const parsedGas = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+          const resolvedDriveUrl =
+            (parsedGas.ok &&
+            parsedGas.data &&
+            typeof parsedGas.data.videoUrl === 'string' &&
+            parsedGas.data.videoUrl.trim().startsWith('http')
+              ? parsedGas.data.videoUrl.trim()
+              : '') || uploadedVideoUrl;
+          if (resolvedDriveUrl) {
+            await withServerScriptLock(async () => {
+              const target = serverReturRecords.find((r) => r.id === candidate.id);
+              if (!target) return;
+              target.videoUrl = resolvedDriveUrl;
+              persistDbToDisk();
+              broadcastRealtimeSync('retur_updated');
+            });
+          }
+        } catch {
+          // Akan dicoba ulang otomatis pada refresh berikutnya
+        } finally {
+          inFlightReturVideoSyncIds.delete(candidate.id);
+        }
+      })();
+    }
+  };
+
+  // =========================================================================
   // ENDPOINT PROSES RETUR (FOTO + VIDEO DALAM 1 NOMOR ORDER / RESI)
   // =========================================================================
   app.get('/api/returs', async (req, res) => {
@@ -5808,7 +6107,7 @@ async function startServer() {
           recordGasSchemaFromResponse(parsed.data);
           if (Array.isArray(parsed.data.returs)) {
             const remoteReturs = parsed.data.returs as ReturRecord[];
-            const merged = mergeReturRowsInitial(serverReturRecords, remoteReturs);
+            const merged = mergeReturRowsInitial(remoteReturs, serverReturRecords);
             serverReturRecords.length = 0;
             serverReturRecords.push(...(merged as ReturRecord[]));
             persistDbToDisk();
@@ -5817,6 +6116,9 @@ async function startServer() {
       } catch {
         // Tetap gunakan cache retur server lokal
       }
+
+      // Auto-heal video retur yang sebelumnya belum terunggah ke Google Drive/Sheet (mis. video > 30 MB)
+      scheduleUnsyncedReturVideosDriveSync(effectiveScriptUrl, auth.session.token);
     }
 
     return res.json({
@@ -6099,11 +6401,13 @@ async function startServer() {
               (cleanResi && r.nomorResi.toLowerCase() === cleanResi.toLowerCase())
           ) || incomingRecord;
 
+        persistDbToDisk();
         broadcastRealtimeSync('retur_updated');
         return match;
       });
 
       // Jalankan unggah ke Google Drive & Spreadsheet di latar belakang agar user tidak menunggu 20-45 detik
+      // Gunakan Resumable Upload langsung ke Google Drive untuk video > 2 MB (tanpa batas 30 MB) agar Link Video selalu tercatat!
       if (effectiveScriptUrl) {
         const bgDateFolder =
           matchedPackingDateForRetur ||
@@ -6121,71 +6425,137 @@ async function startServer() {
 
         void (async () => {
           try {
+            let resumableVideoUrl = '';
+            let resumableVideoFileId = '';
             let returVideoBase64 = '';
+            let videoSizeBytes = 0;
+
             if (bgSavedVideoPath && fs.existsSync(bgSavedVideoPath)) {
               const stat = await fs.promises.stat(bgSavedVideoPath);
-              if (stat.size <= 30 * 1024 * 1024) {
+              videoSizeBytes = stat.size;
+              if (videoSizeBytes > 2 * 1024 * 1024) {
+                const uploaded = await uploadLocalVideoToGoogleDriveViaResumable({
+                  gasUrl: effectiveScriptUrl,
+                  filePath: bgSavedVideoPath,
+                  fileName: resolvedVideoFileName,
+                  mimeType: cleanMime,
+                  nomorOrder: cleanOrder,
+                  nomorResi: cleanResi,
+                  namaPacker: bgPetugas,
+                  dateFolder: bgDateFolder,
+                  orderFolderName: bgOrderFolderName,
+                  categoryFolder: 'Retur',
+                  driveRootFolderName: driveFolderPayload.driveRootFolderName,
+                  driveRootFolderId: driveFolderPayload.driveRootFolderId,
+                });
+                if (uploaded) {
+                  resumableVideoUrl = uploaded.fileUrl;
+                  resumableVideoFileId = uploaded.fileId;
+                }
+              }
+              if (!resumableVideoUrl && videoSizeBytes > 0 && videoSizeBytes <= 24 * 1024 * 1024) {
                 returVideoBase64 = (await fs.promises.readFile(bgSavedVideoPath)).toString('base64');
               }
             }
-            const gasResp = await fetch(effectiveScriptUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-              body: JSON.stringify({
-                action: 'recordRetur',
-                token: bgToken,
-                returData: {
-                  id: recordId,
-                  nomorOrder: cleanOrder,
-                  nomorResi: cleanResi,
-                  kondisi: bgKondisi,
-                  catatan: bgCatatan,
-                  namaPetugas: bgPetugas,
-                  tanggalRetur,
-                  jamRetur,
-                  dateFolder: bgDateFolder,
-                  orderFolderName: bgOrderFolderName,
-                  ...driveFolderPayload,
-                  perangkat: bgPerangkat,
-                  photos: gasPhotosPayload,
-                  videoBase64: returVideoBase64,
-                  videoFileName: resolvedVideoFileName,
-                  mimeType: cleanMime,
-                },
-              }),
+
+            const sendRecordReturToGas = async (override: {
+              photos: typeof gasPhotosPayload;
+              videoUrl: string;
+              videoFileId: string;
+              videoBase64: string;
+            }) => {
+              const gasResp = await fetch(effectiveScriptUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                signal: AbortSignal.timeout(90_000),
+                body: JSON.stringify({
+                  action: 'recordRetur',
+                  token: bgToken,
+                  returData: {
+                    id: recordId,
+                    nomorOrder: cleanOrder,
+                    nomorResi: cleanResi,
+                    kondisi: bgKondisi,
+                    catatan: bgCatatan,
+                    namaPetugas: bgPetugas,
+                    tanggalRetur,
+                    jamRetur,
+                    dateFolder: bgDateFolder,
+                    orderFolderName: bgOrderFolderName,
+                    ...driveFolderPayload,
+                    perangkat: bgPerangkat,
+                    photos: override.photos,
+                    videoUrl: override.videoUrl,
+                    videoFileId: override.videoFileId,
+                    videoBase64: override.videoBase64,
+                    videoFileName: resolvedVideoFileName,
+                    mimeType: cleanMime,
+                  },
+                }),
+              });
+              const gasText = await gasResp.text();
+              return parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+            };
+
+            let parsedGas = await sendRecordReturToGas({
+              photos: gasPhotosPayload,
+              videoUrl: resumableVideoUrl,
+              videoFileId: resumableVideoFileId,
+              videoBase64: resumableVideoUrl ? '' : returVideoBase64,
             });
-            const gasText = await gasResp.text();
-            const parsedGas = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+
+            // Jika pengiriman gabungan foto + inline video gagal (payload terlalu besar / sibuk), pisah jadi 2 tahap!
+            if (!parsedGas.ok && gasPhotosPayload.length > 0 && returVideoBase64 && !resumableVideoUrl) {
+              await sendRecordReturToGas({
+                photos: gasPhotosPayload,
+                videoUrl: '',
+                videoFileId: '',
+                videoBase64: '',
+              });
+              parsedGas = await sendRecordReturToGas({
+                photos: [],
+                videoUrl: '',
+                videoFileId: '',
+                videoBase64: returVideoBase64,
+              });
+            }
+
             if (parsedGas.ok && parsedGas.data) {
               recordGasSchemaFromResponse(parsedGas.data);
-              const driveVideoUrl =
-                typeof parsedGas.data.videoUrl === 'string' &&
-                parsedGas.data.videoUrl.trim().startsWith('http')
-                  ? parsedGas.data.videoUrl.trim()
-                  : '';
-              const driveUrls = Array.isArray(parsedGas.data.photoUrls)
+            }
+
+            const driveVideoUrl =
+              (parsedGas.ok &&
+              parsedGas.data &&
+              typeof parsedGas.data.videoUrl === 'string' &&
+              parsedGas.data.videoUrl.trim().startsWith('http')
+                ? parsedGas.data.videoUrl.trim()
+                : '') || resumableVideoUrl;
+            const driveUrls =
+              parsedGas.ok && parsedGas.data && Array.isArray(parsedGas.data.photoUrls)
                 ? parsedGas.data.photoUrls.filter(
                     (u): u is string => typeof u === 'string' && u.trim().startsWith('http')
                   )
                 : [];
-              if (driveVideoUrl || driveUrls.length > 0) {
-                await withServerScriptLock(async () => {
-                  const target = serverReturRecords.find((r) => r.id === savedItem.id);
-                  if (!target) return;
-                  if (driveVideoUrl) {
-                    target.videoUrl = driveVideoUrl;
+
+            if (driveVideoUrl || driveUrls.length > 0) {
+              await withServerScriptLock(async () => {
+                const target = serverReturRecords.find((r) => r.id === savedItem.id);
+                if (!target) return;
+                if (driveVideoUrl) {
+                  target.videoUrl = driveVideoUrl;
+                }
+                for (let idx = 0; idx < target.photos.length && idx < driveUrls.length; idx++) {
+                  if (!target.photos[idx].url || target.photos[idx].url.startsWith('/api/returs/media/')) {
+                    target.photos[idx].url = driveUrls[idx];
                   }
-                  for (let idx = 0; idx < target.photos.length && idx < driveUrls.length; idx++) {
-                    if (!target.photos[idx].url) {
-                      target.photos[idx].url = driveUrls[idx];
-                    }
-                  }
-                  broadcastRealtimeSync('retur_updated');
-                });
-              }
+                }
+                persistDbToDisk();
+                broadcastRealtimeSync('retur_updated');
+              });
             }
           } catch {
-            // Tetap tersimpan lokal di server meski GAS Drive/Sheet sedang sibuk
+            // Tetap tersimpan lokal di server & akan otomatis di-sync ulang via scheduleUnsyncedReturVideosDriveSync
           }
         })();
       }
