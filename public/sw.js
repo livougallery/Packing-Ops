@@ -5,7 +5,7 @@
 // Request ke Google Apps Script (script.google.com) selalu diteruskan langsung ke jaringan.
 // ============================================================================
 
-const CACHE_NAME = 'packbukti-pwa-v3';
+const CACHE_NAME = 'packbukti-pwa-v4';
 const APP_SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -51,9 +51,10 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
 
-  // 1. Jangan pernah meng-cache request non-GET atau panggilan API ke Google Apps Script / Google Drive
+  // 1. Jangan pernah meng-cache request non-GET, endpoint /api/*, atau panggilan ke Google Apps Script / Google Drive
   if (
     req.method !== 'GET' ||
+    url.pathname.startsWith('/api/') ||
     url.hostname.includes('script.google.com') ||
     url.hostname.includes('script.googleusercontent.com') ||
     url.hostname.includes('googleapis.com')

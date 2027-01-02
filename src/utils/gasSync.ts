@@ -171,6 +171,81 @@ export function classifyGasAdminResult(
   };
 }
 
+export interface GasAdminResponseVerification {
+  verified: boolean;
+  outdatedGas?: boolean;
+  message?: string;
+}
+
+/**
+ * Memastikan respons `{ status: "ok" }` dari Google Apps Script benar-benar berasal dari
+ * handler aksi admin yang diminta — BUKAN hasil fallthrough GAS versi lama ke handler
+ * `uploadRecording` (yang mengembalikan `fileUrl` / `packingColumns` / `updatedOrderRows`).
+ */
+export function verifyGasAdminActionResponse(
+  action:
+    | 'adminUpdatePackerPin'
+    | 'adminGetPackerPin'
+    | 'adminGetPackerRoles'
+    | 'adminAddPacker'
+    | 'adminUpdatePacker'
+    | 'adminUnlockPacker'
+    | 'adminDeletePacker',
+  data: Record<string, unknown>,
+  expected?: { pin?: string }
+): GasAdminResponseVerification {
+  const looksLikeUploadFallback =
+    'updatedOrderRows' in data ||
+    'appendedNewRow' in data ||
+    'packingColumns' in data ||
+    'fileUrl' in data;
+
+  if (looksLikeUploadFallback) {
+    return {
+      verified: false,
+      outdatedGas: true,
+      message:
+        'Kode Google Apps Script di spreadsheet masih versi lama dan belum mendukung pembaruan ini. Salin Kode Apps Script terbaru di Pengaturan › Kode Apps Script lalu Deploy › Manage deployments › Edit › New version.',
+    };
+  }
+
+  if (action === 'adminUpdatePackerPin') {
+    const returnedDigits = String(data.pin ?? '').replace(/\D/g, '');
+    const expectedDigits = String(expected?.pin ?? '').replace(/\D/g, '');
+    if (!returnedDigits || (expectedDigits && returnedDigits !== expectedDigits)) {
+      return {
+        verified: false,
+        outdatedGas: true,
+        message:
+          'Google Apps Script tidak mengonfirmasi PIN baru yang tersimpan. Pastikan Kode Apps Script terbaru sudah di-deploy sebagai versi baru.',
+      };
+    }
+  }
+
+  if (action === 'adminGetPackerPin') {
+    const returnedDigits = String(data.pin ?? '').replace(/\D/g, '');
+    if (!returnedDigits) {
+      return {
+        verified: false,
+        outdatedGas: true,
+        message:
+          'Google Apps Script tidak mengembalikan data PIN dari tab Daftar Packer. Pastikan Kode Apps Script terbaru sudah di-deploy.',
+      };
+    }
+  }
+
+  if (action === 'adminGetPackerRoles' && !Array.isArray(data.packers)) {
+    return {
+      verified: false,
+      outdatedGas: true,
+      message:
+        'Google Apps Script tidak mengembalikan daftar anggota. Pastikan Kode Apps Script terbaru sudah di-deploy.',
+    };
+  }
+
+  return { verified: true };
+}
+
 /**
  * Membuat payload metadata scan awal agar baris segera muncul di Spreadsheet saat scan dimulai.
  */

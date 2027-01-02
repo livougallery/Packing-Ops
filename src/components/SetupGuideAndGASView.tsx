@@ -438,6 +438,10 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   const [showConfirmChangePinStep, setShowConfirmChangePinStep] =
     useState<boolean>(false);
   const [isSavingChangedPin, setIsSavingChangedPin] = useState<boolean>(false);
+  const [pinUpdateNotice, setPinUpdateNotice] = useState<{
+    type: 'success' | 'warning';
+    message: string;
+  } | null>(null);
 
   // Dialog Konfirmasi Hapus Akun Karyawan Nonaktif
   const [showDeleteMemberModal, setShowDeleteMemberModal] =
@@ -593,6 +597,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
    */
   const handleOpenMemberDetail = async (member: PackerRoleItem) => {
     setRoleRejectionError(null);
+    setPinUpdateNotice(null);
     setDetailMemberName(member.nama);
     setDetailPinValue(null);
     setIsDetailPinVisible(true);
@@ -868,6 +873,14 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
       const data = await res.json();
       if (res.ok && data && data.status === 'ok') {
         setDetailPinValue(pinCheck.cleanedPin);
+        setRoleRejectionError(null);
+        setPinUpdateNotice({
+          type: data.syncedTo === 'local' ? 'warning' : 'success',
+          message:
+            typeof data.message === 'string' && data.message.trim()
+              ? data.message.trim()
+              : 'PIN berhasil diperbarui dan tersinkron ke Google Sheet.',
+        });
         if (Array.isArray(data.logKejadian) && onSyncLogKejadian) {
           onSyncLogKejadian(data.logKejadian);
         }
@@ -876,7 +889,9 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         setShowConfirmChangePinStep(false);
         setChangePinInput('');
       } else {
-        setChangePinError(data?.message || 'Gagal mengubah PIN.');
+        const errMsg = data?.message || 'Gagal mengubah PIN.';
+        setChangePinError(errMsg);
+        setPinUpdateNotice(null);
         setShowConfirmChangePinStep(false);
       }
     } catch {
@@ -1169,6 +1184,20 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               className="rounded-2xl bg-red-950/80 border border-red-500/60 px-4 py-3 text-xs font-bold text-red-200"
             >
               {roleRejectionError}
+            </div>
+          )}
+
+          {pinUpdateNotice && (
+            <div
+              data-testid="pin-update-notice"
+              className={`rounded-2xl border px-4 py-3 text-xs font-bold flex items-center gap-2 ${
+                pinUpdateNotice.type === 'success'
+                  ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-200'
+                  : 'bg-amber-950/80 border-amber-500/50 text-amber-200'
+              }`}
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{pinUpdateNotice.message}</span>
             </div>
           )}
 

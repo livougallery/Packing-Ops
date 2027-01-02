@@ -31,7 +31,11 @@ import {
   serializePickupRowsToSheetValues,
 } from './googleSheetsSync';
 import { normalizePin6Digits } from './registration';
-import { classifyGasAdminResult, parseGasResponseJson } from './gasSync';
+import {
+  classifyGasAdminResult,
+  parseGasResponseJson,
+  verifyGasAdminActionResponse,
+} from './gasSync';
 import { matchPancakeOrderByCode } from './pancakePos';
 import {
   isAnyCodeMatchingActiveLabel,
@@ -1163,6 +1167,49 @@ test('classifyGasAdminResult strictly surfaces forbidden, error, HTML, and unkno
     assert.equal(okClassified.data.nama, 'Nabila');
     assert.equal(okClassified.data.pin, '290606');
   }
+});
+
+test('verifyGasAdminActionResponse rejects outdated GAS uploadRecording fallthroughs and verifies PIN update confirmation', () => {
+  // Outdated GAS falling through to uploadRecording returns status:'ok' with fileUrl/packingColumns/updatedOrderRows
+  const fallthroughResp = {
+    status: 'ok',
+    fileUrl: 'https://drive.google.com/drive/folders/abc',
+    packingColumns: 9,
+    updatedOrderRows: 0,
+    appendedNewRow: false,
+  };
+  const checkUpdateFallback = verifyGasAdminActionResponse('adminUpdatePackerPin', fallthroughResp, {
+    pin: '290606',
+  });
+  assert.equal(checkUpdateFallback.verified, false);
+  assert.equal(checkUpdateFallback.outdatedGas, true);
+
+  const checkGetPinFallback = verifyGasAdminActionResponse('adminGetPackerPin', fallthroughResp);
+  assert.equal(checkGetPinFallback.verified, false);
+  assert.equal(checkGetPinFallback.outdatedGas, true);
+
+  // Mismatched or missing PIN in adminUpdatePackerPin response is rejected
+  const missingPinResp = verifyGasAdminActionResponse(
+    'adminUpdatePackerPin',
+    { status: 'ok', nama: 'Nabila' },
+    { pin: '290606' }
+  );
+  assert.equal(missingPinResp.verified, false);
+
+  // Valid adminUpdatePackerPin confirmation passes
+  const validUpdateResp = verifyGasAdminActionResponse(
+    'adminUpdatePackerPin',
+    { status: 'ok', nama: 'Nabila', pin: '290606' },
+    { pin: '290606' }
+  );
+  assert.equal(validUpdateResp.verified, true);
+
+  // GAS template itself now guards against unknown actions falling through to uploadRecording
+  assert.ok(
+    GOOGLE_APPS_SCRIPT_CODE.includes(
+      'if (action !== "uploadRecording" && action !== "upload")'
+    )
+  );
 });
 
 

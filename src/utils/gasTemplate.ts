@@ -41,7 +41,7 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * ============================================================================
  */
 
-const GAS_SCHEMA_VERSION = "2026-12-v12";
+const GAS_SCHEMA_VERSION = "2026-12-v13";
 const ROOT_DRIVE_FOLDER_ID = "1YBW-p8zSw0J8BpaWIY_1r8AvpqqC0ygl"; // Folder Google Drive Rekaman_Packing_ECommerce
 const DEFAULT_ROOT_FOLDER_NAME = "Rekaman_Packing_ECommerce";
 
@@ -599,6 +599,13 @@ function doPost(e) {
       const props = PropertiesService.getScriptProperties();
       props.deleteProperty("PACKBUKTI_PANCAKE_CONFIG");
       return jsonResponse({ status: "ok", schemaVersion: GAS_SCHEMA_VERSION });
+    }
+
+    if (action !== "uploadRecording" && action !== "upload") {
+      return jsonResponse({
+        status: "error",
+        message: "Action tidak dikenali oleh versi Google Apps Script ini: " + action
+      });
     }
 
     // Upload dari antrean tertunda tetap berjalan dan TIDAK bergantung pada masa berlaku token

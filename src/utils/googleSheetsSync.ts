@@ -188,7 +188,7 @@ export interface GoogleSheetConnectionInfo {
   syncedTabs: string[];
 }
 
-export const EXPECTED_GAS_SCHEMA_VERSION = '2026-12-v12';
+export const EXPECTED_GAS_SCHEMA_VERSION = '2026-12-v13';
 
 /**
  * Memvalidasi apakah folderPath yang dikembalikan initResumableDriveUpload pada Apps Script

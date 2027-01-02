@@ -56,6 +56,7 @@ import {
   parseGasResponseJson,
   resolveEffectiveGasScriptUrl,
   sanitizeVideoMimeType,
+  verifyGasAdminActionResponse,
   type GasAdminClassifiedResult,
 } from './src/utils/gasSync.ts';
 import {
@@ -1503,6 +1504,15 @@ async function pushAllTabsToGoogleSheet(
   spreadsheetId: string,
   accessToken: string
 ): Promise<void> {
+  const canSafelyPushDaftarPacker =
+    serverDaftarPacker.length > 0 &&
+    serverDaftarPacker.every((p) => Boolean(normalizePin6Digits(p.pin)));
+  const effectiveClearRanges = canSafelyPushDaftarPacker
+    ? [...SHEET_RANGES_FOR_SYNC]
+    : SHEET_RANGES_FOR_SYNC.filter(
+        (r) => !r.startsWith(`'${SHEET_TABS.DAFTAR_PACKER}'!`)
+      );
+
   // Bersihkan area lama lalu tulis data terbaru dengan RAW agar 0 di depan & angka 18 digit tetap utuh
   let clearRes = await googleSheetsFetch(
     `spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
@@ -1510,7 +1520,7 @@ async function pushAllTabsToGoogleSheet(
     {
       method: 'POST',
       body: JSON.stringify({
-        ranges: [...SHEET_RANGES_FOR_SYNC],
+        ranges: effectiveClearRanges,
       }),
     }
   );
@@ -1523,7 +1533,7 @@ async function pushAllTabsToGoogleSheet(
       {
         method: 'POST',
         body: JSON.stringify({
-          ranges: [...SHEET_RANGES_FOR_SYNC],
+          ranges: effectiveClearRanges,
         }),
       }
     );
@@ -1539,6 +1549,41 @@ async function pushAllTabsToGoogleSheet(
     );
   }
 
+  const updateDataPayload: Array<{ range: string; values: string[][] }> = [
+    {
+      range: `'${SHEET_TABS.DATA_PACKING}'!A1`,
+      values: serializePackingRowsToSheetValues(serverDataPackingRows),
+    },
+    {
+      range: `'${SHEET_TABS.DATA_PICKUP}'!A1`,
+      values: serializePickupRowsToSheetValues(serverPickupRecords),
+    },
+    {
+      range: `'${SHEET_TABS.DATA_RETUR}'!A1`,
+      values: serializeReturRowsToSheetValues(serverReturRecords),
+    },
+    ...(canSafelyPushDaftarPacker
+      ? [
+          {
+            range: `'${SHEET_TABS.DAFTAR_PACKER}'!A1`,
+            values: serializePackersToSheetValues(serverDaftarPacker),
+          },
+        ]
+      : []),
+    {
+      range: `'${SHEET_TABS.DAFTAR_PERANGKAT}'!A1`,
+      values: serializeDevicesToSheetValues(serverDaftarPerangkat),
+    },
+    {
+      range: `'${SHEET_TABS.POLA_NOMOR}'!A1`,
+      values: serializePolaToSheetValues(serverPolaNomorRows),
+    },
+    {
+      range: `'${SHEET_TABS.STATUS_PANDUAN}'!A1`,
+      values: serializeOnboardingToSheetValues(serverOnboardingCompleted),
+    },
+  ];
+
   const updateRes = await googleSheetsFetch(
     `spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
     accessToken,
@@ -1546,36 +1591,7 @@ async function pushAllTabsToGoogleSheet(
       method: 'POST',
       body: JSON.stringify({
         valueInputOption: 'RAW',
-        data: [
-          {
-            range: `'${SHEET_TABS.DATA_PACKING}'!A1`,
-            values: serializePackingRowsToSheetValues(serverDataPackingRows),
-          },
-          {
-            range: `'${SHEET_TABS.DATA_PICKUP}'!A1`,
-            values: serializePickupRowsToSheetValues(serverPickupRecords),
-          },
-          {
-            range: `'${SHEET_TABS.DATA_RETUR}'!A1`,
-            values: serializeReturRowsToSheetValues(serverReturRecords),
-          },
-          {
-            range: `'${SHEET_TABS.DAFTAR_PACKER}'!A1`,
-            values: serializePackersToSheetValues(serverDaftarPacker),
-          },
-          {
-            range: `'${SHEET_TABS.DAFTAR_PERANGKAT}'!A1`,
-            values: serializeDevicesToSheetValues(serverDaftarPerangkat),
-          },
-          {
-            range: `'${SHEET_TABS.POLA_NOMOR}'!A1`,
-            values: serializePolaToSheetValues(serverPolaNomorRows),
-          },
-          {
-            range: `'${SHEET_TABS.STATUS_PANDUAN}'!A1`,
-            values: serializeOnboardingToSheetValues(serverOnboardingCompleted),
-          },
-        ],
+        data: updateDataPayload,
       }),
     }
   );
@@ -1904,14 +1920,21 @@ function schedulePushToGoogleSheet(): void {
   }, 600);
 }
 
-async function flushPushToGoogleSheetNow(): Promise<void> {
-  if (
-    !serverGoogleSheetConfig.connected ||
-    !serverGoogleSheetConfig.spreadsheetId ||
-    !activeGoogleAccessToken ||
-    serverGoogleSheetConfig.tokenExpired
-  ) {
-    return;
+async function flushPushToGoogleSheetNow(): Promise<{
+  synced: boolean;
+  reason?: 'not_connected' | 'token_expired' | 'in_progress' | 'error';
+  error?: string;
+}> {
+  if (!serverGoogleSheetConfig.connected || !serverGoogleSheetConfig.spreadsheetId) {
+    return { synced: false, reason: 'not_connected' };
+  }
+  if (!activeGoogleAccessToken || serverGoogleSheetConfig.tokenExpired) {
+    return {
+      synced: false,
+      reason: 'token_expired',
+      error:
+        'Sesi Google Sheet telah berakhir. Buka Pengaturan › Google Sheet lalu masuk ulang dengan Google agar perubahan tersimpan ke Spreadsheet.',
+    };
   }
   if (sheetPushDebounceTimer) {
     clearTimeout(sheetPushDebounceTimer);
@@ -1923,7 +1946,7 @@ async function flushPushToGoogleSheetNow(): Promise<void> {
   }
   if (isSheetSyncInProgress) {
     schedulePushToGoogleSheet();
-    return;
+    return { synced: false, reason: 'in_progress', error: 'Sinkronisasi Google Sheet sedang sibuk.' };
   }
   isSheetSyncInProgress = true;
   try {
@@ -1932,14 +1955,18 @@ async function flushPushToGoogleSheetNow(): Promise<void> {
       activeGoogleAccessToken
     );
     broadcastRealtimeSync('google_sheet_status');
+    return { synced: true };
   } catch (err) {
-    if ((err as { statusCode?: number })?.statusCode !== 401) {
-      serverGoogleSheetConfig.syncError =
-        err instanceof Error
-          ? err.message
-          : 'Gagal mengirim pembaruan ke Google Sheet.';
-      broadcastRealtimeSync('google_sheet_status');
+    const errMsg =
+      err instanceof Error
+        ? err.message
+        : 'Gagal mengirim pembaruan ke Google Sheet.';
+    if ((err as { statusCode?: number })?.statusCode === 401) {
+      return { synced: false, reason: 'token_expired', error: errMsg };
     }
+    serverGoogleSheetConfig.syncError = errMsg;
+    broadcastRealtimeSync('google_sheet_status');
+    return { synced: false, reason: 'error', error: errMsg };
   } finally {
     isSheetSyncInProgress = false;
   }
@@ -7130,6 +7157,14 @@ async function startServer() {
             'Gagal terhubung ke Google Sheet untuk menyimpan anggota baru. Periksa koneksi lalu coba lagi.',
         });
       }
+      const verifiedAdd = verifyGasAdminActionResponse('adminAddPacker', gasRes.data);
+      if (!verifiedAdd.verified) {
+        return res.status(502).json({
+          status: 'error',
+          outdatedGas: Boolean(verifiedAdd.outdatedGas),
+          message: verifiedAdd.message,
+        });
+      }
     }
 
     const newPacker: ServerPackerEntry = {
@@ -7214,7 +7249,15 @@ async function startServer() {
             'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin.',
         });
       }
-      if (gasRes.kind === 'ok' && typeof gasRes.data.pin === 'string') {
+      if (gasRes.kind === 'ok') {
+        const verifiedPinRead = verifyGasAdminActionResponse('adminGetPackerPin', gasRes.data);
+        if (!verifiedPinRead.verified) {
+          return res.status(502).json({
+            status: 'error',
+            outdatedGas: Boolean(verifiedPinRead.outdatedGas),
+            message: verifiedPinRead.message,
+          });
+        }
         const livePin = normalizePin6Digits(gasRes.data.pin) || String(gasRes.data.pin).trim();
         const canonicalName = String(gasRes.data.nama || targetName).trim();
         const localMatch = serverDaftarPacker.find(
@@ -7248,7 +7291,7 @@ async function startServer() {
       return res.status(502).json({
         status: 'error',
         message:
-          (gasRes.kind !== 'ok' ? gasRes.message : '') ||
+          gasRes.message ||
           'Gagal membaca PIN terbaru dari Google Sheet. Periksa koneksi lalu coba lagi.',
       });
     }
@@ -7346,6 +7389,18 @@ async function startServer() {
             'Gagal terhubung ke Google Sheet untuk memperbarui PIN. Periksa koneksi internet lalu coba lagi.',
         });
       }
+      const verifiedUpdate = verifyGasAdminActionResponse(
+        'adminUpdatePackerPin',
+        gasRes.data,
+        { pin: pinCheck.cleanedPin }
+      );
+      if (!verifiedUpdate.verified) {
+        return res.status(502).json({
+          status: 'error',
+          outdatedGas: Boolean(verifiedUpdate.outdatedGas),
+          message: verifiedUpdate.message,
+        });
+      }
       if (typeof gasRes.data.nama === 'string' && gasRes.data.nama.trim()) {
         canonicalName = gasRes.data.nama.trim();
       }
@@ -7360,11 +7415,26 @@ async function startServer() {
         },
         15_000
       );
+    } else if (
+      serverGoogleSheetConfig.connected &&
+      serverGoogleSheetConfig.spreadsheetId &&
+      (!activeGoogleAccessToken || serverGoogleSheetConfig.tokenExpired)
+    ) {
+      return res.status(401).json({
+        status: 'error',
+        message:
+          'Sesi Google Sheet telah berakhir. Buka Pengaturan › Google Sheet lalu masuk ulang dengan Google agar perubahan PIN tersimpan ke Google Sheet.',
+      });
     }
 
     let target = serverDaftarPacker.find(
       (p) => p.nama.replace(/\s+/g, ' ').trim().toLowerCase() === canonicalName.toLowerCase()
     );
+    const prevPinSnapshot = target ? target.pin : null;
+    const prevGagalSnapshot = target ? target.gagalBerturut : 0;
+    const prevTerkunciSnapshot = target ? target.terkunciSampai : '';
+    const prevLockedMsSnapshot = target ? target.lockedUntilMs : 0;
+
     if (!target) {
       if (!effectiveScriptUrl) {
         return res.status(404).json({
@@ -7392,6 +7462,29 @@ async function startServer() {
       target.lockedUntilMs = 0;
     }
 
+    let syncedTo: 'gas' | 'google_sheet' | 'local' = effectiveScriptUrl ? 'gas' : 'local';
+    if (!effectiveScriptUrl && serverGoogleSheetConfig.connected && serverGoogleSheetConfig.spreadsheetId) {
+      const oauthFlush = await flushPushToGoogleSheetNow();
+      if (!oauthFlush.synced) {
+        // Kembalikan state lokal agar tidak berbeda dengan Google Sheet
+        if (prevPinSnapshot !== null) {
+          target.pin = prevPinSnapshot;
+          target.gagalBerturut = prevGagalSnapshot;
+          target.terkunciSampai = prevTerkunciSnapshot;
+          target.lockedUntilMs = prevLockedMsSnapshot;
+        }
+        return res.status(oauthFlush.reason === 'token_expired' ? 401 : 502).json({
+          status: 'error',
+          message:
+            oauthFlush.error ||
+            'Gagal menulis PIN baru ke Google Sheet. Periksa koneksi Google Sheet di Pengaturan lalu coba lagi.',
+        });
+      }
+      syncedTo = 'google_sheet';
+    } else {
+      void flushPushToGoogleSheetNow();
+    }
+
     const logEntry = appendServerLogKejadian(
       auth.session.nama,
       'Ubah PIN',
@@ -7402,15 +7495,18 @@ async function startServer() {
 
     persistDbToDisk();
     broadcastRealtimeSync('packer_pin_updated');
-    await flushPushToGoogleSheetNow();
 
     return res.json({
       status: 'ok',
       nama: target.nama,
       pin: target.pin,
+      syncedTo,
       logEntry,
       logKejadian: serverLogKejadian,
-      message: `Kata sandi (PIN) untuk "${target.nama}" berhasil diperbarui.`,
+      message:
+        syncedTo === 'local'
+          ? `PIN "${target.nama}" diperbarui di server aplikasi (Google Sheet belum terhubung).`
+          : `Kata sandi (PIN) untuk "${target.nama}" berhasil diperbarui dan tersinkron ke Google Sheet.`,
     });
   });
 
@@ -7458,6 +7554,14 @@ async function startServer() {
           message:
             gasRes.message ||
             'Gagal terhubung ke Google Sheet untuk memperbarui peran/status. Coba lagi.',
+        });
+      }
+      const verifiedRole = verifyGasAdminActionResponse('adminUpdatePacker', gasRes.data);
+      if (!verifiedRole.verified) {
+        return res.status(502).json({
+          status: 'error',
+          outdatedGas: Boolean(verifiedRole.outdatedGas),
+          message: verifiedRole.message,
         });
       }
     }
@@ -7584,6 +7688,14 @@ async function startServer() {
             'Gagal terhubung ke Google Sheet untuk membuka kunci akun. Coba lagi.',
         });
       }
+      const verifiedUnlock = verifyGasAdminActionResponse('adminUnlockPacker', gasRes.data);
+      if (!verifiedUnlock.verified) {
+        return res.status(502).json({
+          status: 'error',
+          outdatedGas: Boolean(verifiedUnlock.outdatedGas),
+          message: verifiedUnlock.message,
+        });
+      }
     }
 
     const target = serverDaftarPacker.find(
@@ -7698,6 +7810,14 @@ async function startServer() {
           message:
             gasRes.message ||
             'Gagal terhubung ke Google Sheet untuk menghapus akun karyawan. Coba lagi.',
+        });
+      }
+      const verifiedDelete = verifyGasAdminActionResponse('adminDeletePacker', gasRes.data);
+      if (!verifiedDelete.verified) {
+        return res.status(502).json({
+          status: 'error',
+          outdatedGas: Boolean(verifiedDelete.outdatedGas),
+          message: verifiedDelete.message,
         });
       }
     }
