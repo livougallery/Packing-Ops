@@ -115,6 +115,62 @@ export function parseGasResponseJson(
   };
 }
 
+export type GasAdminClassifiedResult =
+  | { kind: 'ok'; data: Record<string, unknown> }
+  | { kind: 'forbidden'; message: string; data: Record<string, unknown> | null }
+  | { kind: 'error'; message: string; data: Record<string, unknown> | null }
+  | { kind: 'invalid'; message: string; data: Record<string, unknown> | null };
+
+/**
+ * Mengklasifikasikan hasil `parseGasResponseJson` untuk endpoint admin GAS secara ketat.
+ * Penting: `parseGasResponseJson` mengembalikan `ok: false` ketika `status === 'forbidden'`
+ * atau `status === 'error'`, sehingga pemeriksaan WAJIB membaca `parsed.data?.status`
+ * terlebih dahulu agar penolakan dari Google Apps Script tidak pernah dianggap sukses.
+ */
+export function classifyGasAdminResult(
+  parsed: GasJsonParseResult
+): GasAdminClassifiedResult {
+  const status = typeof parsed.data?.status === 'string' ? parsed.data.status.trim().toLowerCase() : '';
+  const dataMessage =
+    typeof parsed.data?.message === 'string' && parsed.data.message.trim()
+      ? parsed.data.message.trim()
+      : '';
+
+  if (status === 'forbidden') {
+    return {
+      kind: 'forbidden',
+      message:
+        dataMessage ||
+        'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin.',
+      data: parsed.data,
+    };
+  }
+
+  if (status === 'error') {
+    return {
+      kind: 'error',
+      message: dataMessage || parsed.errorMessage || 'Permintaan ditolak oleh Google Sheet.',
+      data: parsed.data,
+    };
+  }
+
+  if (!parsed.ok || !parsed.data || status !== 'ok') {
+    return {
+      kind: 'invalid',
+      message:
+        parsed.errorMessage ||
+        dataMessage ||
+        'Google Apps Script tidak mengembalikan konfirmasi sukses. Pastikan kode Apps Script terbaru sudah di-deploy.',
+      data: parsed.data,
+    };
+  }
+
+  return {
+    kind: 'ok',
+    data: parsed.data,
+  };
+}
+
 /**
  * Membuat payload metadata scan awal agar baris segera muncul di Spreadsheet saat scan dimulai.
  */

@@ -871,6 +871,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         if (Array.isArray(data.logKejadian) && onSyncLogKejadian) {
           onSyncLogKejadian(data.logKejadian);
         }
+        void fetchPackerRoles();
         setShowChangePinModal(false);
         setShowConfirmChangePinStep(false);
         setChangePinInput('');

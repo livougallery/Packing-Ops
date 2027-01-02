@@ -50,11 +50,13 @@ import {
 } from './src/utils/packingLogic.ts';
 import {
   buildAlignedByteRanges,
+  classifyGasAdminResult,
   DEFAULT_DRIVE_RESUMABLE_CHUNK_BYTES,
   isExternalGasUrl,
   parseGasResponseJson,
   resolveEffectiveGasScriptUrl,
   sanitizeVideoMimeType,
+  type GasAdminClassifiedResult,
 } from './src/utils/gasSync.ts';
 import {
   DEFAULT_DRIVE_ROOT_FOLDER_ID,
@@ -835,12 +837,13 @@ const serverOnboardingCompleted: Record<string, boolean> = Object.fromEntries(
   PRE_EXISTING_ONBOARDED_ACCOUNTS.map((name) => [name, true])
 );
 
-// Active server sessions (token -> { nama, peran, expiresAtMs }, max 12 hours)
+// Active server sessions (token -> { nama, peran, expiresAtMs, gasToken? }, max 12 hours)
 interface ActiveServerSession {
   token: string;
   nama: string;
   peran: 'Admin' | 'Packer';
   expiresAtMs: number;
+  gasToken?: string;
 }
 
 const SESSION_DURATION_MS = 12 * 60 * 60 * 1000; // Maksimal 12 jam
@@ -1866,10 +1869,15 @@ function schedulePushToGoogleSheet(): void {
   sheetPushDebounceTimer = setTimeout(async () => {
     sheetPushDebounceTimer = null;
     if (
-      isSheetSyncInProgress ||
       !serverGoogleSheetConfig.connected ||
-      !activeGoogleAccessToken
+      !activeGoogleAccessToken ||
+      serverGoogleSheetConfig.tokenExpired
     ) {
+      return;
+    }
+    if (isSheetSyncInProgress) {
+      // Jangan pernah membuang antrean push bila poller sedang berjalan; jadwalkan ulang
+      schedulePushToGoogleSheet();
       return;
     }
     const currentFp = getCurrentServerFingerprint();
@@ -1894,6 +1902,47 @@ function schedulePushToGoogleSheet(): void {
       isSheetSyncInProgress = false;
     }
   }, 600);
+}
+
+async function flushPushToGoogleSheetNow(): Promise<void> {
+  if (
+    !serverGoogleSheetConfig.connected ||
+    !serverGoogleSheetConfig.spreadsheetId ||
+    !activeGoogleAccessToken ||
+    serverGoogleSheetConfig.tokenExpired
+  ) {
+    return;
+  }
+  if (sheetPushDebounceTimer) {
+    clearTimeout(sheetPushDebounceTimer);
+    sheetPushDebounceTimer = null;
+  }
+  // Tunggu sebentar bila poller sedang berjalan agar perubahan admin tidak ditimpa balik
+  for (let wait = 0; wait < 20 && isSheetSyncInProgress; wait++) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  if (isSheetSyncInProgress) {
+    schedulePushToGoogleSheet();
+    return;
+  }
+  isSheetSyncInProgress = true;
+  try {
+    await pushAllTabsToGoogleSheet(
+      serverGoogleSheetConfig.spreadsheetId,
+      activeGoogleAccessToken
+    );
+    broadcastRealtimeSync('google_sheet_status');
+  } catch (err) {
+    if ((err as { statusCode?: number })?.statusCode !== 401) {
+      serverGoogleSheetConfig.syncError =
+        err instanceof Error
+          ? err.message
+          : 'Gagal mengirim pembaruan ke Google Sheet.';
+      broadcastRealtimeSync('google_sheet_status');
+    }
+  } finally {
+    isSheetSyncInProgress = false;
+  }
 }
 
 function startGoogleSheetPoller(): void {
@@ -2088,6 +2137,7 @@ function loadPersistedDb(): void {
             nama: String(s.nama ?? '').trim(),
             peran: s.peran === 'Admin' ? 'Admin' : 'Packer',
             expiresAtMs: s.expiresAtMs,
+            gasToken: typeof s.gasToken === 'string' && s.gasToken.trim() ? s.gasToken.trim() : undefined,
           });
         }
       }
@@ -2424,6 +2474,97 @@ function getServerGasScriptUrl(requestedUrl?: unknown): string {
     process.env.GOOGLE_SCRIPT_URL,
     process.env.GAS_WEBAPP_URL,
   ]);
+}
+
+type GasAdminCallResult =
+  | GasAdminClassifiedResult
+  | { kind: 'network_error'; message: string; data: null };
+
+/**
+ * Mengirim aksi Admin ke Google Apps Script Web App dengan:
+ * 1. Klasifikasi ketat via `classifyGasAdminResult` (tidak pernah menganggap `forbidden`/`error`/HTML sebagai sukses).
+ * 2. Auto-reauth sekali bila GAS menolak token dengan `forbidden` (mis. token berasal dari sesi lokal server atau
+ *    token GAS di PropertiesService kedaluwarsa) selama Admin aktif tersebut memiliki PIN tervalidasi di server.
+ */
+async function callGasAdminActionWithAutoReauth(
+  effectiveScriptUrl: string,
+  session: ActiveServerSession,
+  payload: Record<string, unknown>,
+  timeoutMs = 25_000
+): Promise<GasAdminCallResult> {
+  const sendOnce = async (tokenToUse: string): Promise<GasAdminCallResult> => {
+    try {
+      const gasResp = await fetch(effectiveScriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({
+          ...payload,
+          token: tokenToUse,
+        }),
+      });
+      const gasText = await gasResp.text();
+      const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+      return classifyGasAdminResult(parsed);
+    } catch {
+      return {
+        kind: 'network_error',
+        message: 'Gagal terhubung ke Google Sheet. Periksa koneksi internet lalu coba lagi.',
+        data: null,
+      };
+    }
+  };
+
+  const primaryToken = session.gasToken || session.token;
+  const firstResult = await sendOnce(primaryToken);
+  if (firstResult.kind !== 'forbidden') {
+    return firstResult;
+  }
+
+  // Sesi Admin di server Express valid, namun token belum dikenal / sudah kedaluwarsa di GAS PropertiesService.
+  // Coba segarkan token GAS secara otomatis menggunakan akun Admin yang sama jika PIN lokal tersedia.
+  const adminEntry = serverDaftarPacker.find(
+    (p) =>
+      p.nama.replace(/\s+/g, ' ').trim().toLowerCase() ===
+        session.nama.replace(/\s+/g, ' ').trim().toLowerCase() &&
+      p.status === 'Aktif' &&
+      normalizeRole(p.peran) === 'Admin'
+  );
+  const adminPin = adminEntry ? normalizePin6Digits(adminEntry.pin) : '';
+  if (!adminEntry || !adminPin) {
+    return firstResult;
+  }
+
+  try {
+    const loginResp = await fetch(effectiveScriptUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({
+        action: 'verifyPin',
+        nama: adminEntry.nama,
+        pin: adminPin,
+      }),
+    });
+    const loginText = await loginResp.text();
+    const loginParsed = parseGasResponseJson(loginText, loginResp.ok, loginResp.status);
+    if (
+      loginParsed.ok &&
+      loginParsed.data &&
+      loginParsed.data.success === true &&
+      typeof loginParsed.data.token === 'string' &&
+      loginParsed.data.token.trim()
+    ) {
+      const refreshedGasToken = loginParsed.data.token.trim();
+      session.gasToken = refreshedGasToken;
+      persistDbToDisk();
+      return await sendOnce(refreshedGasToken);
+    }
+  } catch {
+    // Kembalikan hasil forbidden pertama jika auto-reauth gagal
+  }
+
+  return firstResult;
 }
 
 function upsertServerDataPackingRow(params: {
@@ -2860,6 +3001,9 @@ async function startServer() {
         return res.status(400).json({ status: 'error', message: pinCheck.error });
       }
       target.pin = pinCheck.cleanedPin;
+      target.gagalBerturut = 0;
+      target.terkunciSampai = '';
+      target.lockedUntilMs = 0;
       // Catat "Ubah PIN" di Log Kejadian TANPA menulis nilai PIN
       const logEntry = appendServerLogKejadian(
         auth.session.nama,
@@ -2868,6 +3012,8 @@ async function startServer() {
         '-',
         `PIN anggota "${target.nama}" diubah oleh admin ${auth.session.nama}`
       );
+      persistDbToDisk();
+      broadcastRealtimeSync('packer_pin_updated');
       return res.json({
         status: 'ok',
         nama: target.nama,
@@ -3253,6 +3399,7 @@ async function startServer() {
             nama: canonicalName,
             peran: role,
             expiresAtMs: data.expiresAt || Date.now() + SESSION_DURATION_MS,
+            gasToken: data.token,
           });
           // Jaga cache serverDaftarPacker tetap sinkron dengan akun & PIN terverifikasi di Google Sheet
           const existingLocal = serverDaftarPacker.find(
@@ -6847,71 +6994,62 @@ async function startServer() {
 
     const effectiveScriptUrl = getServerGasScriptUrl(req.query.scriptUrl);
     if (effectiveScriptUrl) {
-      try {
-        const gasResp = await fetch(effectiveScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          signal: AbortSignal.timeout(20_000),
-          body: JSON.stringify({
-            action: 'adminGetPackerRoles',
-            token: auth.session.token,
-          }),
-        });
-        const gasText = await gasResp.text();
-        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
-        if (parsed.ok && parsed.data && parsed.data.status === 'ok' && Array.isArray(parsed.data.packers)) {
-          const remotePackers = parsed.data.packers as Array<{
-            nama?: string;
-            peran?: string;
-            normalizedPeran?: string;
-            status?: string;
-            tanggalDitambahkan?: string;
-            gagalBerturut?: number;
-            terkunciSampai?: string;
-            isLocked?: boolean;
-          }>;
-          // Sinkronkan metadata anggota dari Google Sheet ke cache lokal (PIN lokal tidak pernah ditimpa kosong)
-          const existingByLower = new Map(
-            serverDaftarPacker.map((p) => [p.nama.replace(/\s+/g, ' ').trim().toLowerCase(), p])
-          );
-          const mergedEntries: ServerPackerEntry[] = [];
-          for (const rp of remotePackers) {
-            const cleanName = String(rp.nama || '').trim();
-            if (!cleanName) continue;
-            const prev = existingByLower.get(cleanName.replace(/\s+/g, ' ').trim().toLowerCase());
-            const statusNorm: 'Aktif' | 'Nonaktif' =
-              String(rp.status || 'Aktif').trim().toLowerCase() === 'nonaktif'
-                ? 'Nonaktif'
-                : 'Aktif';
-            mergedEntries.push({
-              nama: cleanName,
-              pin: prev?.pin || '',
-              peran: String(rp.peran || rp.normalizedPeran || prev?.peran || 'Packer').trim(),
-              status: statusNorm,
-              tanggalDitambahkan: String(rp.tanggalDitambahkan || prev?.tanggalDitambahkan || '').trim(),
-              gagalBerturut: Number(rp.gagalBerturut) || 0,
-              terkunciSampai: String(rp.terkunciSampai || '').trim(),
-              fotoProfilId: prev?.fotoProfilId || '',
-              fotoProfilDataUrl: prev?.fotoProfilDataUrl || '',
-              lockedUntilMs: rp.isLocked ? Math.max(prev?.lockedUntilMs || 0, Date.now() + 60_000) : 0,
-            });
-          }
-          if (mergedEntries.length > 0) {
-            serverDaftarPacker.length = 0;
-            serverDaftarPacker.push(...mergedEntries);
-            persistDbToDisk();
-          }
-          return res.json({
-            status: 'ok',
-            packers: remotePackers,
-            loginLogs: serverLoginLogs,
-            logKejadian: Array.isArray(parsed.data.logKejadian)
-              ? parsed.data.logKejadian
-              : serverLogKejadian,
+      const gasRes = await callGasAdminActionWithAutoReauth(
+        effectiveScriptUrl,
+        auth.session,
+        { action: 'adminGetPackerRoles' },
+        20_000
+      );
+      if (gasRes.kind === 'ok' && Array.isArray(gasRes.data.packers)) {
+        const remotePackers = gasRes.data.packers as Array<{
+          nama?: string;
+          peran?: string;
+          normalizedPeran?: string;
+          status?: string;
+          tanggalDitambahkan?: string;
+          gagalBerturut?: number;
+          terkunciSampai?: string;
+          isLocked?: boolean;
+        }>;
+        // Sinkronkan metadata anggota dari Google Sheet ke cache lokal (PIN lokal tidak pernah ditimpa kosong)
+        const existingByLower = new Map(
+          serverDaftarPacker.map((p) => [p.nama.replace(/\s+/g, ' ').trim().toLowerCase(), p])
+        );
+        const mergedEntries: ServerPackerEntry[] = [];
+        for (const rp of remotePackers) {
+          const cleanName = String(rp.nama || '').trim();
+          if (!cleanName) continue;
+          const prev = existingByLower.get(cleanName.replace(/\s+/g, ' ').trim().toLowerCase());
+          const statusNorm: 'Aktif' | 'Nonaktif' =
+            String(rp.status || 'Aktif').trim().toLowerCase() === 'nonaktif'
+              ? 'Nonaktif'
+              : 'Aktif';
+          mergedEntries.push({
+            nama: cleanName,
+            pin: prev?.pin || '',
+            peran: String(rp.peran || rp.normalizedPeran || prev?.peran || 'Packer').trim(),
+            status: statusNorm,
+            tanggalDitambahkan: String(rp.tanggalDitambahkan || prev?.tanggalDitambahkan || '').trim(),
+            gagalBerturut: Number(rp.gagalBerturut) || 0,
+            terkunciSampai: String(rp.terkunciSampai || '').trim(),
+            fotoProfilId: prev?.fotoProfilId || '',
+            fotoProfilDataUrl: prev?.fotoProfilDataUrl || '',
+            lockedUntilMs: rp.isLocked ? Math.max(prev?.lockedUntilMs || 0, Date.now() + 60_000) : 0,
           });
         }
-      } catch {
-        // Fallback ke daftar lokal bila Apps Script sementara tidak terjangkau
+        if (mergedEntries.length > 0) {
+          serverDaftarPacker.length = 0;
+          serverDaftarPacker.push(...mergedEntries);
+          persistDbToDisk();
+        }
+        return res.json({
+          status: 'ok',
+          packers: remotePackers,
+          loginLogs: serverLoginLogs,
+          logKejadian: Array.isArray(gasRes.data.logKejadian)
+            ? gasRes.data.logKejadian
+            : serverLogKejadian,
+        });
       }
     }
 
@@ -6960,38 +7098,37 @@ async function startServer() {
     // Sinkronkan juga ke Google Apps Script jika terhubung agar akun baru langsung bisa login via Google Sheet
     const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
     if (effectiveScriptUrl) {
-      try {
-        const gasResp = await fetch(effectiveScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          signal: AbortSignal.timeout(25_000),
-          body: JSON.stringify({
-            action: 'adminAddPacker',
-            token: auth.session.token,
-            nama: nameCheck.cleanedName,
-            pin: pinCheck.cleanedPin,
-            peran: roleNormalized,
-          }),
+      const gasRes = await callGasAdminActionWithAutoReauth(
+        effectiveScriptUrl,
+        auth.session,
+        {
+          action: 'adminAddPacker',
+          nama: nameCheck.cleanedName,
+          pin: pinCheck.cleanedPin,
+          peran: roleNormalized,
+        },
+        25_000
+      );
+      if (gasRes.kind === 'forbidden') {
+        return res.status(401).json({
+          status: 'forbidden',
+          message:
+            'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin agar anggota baru tersimpan ke Google Sheet.',
         });
-        const gasText = await gasResp.text();
-        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
-        if (parsed.ok && parsed.data && parsed.data.status === 'forbidden') {
-          return res.status(401).json({
-            status: 'forbidden',
-            message:
-              'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin agar anggota baru tersimpan ke Google Sheet.',
-          });
-        }
-        if (parsed.ok && parsed.data && parsed.data.status === 'error') {
-          return res.status(400).json({
-            status: 'error',
-            message:
-              String(parsed.data.message || '').trim() ||
-              'Gagal menyimpan anggota baru ke Google Sheet.',
-          });
-        }
-      } catch {
-        // Tetap simpan secara lokal jika Apps Script sementara tidak terjangkau
+      }
+      if (gasRes.kind === 'error') {
+        return res.status(400).json({
+          status: 'error',
+          message: gasRes.message || 'Gagal menyimpan anggota baru ke Google Sheet.',
+        });
+      }
+      if (gasRes.kind !== 'ok') {
+        return res.status(502).json({
+          status: 'error',
+          message:
+            gasRes.message ||
+            'Gagal terhubung ke Google Sheet untuk menyimpan anggota baru. Periksa koneksi lalu coba lagi.',
+        });
       }
     }
 
@@ -7022,6 +7159,7 @@ async function startServer() {
     );
 
     broadcastRealtimeSync('packer_added');
+    await flushPushToGoogleSheetNow();
 
     return res.json({
       status: 'ok',
@@ -7060,54 +7198,59 @@ async function startServer() {
 
     // Ambil PIN aktual langsung dari Google Sheet (Daftar Packer) bila Apps Script aktif
     if (effectiveScriptUrl && targetName) {
-      try {
-        const gasResp = await fetch(effectiveScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          signal: AbortSignal.timeout(20_000),
-          body: JSON.stringify({
-            action: 'adminGetPackerPin',
-            token: auth.session.token,
-            nama: targetName,
-          }),
+      const gasRes = await callGasAdminActionWithAutoReauth(
+        effectiveScriptUrl,
+        auth.session,
+        {
+          action: 'adminGetPackerPin',
+          nama: targetName,
+        },
+        20_000
+      );
+      if (gasRes.kind === 'forbidden') {
+        return res.status(401).json({
+          status: 'forbidden',
+          message:
+            'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin.',
         });
-        const gasText = await gasResp.text();
-        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
-        if (parsed.ok && parsed.data && parsed.data.status === 'forbidden') {
-          return res.status(401).json({
-            status: 'forbidden',
-            message:
-              'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin.',
-          });
-        }
-        if (parsed.ok && parsed.data && parsed.data.status === 'ok' && typeof parsed.data.pin === 'string') {
-          const livePin = normalizePin6Digits(parsed.data.pin) || String(parsed.data.pin).trim();
-          const canonicalName = String(parsed.data.nama || targetName).trim();
-          const localMatch = serverDaftarPacker.find(
-            (p) => p.nama.replace(/\s+/g, ' ').trim().toLowerCase() === canonicalName.toLowerCase()
-          );
-          if (localMatch) {
-            localMatch.pin = livePin;
-            persistDbToDisk();
-          }
-          const logEntry = appendServerLogKejadian(
-            auth.session.nama,
-            'Lihat PIN',
-            '-',
-            '-',
-            `PIN anggota "${canonicalName}" dilihat oleh admin ${auth.session.nama}`
-          );
-          return res.json({
-            status: 'ok',
-            nama: canonicalName,
-            pin: livePin,
-            logEntry,
-            logKejadian: serverLogKejadian,
-          });
-        }
-      } catch {
-        // Fallback ke data lokal bila GAS sementara tidak terjangkau
       }
+      if (gasRes.kind === 'ok' && typeof gasRes.data.pin === 'string') {
+        const livePin = normalizePin6Digits(gasRes.data.pin) || String(gasRes.data.pin).trim();
+        const canonicalName = String(gasRes.data.nama || targetName).trim();
+        const localMatch = serverDaftarPacker.find(
+          (p) => p.nama.replace(/\s+/g, ' ').trim().toLowerCase() === canonicalName.toLowerCase()
+        );
+        if (localMatch) {
+          localMatch.pin = livePin;
+          persistDbToDisk();
+        }
+        const logEntry = appendServerLogKejadian(
+          auth.session.nama,
+          'Lihat PIN',
+          '-',
+          '-',
+          `PIN anggota "${canonicalName}" dilihat oleh admin ${auth.session.nama}`
+        );
+        return res.json({
+          status: 'ok',
+          nama: canonicalName,
+          pin: livePin,
+          logEntry,
+          logKejadian: serverLogKejadian,
+        });
+      }
+      if (gasRes.kind === 'error') {
+        return res.status(404).json({
+          status: 'error',
+          message: gasRes.message || 'Nama anggota tidak ditemukan di Google Sheet.',
+        });
+      }
+      return res.status(502).json({
+        status: 'error',
+        message:
+          (gasRes.kind !== 'ok' ? gasRes.message : '') ||
+          'Gagal membaca PIN terbaru dari Google Sheet. Periksa koneksi lalu coba lagi.',
+      });
     }
 
     const target = serverDaftarPacker.find(
@@ -7169,58 +7312,54 @@ async function startServer() {
     const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
     let canonicalName = targetName;
 
-    // WAJIB sinkronkan PIN baru ke Google Sheet (Daftar Packer) bila Apps Script terhubung
+    // WAJIB sinkronkan PIN baru ke Google Sheet (Daftar Packer) bila Apps Script terhubung.
+    // Jangan pernah mengubah memori lokal atau mengembalikan 200 OK bila penulisan ke Google Sheet gagal!
     if (effectiveScriptUrl) {
-      try {
-        const gasResp = await fetch(effectiveScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          signal: AbortSignal.timeout(25_000),
-          body: JSON.stringify({
-            action: 'adminUpdatePackerPin',
-            token: auth.session.token,
-            nama: targetName,
-            pin: pinCheck.cleanedPin,
-          }),
+      const gasRes = await callGasAdminActionWithAutoReauth(
+        effectiveScriptUrl,
+        auth.session,
+        {
+          action: 'adminUpdatePackerPin',
+          nama: targetName,
+          pin: pinCheck.cleanedPin,
+        },
+        25_000
+      );
+      if (gasRes.kind === 'forbidden') {
+        return res.status(401).json({
+          status: 'forbidden',
+          message:
+            'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin agar PIN baru tersimpan ke Google Sheet.',
         });
-        const gasText = await gasResp.text();
-        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
-        if (parsed.ok && parsed.data && parsed.data.status === 'forbidden') {
-          return res.status(401).json({
-            status: 'forbidden',
-            message:
-              'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin agar PIN baru tersimpan ke Google Sheet.',
-          });
-        }
-        if (parsed.ok && parsed.data && parsed.data.status === 'error') {
-          return res.status(400).json({
-            status: 'error',
-            message:
-              String(parsed.data.message || '').trim() ||
-              'Gagal memperbarui PIN di Google Sheet.',
-          });
-        }
-        if (parsed.ok && parsed.data && typeof parsed.data.nama === 'string' && parsed.data.nama.trim()) {
-          canonicalName = parsed.data.nama.trim();
-        }
-        // Sekalian buka kunci di Google Sheet bila akun sempat terkunci akibat salah PIN
-        void fetch(effectiveScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          signal: AbortSignal.timeout(15_000),
-          body: JSON.stringify({
-            action: 'adminUnlockPacker',
-            token: auth.session.token,
-            nama: canonicalName,
-          }),
-        }).catch(() => {});
-      } catch {
+      }
+      if (gasRes.kind === 'error') {
+        return res.status(400).json({
+          status: 'error',
+          message: gasRes.message || 'Gagal memperbarui PIN di Google Sheet.',
+        });
+      }
+      if (gasRes.kind !== 'ok') {
         return res.status(502).json({
           status: 'error',
           message:
+            gasRes.message ||
             'Gagal terhubung ke Google Sheet untuk memperbarui PIN. Periksa koneksi internet lalu coba lagi.',
         });
       }
+      if (typeof gasRes.data.nama === 'string' && gasRes.data.nama.trim()) {
+        canonicalName = gasRes.data.nama.trim();
+      }
+      // Sekalian buka kunci di Google Sheet (await agar Kolom F=0 & Kolom G kosong sebelum respons kembali,
+      // bahkan bila GAS versi lama belum mereset kolom kunci di dalam updatePackerPinByAdmin)
+      await callGasAdminActionWithAutoReauth(
+        effectiveScriptUrl,
+        auth.session,
+        {
+          action: 'adminUnlockPacker',
+          nama: canonicalName,
+        },
+        15_000
+      );
     }
 
     let target = serverDaftarPacker.find(
@@ -7263,6 +7402,7 @@ async function startServer() {
 
     persistDbToDisk();
     broadcastRealtimeSync('packer_pin_updated');
+    await flushPushToGoogleSheetNow();
 
     return res.json({
       status: 'ok',
@@ -7288,36 +7428,37 @@ async function startServer() {
     const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
 
     if (effectiveScriptUrl && targetName) {
-      try {
-        const gasResp = await fetch(effectiveScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          signal: AbortSignal.timeout(25_000),
-          body: JSON.stringify({
-            action: 'adminUpdatePacker',
-            token: auth.session.token,
-            nama: targetName,
-            peran,
-            status,
-          }),
+      const gasRes = await callGasAdminActionWithAutoReauth(
+        effectiveScriptUrl,
+        auth.session,
+        {
+          action: 'adminUpdatePacker',
+          nama: targetName,
+          peran,
+          status,
+        },
+        25_000
+      );
+      if (gasRes.kind === 'forbidden') {
+        return res.status(401).json({
+          status: 'forbidden',
+          message:
+            'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin.',
         });
-        const gasText = await gasResp.text();
-        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
-        if (parsed.ok && parsed.data && parsed.data.status === 'forbidden') {
-          return res.status(401).json({
-            status: 'forbidden',
-            message:
-              'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin.',
-          });
-        }
-        if (parsed.ok && parsed.data && parsed.data.status === 'error') {
-          return res.status(400).json({
-            status: 'error',
-            message: String(parsed.data.message || 'Gagal memperbarui peran/status di Google Sheet.'),
-          });
-        }
-      } catch {
-        // Lanjut ke pembaruan lokal jika GAS sementara tidak terjangkau
+      }
+      if (gasRes.kind === 'error') {
+        return res.status(400).json({
+          status: 'error',
+          message: gasRes.message || 'Gagal memperbarui peran/status di Google Sheet.',
+        });
+      }
+      if (gasRes.kind !== 'ok') {
+        return res.status(502).json({
+          status: 'error',
+          message:
+            gasRes.message ||
+            'Gagal terhubung ke Google Sheet untuk memperbarui peran/status. Coba lagi.',
+        });
       }
     }
 
@@ -7388,6 +7529,7 @@ async function startServer() {
 
     persistDbToDisk();
     broadcastRealtimeSync('packer_roles_updated');
+    await flushPushToGoogleSheetNow();
 
     return res.json({
       status: 'ok',
@@ -7412,28 +7554,35 @@ async function startServer() {
     const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
 
     if (effectiveScriptUrl && targetName) {
-      try {
-        const gasResp = await fetch(effectiveScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          signal: AbortSignal.timeout(20_000),
-          body: JSON.stringify({
-            action: 'adminUnlockPacker',
-            token: auth.session.token,
-            nama: targetName,
-          }),
+      const gasRes = await callGasAdminActionWithAutoReauth(
+        effectiveScriptUrl,
+        auth.session,
+        {
+          action: 'adminUnlockPacker',
+          nama: targetName,
+        },
+        20_000
+      );
+      if (gasRes.kind === 'forbidden') {
+        return res.status(401).json({
+          status: 'forbidden',
+          message:
+            'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin.',
         });
-        const gasText = await gasResp.text();
-        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
-        if (parsed.ok && parsed.data && parsed.data.status === 'forbidden') {
-          return res.status(401).json({
-            status: 'forbidden',
-            message:
-              'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin.',
-          });
-        }
-      } catch {
-        // Lanjut ke pembukaan kunci lokal bila GAS sementara tidak terjangkau
+      }
+      if (gasRes.kind === 'error') {
+        return res.status(400).json({
+          status: 'error',
+          message: gasRes.message || 'Gagal membuka kunci akun di Google Sheet.',
+        });
+      }
+      if (gasRes.kind !== 'ok') {
+        return res.status(502).json({
+          status: 'error',
+          message:
+            gasRes.message ||
+            'Gagal terhubung ke Google Sheet untuk membuka kunci akun. Coba lagi.',
+        });
       }
     }
 
@@ -7450,6 +7599,7 @@ async function startServer() {
 
     persistDbToDisk();
     broadcastRealtimeSync('packer_unlocked');
+    await flushPushToGoogleSheetNow();
 
     return res.json({
       status: 'ok',
@@ -7518,6 +7668,40 @@ async function startServer() {
     }
 
     const deletedName = target.nama;
+    const configuredGasUrl = getServerGasScriptUrl(req.body?.scriptUrl);
+    if (configuredGasUrl) {
+      const gasRes = await callGasAdminActionWithAutoReauth(
+        configuredGasUrl,
+        auth.session,
+        {
+          action: 'adminDeletePacker',
+          nama: deletedName,
+        },
+        25_000
+      );
+      if (gasRes.kind === 'forbidden') {
+        return res.status(401).json({
+          status: 'forbidden',
+          message:
+            'Sesi admin di Google Sheet sudah berakhir. Silakan keluar lalu masuk ulang sebagai Admin.',
+        });
+      }
+      if (gasRes.kind === 'error') {
+        return res.status(400).json({
+          status: 'error',
+          message: gasRes.message || 'Gagal menghapus akun karyawan di Google Sheet.',
+        });
+      }
+      if (gasRes.kind !== 'ok') {
+        return res.status(502).json({
+          status: 'error',
+          message:
+            gasRes.message ||
+            'Gagal terhubung ke Google Sheet untuk menghapus akun karyawan. Coba lagi.',
+        });
+      }
+    }
+
     // Hapus HANYA entri akun dari Daftar Packer; seluruh riwayat Data Packing, Pickup, & Retur tetap utuh!
     serverDaftarPacker.splice(targetIdx, 1);
 
@@ -7536,24 +7720,9 @@ async function startServer() {
       `Akun nonaktif "${deletedName}" dihapus oleh ${auth.session.nama} (data scan tetap tersimpan)`
     );
 
+    persistDbToDisk();
     broadcastRealtimeSync('packer_deleted');
-
-    // Sinkronisasi opsional ke Apps Script Web App jika terpasang (best-effort)
-    const configuredGasUrl = getServerGasScriptUrl(req.body?.scriptUrl);
-    if (configuredGasUrl) {
-      const bearerHeader = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-      void fetch(configuredGasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'adminDeletePacker',
-          token: bearerHeader,
-          nama: deletedName,
-        }),
-      }).catch(() => {
-        // Sheet tetap tersinkron otomatis lewat schedulePushToGoogleSheet
-      });
-    }
+    await flushPushToGoogleSheetNow();
 
     return res.json({
       status: 'ok',

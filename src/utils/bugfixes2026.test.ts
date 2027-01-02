@@ -31,6 +31,7 @@ import {
   serializePickupRowsToSheetValues,
 } from './googleSheetsSync';
 import { normalizePin6Digits } from './registration';
+import { classifyGasAdminResult, parseGasResponseJson } from './gasSync';
 import { matchPancakeOrderByCode } from './pancakePos';
 import {
   isAnyCodeMatchingActiveLabel,
@@ -1115,6 +1116,53 @@ test('normalizePin6Digits and parsePackersFromSheetValues preserve leading zeros
   assert.ok(
     GOOGLE_APPS_SCRIPT_CODE.includes('sheetPacker.getRange(i + 1, cols.gagal).setValue(0);')
   );
+});
+
+test('classifyGasAdminResult strictly surfaces forbidden, error, HTML, and unknown GAS responses instead of treating them as success', () => {
+  // 1. Forbidden response: parseGasResponseJson sets ok:false, classifyGasAdminResult MUST return kind:'forbidden'
+  const forbiddenParsed = parseGasResponseJson(
+    JSON.stringify({ status: 'forbidden', message: 'Akses khusus admin' }),
+    true,
+    200
+  );
+  assert.equal(forbiddenParsed.ok, false);
+  const forbiddenClassified = classifyGasAdminResult(forbiddenParsed);
+  assert.equal(forbiddenClassified.kind, 'forbidden');
+  assert.equal(forbiddenClassified.message, 'Akses khusus admin');
+
+  // 2. Error response: parseGasResponseJson sets ok:false, classifyGasAdminResult MUST return kind:'error'
+  const errorParsed = parseGasResponseJson(
+    JSON.stringify({ status: 'error', message: 'Nama anggota tidak ditemukan.' }),
+    true,
+    200
+  );
+  assert.equal(errorParsed.ok, false);
+  const errorClassified = classifyGasAdminResult(errorParsed);
+  assert.equal(errorClassified.kind, 'error');
+  assert.equal(errorClassified.message, 'Nama anggota tidak ditemukan.');
+
+  // 3. HTML login/error page MUST be classified as invalid (never ok)
+  const htmlParsed = parseGasResponseJson('<!doctype html><html><body>ServiceLogin</body></html>', true, 200);
+  const htmlClassified = classifyGasAdminResult(htmlParsed);
+  assert.equal(htmlClassified.kind, 'invalid');
+
+  // 4. JSON missing status:'ok' MUST be classified as invalid
+  const missingStatusParsed = parseGasResponseJson(JSON.stringify({ nama: 'Nabila' }), true, 200);
+  const missingStatusClassified = classifyGasAdminResult(missingStatusParsed);
+  assert.equal(missingStatusClassified.kind, 'invalid');
+
+  // 5. Valid status:'ok' response succeeds with payload data
+  const okParsed = parseGasResponseJson(
+    JSON.stringify({ status: 'ok', nama: 'Nabila', pin: '290606' }),
+    true,
+    200
+  );
+  const okClassified = classifyGasAdminResult(okParsed);
+  assert.equal(okClassified.kind, 'ok');
+  if (okClassified.kind === 'ok') {
+    assert.equal(okClassified.data.nama, 'Nabila');
+    assert.equal(okClassified.data.pin, '290606');
+  }
 });
 
 
